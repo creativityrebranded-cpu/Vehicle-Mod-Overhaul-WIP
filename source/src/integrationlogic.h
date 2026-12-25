@@ -17,10 +17,6 @@ inline double Clearance(int heightMode, double requested, double hullHeight, dou
     return heightMode == 1 ? std::max(minimum, requested > 0 ? requested : minimum) : heightMode == 2 ? std::max(base, minimum + 12.0) : base;
 }
 inline double Wrap(double a) { return std::remainder(a, 6.283185307179586); }
-inline double ArrivalYaw(double heading, double requested, double distance, double stop, double speed, double maxTurn) {
-    return std::isfinite(requested) && distance <= stop + 3.0 && speed < 2.0 ?
-        std::clamp(Wrap(requested - heading) * 2.0, -maxTurn, maxTurn) : NAN;
-}
 struct Box { double p[3]{}, axis[3][3]{{1,0,0},{0,1,0},{0,0,1}}, half[3]{1,1,1}; };
 inline bool Valid(const Box& b) {
     for (int i=0;i<3;++i) {

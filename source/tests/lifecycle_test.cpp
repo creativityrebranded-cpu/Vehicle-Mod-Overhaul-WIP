@@ -1,6 +1,7 @@
 #include "lifecycle_transport.h"
 #include "lifecycle_cover.h"
 #include "cellfit.h"
+#include "cellschedule.h"
 #include "traffic/admission.h"
 #include <cstdio>
 #include <thread>
@@ -22,6 +23,134 @@ int main() {
     using namespace lifecycle;
     int checks=0,failures=0;
     auto check=[&](bool ok,const char* message){++checks;if(!ok){++failures;std::printf("FAIL %s\n",message);}};
+    {
+        bool retry=false,ready=false;
+        int attempts=0,births=0;
+        auto clock=[](){return 0.;};double longest=0;
+        CoverList q;
+        auto epoch=std::make_shared<Epoch>();
+        auto make=[&](){
+            auto t=std::make_shared<Request>();t->epoch=epoch;t->generation=epoch->value.load();
+            t->work=[&]()->std::uint64_t{
+                ++attempts;
+                if(!ready){retry=true;return 0;}
+                ++births;return 42;
+            };
+            t->state=Request::Queued;q.Add(t);return t;
+        };
+        auto first=make(),second=make();
+        auto run=[&]{return q.Run(16,clock,longest,&retry);};
+        check(run()==2&&attempts==2&&q.Size()==2&&births==0,"no spin or false receipt");
+        second->canceled=true;
+        check(run()==2&&q.Size()==1&&attempts==3&&second->state==Request::Done,"cancel while deferred");
+        ready=true;
+        check(run()==1&&first->result==42&&births==1&&q.Size()==0,"ready once");
+        first->Run();check(births==1,"no duplicate");
+        ready=false;auto stale=make();run();++epoch->value;ready=true;run();
+        check(stale->state==Request::Done&&!stale->result&&births==1,"load invalidates pending");
+        ready=false;auto closed=make();run();ready=true;
+        auto rest=q.TakeAll();rest.front()->Run();
+        check(!closed->result&&closed->state==Request::Done&&births==1,"handoff cannot create after cover");
+        ready=false;auto x=make(),y=make();
+        check(q.Run(16,clock,longest,&retry,[](const Ticket&){return true;})==1&&q.Size()==2,"submit yields");
+        auto left=q.TakeAll();
+        check(left[0]==y&&left[1]==x,"untouched ticket goes first");
+    }
+    {
+        // Exercise the real queue and coordinator together. The fake engine exposes a
+        // single cell to two births on the fourth drain. A third grant expires first.
+        cellstream::Coordinator coordinator;
+        const cellstream::Key cell{9,-10,15};
+        auto epoch=std::make_shared<Epoch>();
+        CoverList q;
+        int step=0,submits=0,creates=0;
+        bool retry=false;
+        auto birth=[&](int number){
+            auto t=std::make_shared<Request>(); t->epoch=epoch;t->generation=1;
+            t->work=[&,number]()->std::uint64_t{
+                if(number==3&&step>=2)return 0;
+                if(step>=4){coordinator.Finish(cell);++creates;return 100+number;}
+                const auto decision=coordinator.Miss(cell,step,true);
+                if(decision==cellstream::Decision::Submit)++submits;
+                retry=decision!=cellstream::Decision::Refuse;
+                return 0;
+            };
+            t->state=Request::Queued;q.Add(t);return t;
+        };
+        auto a1=birth(1),a2=birth(2),a3=birth(3);
+        double slowest=0;
+        for(step=1;step<=4;++step){
+            coordinator.Begin(1,step);
+            q.Run(16,[]{return 0.;},slowest,&retry);
+            check(submits==1,"shared grid submitted once");
+            if(step<4)check(!creates&&a1->state==Request::Queued,"no creation from submission alone");
+        }
+        check(creates==2&&a1->result==101&&a2->result==102&&a3->result==0&&!q.Size(),"independent receipts and expired grant");
+    }
+    {
+        using namespace cellstream;
+        Coordinator control;Schedule scheduler;
+        auto epoch=std::make_shared<Epoch>();
+        auto make=[&](){
+            auto t=std::make_shared<Request>();
+            t->epoch=epoch;t->generation=epoch->value.load();t->state=Request::Queued;
+            return t;
+        };
+        auto a1=make(),a2=make();
+        std::uint64_t tick=0;
+        int calls=0,sends=0;
+        bool open=true;
+        auto clock=[&]{return tick;};
+        auto free=[&]{return open;};
+        auto send=[&](Key){++sends;return true;};
+        auto miss=[&](const Demand&){++calls;return Probe::Missing;};
+        auto ask=[&](Ticket t,int i=0){
+            const auto hint=scheduler.Ask(5,float(i*100+10),-0.25f);
+            scheduler.Bind(t);return hint;
+        };
+        auto begin=[&](int e){control.Begin(e,tick);scheduler.Begin(e);};
+        begin(1);
+        check(ask(a1)==Hint::Wait&&ask(a2)==Hint::Wait,"two demands share a grid");
+        open=false;
+        check(!scheduler.Drain(control,true,clock,free,miss,send)&&!calls,"busy service never probes");
+        open=true;
+        check(scheduler.Drain(control,true,clock,free,miss,send)==1&&sends==1&&calls==1,"one lookup and one submission");
+        tick=15;begin(1);ask(a1);
+        check(!scheduler.Drain(control,true,clock,free,miss,send),"no immediate re-poll");
+        tick=16;begin(1);ask(a2);
+        scheduler.Drain(control,true,clock,free,[&](const Demand& d){
+            check(d.key==Key{5,0,-1},"signed key");return Probe::Found;},send);
+        check(ask(a1)==Hint::Check&&ask(a2)==Hint::Check&&sends==1,"positive hint permits independent final checks");
+        check(scheduler.Ask(5,10,-.25f,true)==Hint::Wait,"eviction forces new observation");
+        begin(2);ask(a1);a1->canceled=true;
+        check(!scheduler.Drain(control,true,clock,free,miss,send),"cancelled owner drops demand");
+        ask(a2);
+        scheduler.Drain(control,true,clock,free,[&](const Demand&){open=false;return Probe::Missing;},send);
+        check(sends==1,"cover loss in probe blocks submission");
+        open=true;begin(3);ask(a2);
+        scheduler.Drain(control,true,clock,free,[&](const Demand&){++epoch->value;return Probe::Found;},send);
+        check(scheduler.Ask(5,10,-.25f)==Hint::Wait,"reset during lookup drops result");
+        auto live=make();
+        begin(4);
+        for(int i=0;i<20;++i)ask(live,i);
+        int last=-1;
+        auto found=[&](const Demand& d){last=d.key.x;return Probe::Found;};
+        check(scheduler.Drain(control,false,clock,free,found,send)==8&&last==7,"bounded per step");
+        begin(4);for(int i=0;i<20;++i)ask(live,i);
+        check(scheduler.Drain(control,false,clock,free,found,send)==8&&last==15,"cursor continues across steps");
+        begin(4);for(int i=0;i<20;++i)ask(live,i);
+        check(scheduler.Drain(control,false,clock,free,found,send)==4&&last==19,"no starvation at tail");
+        begin(5);ask(live);ask(live,1);
+        check(scheduler.Drain(control,true,clock,free,[&](const Demand&){tick+=2;return Probe::Missing;},send)==1&&sends==1,"slow lookup yields before submit");
+        begin(6);ask(live);
+        scheduler.Drain(control,false,clock,free,miss,send);
+        check(sends==1,"default build never submits");
+        begin(7);ask(live);
+        scheduler.Drain(control,true,clock,free,[](const Demand&){return Probe::Fault;},send);
+        check(ask(live)==Hint::Refuse&&sends==1,"fault is not a map miss");
+        begin(8);
+        check(ask(live)==Hint::Wait,"no cross-epoch hints");
+    }
     Requests requests(4);std::vector<Ticket> commands;int executed=0,acquired=0,released=0;
     auto submit=[&](const Ticket& ticket){commands.push_back(ticket);return true;};
     auto factory=[&]()->Work {

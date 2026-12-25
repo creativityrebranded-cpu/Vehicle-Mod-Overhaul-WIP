@@ -17,19 +17,24 @@
 namespace scriptdrive {
 
 namespace rules {
-inline constexpr double kBehind = 2.0;      // m of line kept behind the car (the follower starts from where the car is)
 inline constexpr double kAheadMin = 20.0;   // m of line ahead at least ...
 inline constexpr double kAheadMax = 60.0;   // ... and at most
 inline constexpr double kAheadSeconds = 3.0;  // ... else this many seconds at the car's speed
 inline constexpr double kStopGap = 2.0;     // m left between the car's nose and a vehicle or person it waits for
-inline constexpr double kStopLineGap = 3.0; // m short of a lane stop line (as the virtual actuator)
+// JS-1 (2026-12-17, run 26460 7:12 junction deadlock): Traffic's stop distance already ends roadnetwork::rules::stopMargin (3 m) short
+// of the line; stopping a further 3 m short left cars 6 m back, outside the "stopped at the line" band (junction 2 m, section end 5 m), so a
+// Stop control never completed and nobody was granted. The car now stops at the point Traffic names (1 m spare, inside both bands).
+inline constexpr double kStopLineGap = 1.0; // m short of Traffic's stop point (shared with the virtual actuator)
 inline constexpr double kWidthMargin = 0.3; // m added to the car's half width when a blocker touches the line
 inline constexpr double kStep = 1.0;        // m between line samples
+inline constexpr double kHeightMargin = 0.5; // SD-3: m of headroom; a blocker wholly above the roof or below the road is not on the path
+inline constexpr double kWedgeMoved = 3.0;   // SR-2: m the car must get from where it wedged before Script drive takes it back
 }
 
 struct Point { double x = 0, y = 0; };
 // A vehicle or a person from its known position (World's store): its box, heading clockwise from north.
-struct Blocker { double x = 0, y = 0, heading = 0, halfLength = 0.4, halfWidth = 0.4; bool person = false; };
+// SD-3 (2026-12-17, run 26460): z/halfHeight give its height (halfHeight <= 0: unknown, it counts at any height).
+struct Blocker { double x = 0, y = 0, heading = 0, halfLength = 0.4, halfWidth = 0.4; bool person = false; double z = 0, halfHeight = 0; };
 struct Car {
     double along = 0;        // the car's station on the lane line
     double speed = 0;        // its forward speed now (m/s)
@@ -41,6 +46,7 @@ struct Car {
     double end = 1e9;        // the route's end station (open routes; 1e9: none)
     double lookEnd = 1e9;    // the last station of line this car can see (its lane window)
     double bendCap = 0;      // the bend speed the rail measured (<=0: none)
+    double height = 1.8;     // SD-3: the car's height over its base
 };
 struct Out {
     double speed = 0;
@@ -71,10 +77,36 @@ inline bool Touches(const Blocker& b, const Point& p, double halfWidth) {
     return std::fabs(along) <= b.halfLength + reach && std::fabs(across) <= b.halfWidth + reach;
 }
 
+// SD-3: is a blocker at the car's height where the road is `roadZ` (NaN: unknown, it counts)? A car hovering over the lane, or one on the
+// deck above or the road below, is not on this car's path (run 26460: 2:50-3:18 and 5:08-5:32 waits for vehicles overhead).
+inline bool AtHeight(const Blocker& b, double roadZ, double height) {
+    if (!(b.halfHeight > 0) || !std::isfinite(roadZ)) return true;
+    return b.z - b.halfHeight < roadZ + height + rules::kHeightMargin && b.z + b.halfHeight > roadZ - rules::kHeightMargin;
+}
+// SD-3: only a blocker whose centre is ahead of this car's centre along the line stops it. Two overlapping cars each saw the other at
+// d = 0 and both waited for ever (FF116EAA / FF116EAC); now the one behind waits and the one ahead drives on.
+template <class At>
+inline bool AheadOfCar(At&& at, const Car& c, double offset, const Blocker& b) {
+    const auto p = Line(at, c.along, offset), q = Line(at, c.along + 1.0, offset);
+    const double dx = q.x - p.x, dy = q.y - p.y, len = std::hypot(dx, dy);
+    if (len < 1e-6) return true;
+    return ((b.x - p.x) * dx + (b.y - p.y) * dy) / len > 0.0;
+}
+// SR-2 (2026-12-17, run 26460, FF100005 wedged on rocks 0:26-0:55): Script mode may back out of a wedge. Asked to move, standing, and
+// waiting for nothing (no vehicle or person ahead, no hold) for notMovingAfter s: the energy plan's backing-up families take it until it
+// is kWedgeMoved m from the wedge (or the pass give-up). A wait for a vehicle or a person never starts it.
+inline bool WedgeCounts(double asked, double askedMin, bool standing, bool waiting) { return asked >= askedMin && standing && !waiting; }
+inline bool WedgeCleared(double moved, double seconds, double giveUp) { return moved >= rules::kWedgeMoved || seconds >= giveUp; }
+
 // The speed along the line: lane speed, lane hold, stop line, open route end, the bend cap, the hazard cap, and the first vehicle or person
 // on the line ahead. Never a reverse, never a turn.
 template <class At>
 inline Out Speed(const Car& c, At&& at, double hazardOffset, double hazardCap, const Blocker* blockers, int count) {
+    return Speed(c, at, hazardOffset, hazardCap, blockers, count, [](double) { return std::nan(""); });
+}
+// roadZ(d): the road height d m ahead (NaN: unknown).
+template <class At, class Z>
+inline Out Speed(const Car& c, At&& at, double hazardOffset, double hazardCap, const Blocker* blockers, int count, Z&& roadZ) {
     Out o;
     o.ahead = std::min(Ahead(c.speed), std::max(0.0, std::min(c.end, c.lookEnd) - c.along));
     const double brake = std::max(0.5, c.brake);
@@ -86,8 +118,9 @@ inline Out Speed(const Car& c, At&& at, double hazardOffset, double hazardCap, c
     if (hazardCap < v) { v = std::max(0.0, hazardCap); o.why = "script_hazard_box"; }
     for (double d = 0; d <= o.ahead + 1e-6 && o.stopIn < 0; d += rules::kStep) {
         const auto p = Line(at, c.along + d, hazardOffset);
+        const double z = roadZ(d);
         for (int k = 0; k < count && blockers; ++k)
-            if (Touches(blockers[k], p, c.halfWidth)) { o.stopIn = d; o.blocker = k; break; }
+            if (Touches(blockers[k], p, c.halfWidth) && AtHeight(blockers[k], z, c.height) && AheadOfCar(at, c, hazardOffset, blockers[k])) { o.stopIn = d; o.blocker = k; break; }
     }
     if (o.stopIn >= 0) {
         const double cap = std::sqrt(2.0 * brake * std::max(0.0, o.stopIn - c.halfLength - rules::kStopGap));

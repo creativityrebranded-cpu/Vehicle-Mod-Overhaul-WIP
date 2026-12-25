@@ -12,7 +12,15 @@ struct Sample {
     std::uint32_t pad=0;
     bindlogic::Axes axes;
     std::uint8_t context=bindlogic::kCtxFoot;
-    bool allowed=true,placement=false,driving=false;
+    bool allowed=true,placement=false,driving=false,passengerDriver=false;
+    // A passenger borrowing the wheel uses driver commands, with only the handback command
+    // retaining its passenger scope. An ordinary driver never inherits this scope.
+    std::uint8_t EventContext()const {
+        return passengerDriver&&(context&bindlogic::kCtxVehicle)?std::uint8_t(context|bindlogic::kCtxPassenger):context;
+    }
+    std::uint8_t Scope(std::size_t index)const {
+        return index==std::size_t(bindings::Action::PassengerExit)?EventContext():context;
+    }
     bool Layer(bindings::Layer layer)const {
         return layer==bindings::Layer::Placement?placement:layer==bindings::Layer::Target?!placement:true;
     }
@@ -21,6 +29,55 @@ struct Sample {
         if(driving&&(action==bindings::Action::Summon||action==bindings::Action::Cover||action==bindings::Action::CrewDrive||
             action==bindings::Action::RideAlong||bindings::kDefs[index].layer==bindings::Layer::Placement))return false;
         return Layer(bindings::kDefs[index].layer);
+    }
+};
+// The input sampler holds only pre-reload pad controls until their release.
+// Analog motion and button edges must agree, including when a stick reverses.
+struct PadRelease {
+    std::uint32_t held=0;
+    void Filter(Sample& sample,bool suppress) {
+        using namespace bindlogic;
+        held=suppress?sample.pad:(held&sample.pad);
+        sample.pad&=~held;
+        if(held&(kLUp|kLDown))sample.axes.ly=0;
+        if(held&(kLLeft|kLRight))sample.axes.lx=0;
+        if(held&(kRUp|kRDown))sample.axes.ry=0;
+        if(held&(kRLeft|kRRight))sample.axes.rx=0;
+        if(held&kLT)sample.axes.lt=0;
+        if(held&kRT)sample.axes.rt=0;
+    }
+};
+inline bool Conflict(const bindlogic::Alt&,int,std::uint32_t,const bindlogic::Alt&,int,std::uint32_t,bool);
+// The same pad tap normally shifts gear or returns control. While borrowing the wheel,
+// handback owns that gesture alone. A hold on the same button can still descend.
+inline bool InScope(const Sample& sample,std::size_t index,const bindlogic::Alt& alt,
+                    const Bindings& map,const Keys& keys,const Pads& pads) {
+    if(!bindlogic::InCtx(alt,sample.Scope(index)))return false;
+    constexpr auto handback=std::size_t(bindings::Action::PassengerExit);
+    if(!sample.passengerDriver||index==handback||!(sample.context&bindlogic::kCtxVehicle))return true;
+    for(auto other:map[handback]){
+        if(!bindlogic::InCtx(other,bindlogic::kCtxPassenger))continue;
+        other.ctx=sample.context;
+        if(Conflict(alt,keys[index],pads[index],other,keys[handback],pads[handback],false)||
+           Conflict(alt,keys[index],pads[index],other,keys[handback],pads[handback],true))return false;
+    }
+    return true;
+}
+// Evidence for the existing passenger obstructed-exit fallback. No actuation here.
+struct ExitWatch {
+    std::uint32_t vehicle=0;
+    int key=0;
+    bool down=false;
+    std::uint64_t released=0;
+    bool Refused(std::uint32_t id,int vk,bool allowed,bool held,std::uint64_t now){
+        if(!allowed||!id){*this={};return false;}
+        if(vehicle!=id||key!=vk){*this={};vehicle=id;key=vk;}
+        if(held)released=0;
+        else if(down)released=now;
+        down=held;
+        if(!released||now-released<1500)return false;
+        released=0;
+        return true;
     }
 };
 struct Alternative {
@@ -36,10 +93,10 @@ struct Frame {
     std::uint32_t modifiers=0;
     void Reset(){*this=Frame{};}
     void Update(const Bindings& bindings,const Keys& vk,const Pads& pads,const Sample& input,std::uint64_t now){
-        const bool transition=context!=input.context||allowed!=input.allowed;
-        context=input.context;allowed=input.allowed;modifiers=0;triggered.fill(false);started.fill(false);
+        const bool transition=context!=input.EventContext()||allowed!=input.allowed;
+        context=input.EventContext();allowed=input.allowed;modifiers=0;triggered.fill(false);started.fill(false);
         std::array<bool,256> doubleKeys{};std::uint32_t doublePads=0;
-        for(std::size_t i=0;i<Count;++i)if(input.Available(i))for(const auto& alt:bindings[i])if(bindlogic::InCtx(alt,context)){
+        for(std::size_t i=0;i<Count;++i)if(input.Available(i))for(const auto& alt:bindings[i])if(InScope(input,i,alt,bindings,vk,pads)){
             modifiers|=alt.mod;
             if(alt.gesture!=bindlogic::Gesture::Double)continue;
             const int key=alt.useDefault?(alt.defaultKeyboard?vk[i]:0):alt.vk;
@@ -59,7 +116,7 @@ struct Frame {
                 auto padAlt=alt;padAlt.pad=pad;
                 const bool padOn=bindlogic::PadOn(padAlt,input.pad,modifiers);
                 const bool raw=keyOn||padOn;
-                const bool usable=active&&bindlogic::InCtx(alt,context);
+                const bool usable=active&&InScope(input,i,alt,bindings,vk,pads);
                 if(changed||!usable)state.gesture.Cancel(raw);
                 bool value=false;
                 if(usable){
@@ -79,7 +136,7 @@ struct Frame {
         for(std::size_t j=0;j<bindings[i].size();++j){
             if(j>=states[i].size()||states[i][j].gesture.blocked)continue;
             const auto& alt=bindings[i][j];
-            if(!bindlogic::InCtx(alt,input.context))continue;
+            if(!InScope(input,i,alt,bindings,vk,pads))continue;
             if(alt.gesture!=bindlogic::Gesture::Raw){if(on[i][j])value=1;continue;}
             const int key=alt.useDefault?(alt.defaultKeyboard?vk[i]:0):alt.vk;
             const auto pad=alt.useDefault?(alt.defaultController?pads[i]:0):alt.pad;

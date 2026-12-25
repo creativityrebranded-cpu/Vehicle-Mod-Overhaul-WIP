@@ -16,6 +16,14 @@ namespace trafficpool
 	void Reset();  // a save load
 	bool MayHideParked(unsigned id,const char* reason,bool protectedPlacement);
 	bool MadeVehicle(std::uint32_t id);  // the traffic addon made or reused it since the load
+	bool IsMadeDriver(std::uint32_t driverId);  // FVO-created traffic driver (proving, driving, or retiring)
+	int MadeDrivers(std::uint32_t* vehicles, std::uint32_t* drivers, int max);  // snapshot of all FVO-made (vehicle, driver) pairs
+	// Ghost shield coverage (main thread): a run-time (0xFF) vehicle that is not the player's, not taken by the player, not one of
+	// the mod's own placements.
+	bool TrafficVehicle(std::uint32_t vehicleId);
+	bool IsLinkedTrafficDriver(std::uint32_t driverId);  // a 0xFF driver seen seat-linked to a TrafficVehicle (sticky)
+	void NoteLinkedTrafficDriver(std::uint32_t driverId, std::uint32_t vehicleId);  // register one seen seated right now
+	int LinkedTrafficDrivers(std::uint32_t* vehicles, std::uint32_t* drivers, int max);  // snapshot of the sticky set
 #ifndef FVO_RELEASE
     std::optional<std::uint64_t> FastSeatBirth(unsigned vehicle, std::uint64_t trial,
         const trafficpair::SeatPose& offset, std::uint64_t requestedAt);
@@ -40,6 +48,8 @@ namespace trafficpool
     std::vector<unsigned> SavePlayerTakeovers();
     void RestorePlayerTakeovers(const std::vector<unsigned>& vehicles);
     void RestorePlayerControl(fleetownershipstore::PlayerControl control);
+    bool MoveVehicle(unsigned vehicle, double x, double y, double z, double heading);  // only while not in view
+    unsigned long long LastLoadingAt();  // tick of the last loading screen seen (0: none)
     bool AdoptionPilotAllowed(unsigned vehicle, unsigned driver);
     std::uint64_t CaptureWheelHandoff(unsigned vehicle);
 	void ReloadFiles();

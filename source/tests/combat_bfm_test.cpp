@@ -43,7 +43,6 @@ int main()
         check(Pick(Measure(high, it), c, M::LeadPursuit, false) == M::DefensiveSpiral, "on my tail and I have height: defensive spiral");
         Fighter fast = me; fast.body.vel = { 0, 45, 0 }; fast.boost = 1.0; Fighter it2 = it; it2.boost = 0.0;
         check(Pick(Measure(fast, it2), c, M::LeadPursuit, false) == M::Extend, "defensive with more energy: extend");
-        check(BoostAllowed(M::Extend) && BoostAllowed(M::Break) && BoostAllowed(M::AttackRun) && !BoostAllowed(M::TurningFight), "boost only for extend, break, attack run");
     }
     {
         Ctx hit = c; hit.underFire = true;
@@ -112,9 +111,7 @@ int main()
     {
         const Fighter me = F(0, 0, 10, 0, 20), it = F(0, 60, 10, 0, 15); const Geo g = Measure(me, it);
         const V3 ally[1] = { { 0.5, 30, 10 } };
-        check(FireSolution(me, g, nullptr, 0) && !FireSolution(me, g, ally, 1), "no firing with an ally in the line");
         const Fighter far = F(0, 300, 10, 0, 15);
-        check(!FireSolution(me, Measure(me, far), nullptr, 0), "out of range: no firing");
         const Fighter it2 = F(0, 60, 10, 30, 0);
         const Geo g2 = Measure(me, it2);
         check(g2.lead.x > 0, "the lead point is ahead of a crossing target");

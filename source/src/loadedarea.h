@@ -1,4 +1,5 @@
 #pragma once
+#include "stepreceipt.h"
 
 #include <cstdint>
 
@@ -24,6 +25,9 @@
 // callers, and the first frame a watched driver's form id no longer resolves.
 namespace loadedarea
 {
+	std::uintptr_t BodyPositionAddress(std::uint32_t vehicleId);  // 0 with no body of its own
+	std::uintptr_t BodyAddress(std::uint32_t bodyId);  // the position of a body by its id, owned or not yet; 0 when not in the world
+	bool BodyPosition(std::uint32_t vehicleId, float out[3]);  // where the car's own physics body is; false with none
 	bool Install();  // startup
 	void Tick();     // main thread, every frame
 	bool IsWall(std::uint32_t bodyId);  // one of the six wall bodies of the current box (any thread)
@@ -52,10 +56,25 @@ namespace loadedarea
 	bool RefileRelocated(std::uint32_t vehicleId, std::uint32_t driverId, float x, float y, float z);
 	// Fleet rail outside the attached cells (2026-11-21): queue a move of the chassis reference to (x, y, z) even inside its listed
 	// cell, refiling it when the point is in another existing cell, and carry its seated driver. Same service path as RefileRelocated.
-	bool StepReference(std::uint32_t vehicleId, std::uint32_t driverId, float x, float y, float z);
-	// Covered near-stage -> far-slot dispatch (2026-11-23): atomically move Havok chassis body, reference, 3D root, and seated driver
-	// to a far route slot via our service path (no Bethesda MoveTo), after Full LOD is set.
-	bool DispatchFar(std::uint32_t vehicleId, std::uint32_t driverId, float x, float y, float z);
+	// Feedback batch 1 R (2026-12-19): returns the move's receipt serial (0 = nothing queued). Progress is committed only on a Landed receipt.
+	std::uint32_t StepReference(std::uint32_t vehicleId, std::uint32_t driverId, float x, float y, float z);
+	// The receipt of a StepReference move: Pending, Landed, Dropped (lost after stepreceipt::kLostMs of play time), None (reset or replaced).
+	// Far release (2026-12-24): a traffic driver with no model is moved into the loaded cell at its vehicle's position, so its model can
+	// load there. Never a driver with a model. True when a move was queued. Main thread.
+	bool FollowSeatedDriver(std::uint32_t vehicleId, std::uint32_t driverId);
+	stepreceipt::Receipt StepReceipt(std::uint32_t vehicleId, std::uint32_t serial, bool* lost = nullptr);
+	void ResetStepReceipts();
+    // E4 Make. A map miss never starts synchronous cell loading.
+    enum class CellHow { Found, Missing, Failed };
+    struct CellAtHow { CellHow how=CellHow::Failed; int gx=0,gy=0; unsigned world=0; };
+    std::uintptr_t CellAt(float x,float y,std::uintptr_t ws,CellAtHow* how=nullptr);
+	// Predictive pre-cull: synchronously culls a traffic driver's body-part nodes BEFORE birth/DispatchFar/FleetRail
+	// moves the vehicle so it can never flash for even a single frame. Main thread only.
+	void PreCullDriver(std::uint32_t driverId);
+	// The same node cull for any reference's model (a traffic car whose new model is not yet on the ground or its line). Main thread only.
+	void ShowModel(std::uint32_t id, bool show);
+	// Gives back every node the shield culled on this driver (the player took its vehicle). Main thread only.
+	void ReleaseCulledDriver(std::uint32_t driverId);
 	// Post-dismount Havok cell re-sync (2026-11-23): if a far-dispatched actor is genuinely unseated (VehicleOf == 0)
 	// and stands outside its listed grid cell, refile it inside lifecycle::InService() so it has real Havok collision.
 	bool RefileUnseatedActor(std::uint32_t actorId);

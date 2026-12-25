@@ -11,6 +11,7 @@
 #include "../planowner.h"
 #include "../spawnrule.h"
 #include "spawnhealth.h"
+#include <cstdint>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -29,22 +30,15 @@ inline constexpr int maxWaitingCovered = 24;        // Arbiter: sliding window o
 inline constexpr int maxCreatePerTickCovered = 6;
 inline constexpr int maxLookCovered = 64;           // Arbiter: slots looked at per tick
 // Health's verdict values (models, spots, every stage, the seat time) live in spawnhealth::rules: one rule (card HR1).
-inline constexpr unsigned long long seatProveMs = spawnhealth::rules::seatProveMs;  // minimum observed play time to record a terminal seat failure
-inline constexpr double fitMargin = .15;            // Siting: the body's half width needs this much room inside the box
 inline constexpr double departureGapRadii = 1.0;    // Siting: forward clearance in units of the new chassis radius
-inline constexpr unsigned long long noStepsHoldMs = 5000;  // PF-1 Health: a pilot with no physics steps this long (play time) is a self-reported fault
 inline constexpr unsigned long long noBodyMs = 30000;   // Health: staged with a model but no physics body this long is a fault
 inline constexpr double fellBelow = 200.0, fellBelowFloor = 20.0;  // Health: this far under its birth height (or the known floor), a pair has gone through the world
 inline constexpr double uncontrolledDownSpeed = 30.0, uncontrolledSideSpeed = 5.0;  // Health: falling through the world versus following a slope or descending normally
 inline constexpr unsigned long long fallSampleMinMs = 250, fallSampleMaxMs = 2500;
 inline constexpr unsigned long long judgeEveryMs = 1000;  // Health: how often a pair is judged
 inline constexpr unsigned long long maxObservedWaitMs = 1500;
-inline constexpr unsigned long long seatedNoTripMs = 60000;  // SR-2 Health: seated and still not released (no trip) this long in play: broken seated_no_trip
-inline constexpr unsigned long long emptyConfirmMs = 30000;  // EV-1 Health: a handed-off traffic vehicle with nobody of its pair in the seat this long (play) is empty
+inline constexpr unsigned long long seatedNoTripMs = 60000;  // a handoff or a new car's first path not seen for this long is given up
 inline constexpr unsigned long long readinessEveryMs = 5000;  // Ledger: a waiting pair's readiness line
-// Card CP-1: Retirement by camera prediction (settings.ini [traffic] removeByCameraPrediction=1; default off = far and out of sight only).
-inline constexpr double predictSeconds = 0.5;       // Retirement: a half must stay out of view this long ahead, camera turn extrapolated
-inline constexpr double fallVisibilityRadius = 72.0;  // Retirement: covers the existing 40 m per-axis bounds plus hull padding
 inline constexpr double undergroundClearance = 200.0;  // Retirement: a confirmed fallen model this far under baked terrain counts as concealed
 // Live road fill in play (LV-3, 2026-11-20; replaces the test-only spawnNearPlayer mode, card TS1): the Arbiter's play limits. Every value is a first,
 // conservative choice: no creation cost was ever logged (the 2026-11-20 22:49 X fill: chassis 0.28 s and driver 0.12 s from queue to completion, no frame
@@ -61,17 +55,30 @@ inline bool FactoryPose(double dx, double dy, double dz) {
 }
 
 // ---------- 1 Window: when spawning may happen ----------
-struct Window { bool open = false, cover = false; const char* why = ""; bool live = false; };  // live: the play road window (LV-3); generator.cpp builds Windows by aggregate {open, cover, why}
-// screen: 3 loading screen, 2 local map / X panel, 1 play, 0 none. reset: X's fill is running. clockPending: routes wait for the clock.
-// live: the play rule (spawnrule::LiveOpen, decided by the caller from the settle time) also opens it in play, for the road fill only.
-// The lab (StepFactory) builds its own concealed play window for runtime stock; this live road window adds nothing to it.
-inline Window WindowNow(int screen, bool reset, bool clockPending, bool live = false, bool panelCover = true) {
+struct Window { bool open = false, cover = false; const char* why = ""; bool emptyCar = false; };  // emptyCar: seat a driver in play
+// Step 2 (2026-12-19): the addon's stored placement state, the hold alone (simple traffic step 1: every car is born at its own spot, so the
+// far route states are gone). Changed only through Apply.
+enum class Hold : std::uint8_t { Free, Birth };
+struct PlaceState { Hold hold = Hold::Free; };
+enum class PlaceEvent : std::uint8_t { BornDirect, ReHold, Released, RestoredStaged, RestoredFree };
+inline const char* Name(PlaceEvent e) { constexpr const char* n[]{ "born_direct", "re_hold", "released", "restored_staged", "restored_free" }; return n[int(e)]; }
+inline const char* Name(Hold h) { constexpr const char* n[]{ "free", "birth" }; return n[int(h)]; }
+// The one transition function. false: refused, nothing changed (each caller already checks the same condition; a refusal is a Ledger bug).
+inline constexpr bool Apply(PlaceState& s, PlaceEvent e) {
+    switch (e) {
+    case PlaceEvent::BornDirect: s = { Hold::Birth }; return true;
+    case PlaceEvent::ReHold: if (s.hold != Hold::Free) return false; s.hold = Hold::Birth; return true;
+    case PlaceEvent::Released: if (s.hold == Hold::Free) return false; s.hold = Hold::Free; return true;
+    case PlaceEvent::RestoredStaged: s.hold = Hold::Birth; return true;
+    case PlaceEvent::RestoredFree: s.hold = Hold::Free; return true;
+    }
+    return false;
+}  // a release lands asynchronously: only a lasting combination counts
+inline Window WindowNow(int screen, bool reset, bool panelCover) {
     Window w; w.cover = screen >= 2;
     if (!screen) { w.why = "no_screen"; return w; }
-    if (live && screen == 1 && !clockPending) { w.open = true; w.live = true; w.why = "live_road"; return w; }
     if (!spawnrule::Open(screen, reset)) { w.why = screen == 1 ? "in_play" : "map_without_x"; return w; }
     if (screen == 2 && !panelCover) { w.why = "x_panel_not_covering"; return w; }
-    if (clockPending) { w.why = "clock_pending"; return w; }
     w.open = true; w.why = screen == 3 ? "loading_screen" : "x_panel";
     return w;
 }
@@ -154,7 +161,7 @@ struct BirthBudget {
     int granted = 0;
     int limit = rules::maxCreatePerTick;   // creates per tick
     bool Admit(const Window& window, bool repair) {
-        if (!window.open || (repair && !window.cover) || granted >= limit) return false;
+        if (!window.open || (repair && !window.cover && !window.emptyCar) || granted >= limit) return false;
         ++granted;
         return true;
     }
@@ -166,7 +173,6 @@ struct BirthBudget {
 
 // ---------- 5 Siting: the birth pose, or one reason ----------
 // Sources only: the field box at the slot (Field Provider), the model's bounds, other vehicles (occupied), Health's spot verdict.
-struct Shape { double halfWidth = 1.2, halfLength = 2.3, height = 2, originAbove = 1; };  // originAbove: model origin over its lowest point
 struct Pose { double x = 0, y = 0, z = 0, heading = 0; };
 inline const char* VehicleSpacing(const Pose& site, double radius, double halfHeight,
                                  const Pose& other, double otherRadius, double otherHalfHeight) {
@@ -186,23 +192,19 @@ inline bool FloorAt(const fieldbox::Box& b, double x, double y, double& z) {
     const auto p0 = fieldbox::World(b, { 0, 0, -b.halfHeight });
     z = p0.z - (a.up.x * (x - p0.x) + a.up.y * (y - p0.y)) / a.up.z; return std::isfinite(z);
 }
-// lane: the lane point at the slot (x, y, heading; z is ignored: the floor gives the height). haveBox false: the provider gave none.
-inline Site Place(bool haveBox, const FvoFieldBoxV1& raw, Pose lane, const Shape& s, bool occupied, bool spotRejected) {
+// Simple traffic step 1 (2026-12-19): the spot's height is the route's own. Inside its tile box: that box's floor plane; otherwise (no box,
+// or a lane point the picked tile does not hold) the lane point's height. A height source only, never a refusal: the box no longer decides.
+inline Site SimpleSite(bool haveBox, const FvoFieldBoxV1& raw, Pose lane, double originAbove) {
     Site r; r.pose = lane;
-    if (spotRejected) { r.why = "health_rejected_spot"; return r; }
-    if (!haveBox) { r.why = "no_field_box"; return r; }                 // D11 shapes, unreadable boxes, no tile: no birth there
-    fieldbox::Box b; if (!fieldboxapi::ToBox(raw, b)) { r.why = "field_box_malformed"; return r; }
-    r.defaultBox = fieldboxapi::IsDefault(raw);
-    // 2026-11-22 (user): all routes are the same to birth. A hover tile's box bottom sits on the route line, so the bottom plane is its floor too;
-    // the autopilot decides drive or hover after birth.
-    if (!FloorAt(b, lane.x, lane.y, r.floor)) { r.why = "no_floor_plane"; return r; }
-    const auto l = fieldbox::Local(b, { lane.x, lane.y, r.floor });
-    if (std::fabs(l.y) > b.halfLength + .01) { r.why = "lane_point_outside_its_tile"; return r; }
-    if (std::fabs(l.x) + s.halfWidth + rules::fitMargin > b.halfWidth) { r.why = "model_wider_than_field"; return r; }
-    if (s.height + rules::dropMargin > 2 * b.halfHeight) { r.why = "model_taller_than_field"; return r; }
-    if (occupied) { r.why = "another_vehicle_there"; return r; }
-    r.pose.z = r.floor + s.originAbove + rules::dropMargin;
-    r.ok = true; r.why = r.defaultBox ? "default_box_floor" : "authored_box_floor";
+    if (!std::isfinite(lane.x) || !std::isfinite(lane.y) || !std::isfinite(lane.z) || !std::isfinite(lane.heading)) { r.why = "invalid_lane_point"; return r; }
+    r.floor = lane.z; r.why = "lane_point_height";
+    fieldbox::Box b; double floor = 0;
+    if (haveBox && fieldboxapi::ToBox(raw, b) && FloorAt(b, lane.x, lane.y, floor) &&
+        std::fabs(fieldbox::Local(b, { lane.x, lane.y, floor }).y) <= b.halfLength + .01) {
+        r.floor = floor; r.defaultBox = fieldboxapi::IsDefault(raw); r.why = r.defaultBox ? "default_box_floor" : "authored_box_floor";
+    }
+    r.pose.z = r.floor + originAbove + rules::dropMargin;
+    r.ok = true;
     return r;
 }
 
@@ -217,9 +219,6 @@ struct ObservedWait {
     }
 };
 inline bool SeatAttemptSpent(int reply,bool pending) {return !pending&&reply!=-3&&reply!=1;}
-inline bool ObserveSeatProof(bool proving,bool restoringAfterSeatRequest,bool models,bool body,bool sitting){
-    return (proving||restoringAfterSeatRequest)&&models&&body&&!sitting;
-}
 enum class Verdict : int { Proving, Healthy, Recovering, Broken, World };
 inline bool UncontrolledDescent(double side, double drop, unsigned long long ms) {
     if (ms < rules::fallSampleMinMs || ms > rules::fallSampleMaxMs) return false;
@@ -234,56 +233,47 @@ inline bool FellThroughWorld(bool belowMappedFloor, bool deepBelowBirth, bool de
 // Relocation (notes/RELOCATION_DOER_AND_COMMUNICATOR_20261120.md): a pair that is being relocated gets no fall verdict from distance or
 // descent; once its receipt says applied, the fall baseline is the destination instead of the birth height.
 inline bool DeepBelowBase(bool haveBase, double baseZ, double z) { return haveBase && z < baseZ - rules::fellBelow; }
+// Health only. Require both maps and the remembered lane to agree. Never use
+// this test to snap a vehicle to the nearest road or another level.
+struct BuriedRestore {
+    unsigned long long at=0;
+    double x=0,y=0,z=0;
+    bool Observe(bool eligible,unsigned long long now,double px,double py,double pz,
+                 double xy,double dz,int floors,double nav,double baked){
+        if(!eligible||!now||(floors&3)!=3||!std::isfinite(nav)||!std::isfinite(baked)||
+           !std::isfinite(px)||!std::isfinite(py)||!std::isfinite(pz)||!std::isfinite(dz)||
+           !(xy>=0&&xy<=8)||dz>=-2*rules::fellBelowFloor||
+           std::min(nav,baked)-pz<=rules::fellBelowFloor){at=0;return false;}
+        if(!at||now<at||now-at>2000||std::hypot(px-x,py-y,pz-z)>0.5){
+            at=now;x=px;y=py;z=pz;return false;
+        }
+        return now-at>=250;
+    }
+};
 inline bool JudgeFall(bool relocating, bool belowMappedFloor, bool deepBelowBase, bool descending) { return !relocating && FellThroughWorld(belowMappedFloor, deepBelowBase, descending); }
 inline const char* Name(Verdict v) { constexpr const char* n[]{ "proving", "healthy", "recovering", "broken", "world" }; return n[int(v)]; }
 struct Facts {
     bool taken = false, dead = false, outOnGround = false, fighting = false;   // the world's
-    bool unrecoverable = false, gaveUp = false;                                // broken at once
-    bool seated = false;                                                       // aboard, sitting (sit state 3), together
-    bool proving = false; bool proveExpired = false;                           // still being proved; its time ran out
-    bool bad = false; bool badWaitOver = false;                                // a driving pair that went wrong; waited long enough
+    bool gaveUp = false;                                                       // the car itself could not be made or found
+    bool bad = false; bool badWaitOver = false;                                // a driving car that went wrong; waited long enough
     const char* fault = nullptr;                                               // a fact seen at a step: no body, fell, floating
     bool spotFailed = false;                                                   // ST-C: failed two imperceptible spot tests (core FVO_SpotTestV1)
     bool misplaced = false;                                                    // ST-A3: off its lane or tipped at the arrival settle check
     const char* badWhy = nullptr;                                              // PF-1: which self-report made a driving pair bad (null: the core record)
-    const char* empty = nullptr;                                               // EV-1: why the vehicle has nobody of its pair aboard (null: not empty)
-    bool emptyConfirmed = false;                                               // EV-1: empty for rules::emptyConfirmMs of play
-    bool coverClosing = false;                                                 // CC-2: the cover owner says the cover is closing now
-    bool seatTriable = false;                                                  // CC-2a: both models loaded, so a seat could be tried
-    unsigned long long seatedWaitMs = 0;                                       // SR-2: play time seated while still being proved (waiting for release)
 };
 // SR-3 Demand: a new pair only when its route has trip room left beyond the pairs of that route still being proved. left < 0: unknown
 // (no limit applied).
 inline bool RouteHasRoom(int left, int provingSameRoute) { return left < 0 || provingSameRoute < left; }
-// KO-2a Handoff: a frozen (staged) pair the player took is released to the player; Handoff asks, the birth-hold service carries it out.
-inline bool ReleaseTaken(bool staged, bool taken) { return staged && taken; }
-// EV-1: is a handed-off traffic vehicle empty? Someone else in its driver's seat (the player, a companion, a job) is not empty: that is
-// not traffic's to judge. Returns the cause, or null.
-inline const char* EmptyCause(bool driverRef, bool driverDead, bool driverAboard, unsigned seatOccupant, unsigned driver) {
-    if (seatOccupant && seatOccupant != driver) return nullptr;
-    if (!driverRef) return "driver_gone";
-    if (driverDead) return "driver_dead";
-    if (!driverAboard) return "driver_out";
-    return nullptr;
-}
 struct Judgement { Verdict verdict = Verdict::Proving; Life life = Life::Proving; const char* why = ""; };
 inline Judgement Judge(const Facts& f) {
     if (f.taken) return { Verdict::World, Life::World, "taken_by_the_player" };
-    if (f.empty && f.emptyConfirmed) return { Verdict::Broken, Life::Broken, "empty_vehicle" };  // EV-1: both halves retired out of sight
     if (f.dead) return { Verdict::World, Life::World, "driver_dead" };
     if (f.fighting) return { Verdict::World, Life::World, "in_a_fight" };
     if (f.outOnGround) return { Verdict::World, Life::World, "driver_out_on_the_ground" };
-    if (f.unrecoverable) return { Verdict::Broken, Life::Broken, "core_record_broken" };
     if (f.gaveUp) return { Verdict::Broken, Life::Broken, "gave_up" };
     if (f.fault) return { Verdict::Broken, Life::Broken, f.fault };
     if (f.spotFailed) return { Verdict::Broken, Life::Broken, "failed_spot_test" };
     if (f.misplaced) return { Verdict::Broken, Life::Broken, "misplaced_at_arrival" };
-    // CC-2/CC-2a: a pair still being proved whose seat could be tried and did not take, when the cover closes, would fail in sight.
-    // One whose models never loaded is not judged here (behind the loading screen nothing can be tried: 2026-11-07 22:26, 57 of 57).
-    if (f.proving && f.coverClosing && f.seatTriable && !f.seated) return { Verdict::Broken, Life::Broken, "unproven_at_cover_end" };
-    // SR-2: a seated pair is never a seat failure; it has its own limit for the release (the route side's trip).
-    if (f.proving && f.seated) return f.seatedWaitMs >= rules::seatedNoTripMs ? Judgement{ Verdict::Broken, Life::Broken, "seated_no_trip" } : Judgement{ Verdict::Proving, Life::Proving, "seated_waiting" };
-    if (f.proving) return f.proveExpired ?Judgement{ Verdict::Broken, Life::Broken, "never_seated_in_time" } : Judgement{ Verdict::Proving, Life::Proving, f.seated ? "seated_waiting" : "waiting_for_seat" };
     if (f.bad) return f.badWaitOver ? Judgement{ Verdict::Broken, Life::Broken, f.badWhy ? f.badWhy : "did_not_recover" } : Judgement{ Verdict::Recovering, Life::Recovering, f.badWhy ? f.badWhy : "recovering" };
     return { Verdict::Healthy, Life::Driving, "healthy" };
 }
@@ -291,12 +281,6 @@ inline Judgement Judge(const Facts& f) {
 // What a pair still waits for, in the order the flow needs it (Ledger: a wait always names its reason).
 inline const char* Waiting(bool vehicleModel, bool driverModel, bool body, bool aboard, bool sitting) {
     return !vehicleModel ? "no_vehicle_model" : !driverModel ? "no_driver_model" : !body ? "no_physics_body" : !aboard ? "not_aboard" : !sitting ? "not_sitting" : "waiting_release";
-}
-
-// ---------- 8 Handoff ----------
-// Released once Health says healthy and the body stands where Siting put it (settled onto the floor, or up to the drop below it).
-inline bool Release(bool healthySeated, bool hasBody, double dx, double dy, double dropBelowBirth) {
-    return healthySeated && hasBody && std::hypot(dx, dy) < 1.5 && dropBelowBirth > -1.5 && dropBelowBirth < 4.0;
 }
 
 // ---------- 9 Retirement: the only remover ----------
@@ -309,7 +293,6 @@ inline bool QueueFallRetirement(Verdict verdict, Life life, bool uncontrolled, b
 inline double RetirementDistance(double horizontal, double vertical, bool fell) {
     return fell ? std::hypot(horizontal, vertical) : horizontal;
 }
-inline bool RetirementConcealed(bool beyondNotice, int exposure) { return beyondNotice && exposure == 2; }
 inline bool DeepFallCandidate(bool fell, double depth, double notice) {
     return fell && std::isfinite(depth) && std::isfinite(notice) && notice > 0 && depth >= notice;
 }
@@ -345,19 +328,17 @@ inline Removal ArbitratePopulation(const PopulationRequest& request, BirthBudget
         return {false, "birth_budget_or_window"};
     return {true, "birth_granted"};
 }
-// Card CP-1: is one half of a pair unseen? farOutOfSight is the standing rule (far and out of the view or line of sight). With camera
-// prediction on, a half is also unseen when it is out of view now and the camera is not about to turn onto it (cameraAhead code 0);
-// prediction only widens the rule, never narrows it. Codes 1-3 (in view, comes into view, unknown) leave the standing rule alone.
+// Simple traffic step 2 (2026-12-19, E2): is one half of a pair unseen? beyond = past the notice distance; exposure 2 = the rays
+// find the line of sight blocked (the standing rule). driverSeen = the engine's visibility mask on the pair's driver (1 seen, 0 hidden,
+// -1 unknown). E2 is used only to refuse (design table): a seen driver keeps the pair even when the rays say hidden. A hidden driver
+// never frees a car by itself: the hull can stand past a corner the driver is behind.
 struct Unseen { bool yes = false; const char* rule = ""; };
-inline Unseen DeepFallUnseen(int cameraAhead) {
-    if (cameraAhead == 0) return { true, "deep_fall_out_of_view" };
-    return { false, cameraAhead == 1 ? "deep_fall_in_view" : cameraAhead == 2 ? "deep_fall_comes_into_view" : "deep_fall_camera_unknown" };
-}
-inline Unseen HalfUnseen(bool hasModel, bool farOutOfSight, bool predictionOn, int cameraAhead) {
+inline Unseen HalfUnseen(bool hasModel, bool beyond, int driverSeen, int exposure) {
     if (!hasModel) return { true, "no_model" };
-    if (farOutOfSight) return { true, "far_and_out_of_sight" };
-    if (predictionOn && cameraAhead == 0) return { true, "camera_prediction" };
-    return { false, predictionOn ? (cameraAhead == 1 ? "in_view" : cameraAhead == 2 ? "comes_into_view" : cameraAhead == 3 ? "turn_unknown" : "near") : "near_or_in_view" };
+    if (!beyond) return { false, "near" };
+    if (driverSeen == 1) return { false, "driver_seen" };
+    if (exposure == 2) return { true, "far_and_out_of_sight" };
+    return { false, "far_in_sight_or_unknown" };
 }
 
 // ---------- 10 Ledger: one line per window ----------

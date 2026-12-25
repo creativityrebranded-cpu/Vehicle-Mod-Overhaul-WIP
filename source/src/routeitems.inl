@@ -397,7 +397,7 @@ void ItemsDraw(Pen& pen, uptr movie, const routemap::Camera& c, const trafficdat
     // the drive preview: the line coloured by speed and its event markers
     // PERF-1: the same lines as before, drawn as few strokes as possible: one stroke per run of one colour, points closer than kMinPx on
     // screen to the last one drawn are skipped (the last point of every run is always drawn), and only on-screen markers get a label.
-    constexpr double kMinPx = 3.0; constexpr int kMaxLabels = 24;
+    constexpr double kMinPx = 3.0; 
     const double W = g_ui.width, H = g_ui.height;
     auto onScreen = [&](double x, double y) { return x >= -20 && y >= -20 && x <= W + 20 && y <= H + 20; };
     struct Stroke { Pen& pen; unsigned col = 0; double width = 0, alpha = 0; bool open = false; double lx = 0, ly = 0; int segs = 0;

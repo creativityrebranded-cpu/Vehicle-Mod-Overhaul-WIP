@@ -16,13 +16,13 @@
 // every collision. The rover is kept upright (yaw only).
 namespace vehicleflight
 {
+	bool EmptyHeld(std::uint32_t vehicleId);  // an empty far vehicle FVO is holding still (any thread)
 	bool Install();  // hooks the vehicle physics step
 	void BeginFrame(); // revoke previous-frame command ownership before decision systems run
 	void Tick();     // per frame, main thread (frame task)
 	void LoadReset(); // discard hover/body state before a different save replaces the rover
-	void ArmFarDispatch(std::uint32_t vehicleId, std::uint32_t driverId, double x, double y, double z);
-	bool HasPendingFarDispatch(std::uint32_t vehicleId);
 	bool FleetRailActive(std::uint32_t vehicleId);
+	bool FleetRailReferenceMode(std::uint32_t vehicleId);
 	bool Active();
     bool RouteTripActive(std::uint32_t vehicleId);
     bool BirthControlReady(std::uint32_t vehicleId);
@@ -44,6 +44,8 @@ namespace vehicleflight
 	// The same from a profile's goal (vcontract::Goal): the nav settings and the target in one call. The one drive call for goal-driven pilots.
 	bool PilotFly(int pilot, std::uintptr_t vehicle, const vcontract::Goal& goal, unsigned timeoutMs = 0, bool keepGoing = true);
 	bool PilotActive(int pilot);
+	// Rail first (2026-12-24): the car this pilot slot flies with nobody's job (0: none). Main thread.
+	std::uint32_t VehicleOwnedPilot(int pilot);
 	// A traffic pilot held still far from the player (1 km or more; it flies on within 900 m): its job and trip wait, not stuck.
 	bool PilotHeldFar(int pilot);
 	// Height of `vehicle` over the ground this pilot last read (0 = the player's rover); NaN when not known.
@@ -150,6 +152,8 @@ namespace vehicleflight
 	// H1 (strip build 4): the Census copy says this traffic pair is broken or retiring (Health's verdict, the addon's Census). Readers
 	// (Keep in sight) use this, never a health judgement of their own.
 	bool CensusBroken(std::uint32_t vehicle);
+	int FleetRailState(unsigned vehicle);
+	bool FleetRailPoint(unsigned vehicle, float out[3]);  // the point of its line a fleet car is at; false off the rail
 
 	// The navigation settings of a profile (vcontract::Goal::nav) travel with the goal: PilotFly(pilot, vehicle, Goal) stores them; nothing else sets them.
 

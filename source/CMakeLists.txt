@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(FlyingVehicleOverhaul VERSION 1.2.1 LANGUAGES CXX)
+project(FlyingVehicleOverhaul VERSION 1.4.0 LANGUAGES CXX)
 add_executable(observations_test tests/observations_test.cpp)
 target_compile_features(observations_test PRIVATE cxx_std_20)
 target_include_directories(observations_test PRIVATE src)
@@ -7,10 +7,6 @@ target_include_directories(observations_test PRIVATE src)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-add_executable(native_movement_output_test tests/native_movement_output_test.cpp)
-target_include_directories(native_movement_output_test PRIVATE src)
-add_executable(native_movement_controller_test tests/native_movement_controller_test.cpp src/native_movement_controller.cpp)
-target_include_directories(native_movement_controller_test PRIVATE src)
 add_executable(boardinggate_test tests/boardinggate_test.cpp src/hook.cpp)
 target_include_directories(boardinggate_test PRIVATE src)
 target_compile_definitions(boardinggate_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
@@ -18,6 +14,9 @@ add_executable(hudspread_test tests/hudspread_test.cpp)
 target_include_directories(hudspread_test PRIVATE src)
 add_executable(trafficdata_test tests/trafficdata_test.cpp)
 target_include_directories(trafficdata_test PRIVATE src)
+add_executable(roadwidth_test tests/roadwidth_test.cpp)
+target_include_directories(roadwidth_test PRIVATE src)
+target_compile_features(roadwidth_test PRIVATE cxx_std_20)
 add_executable(trafficroute_test tests/trafficroute_test.cpp)
 target_include_directories(trafficroute_test PRIVATE src)
 add_executable(trafficarrival_test tests/trafficarrival_test.cpp)
@@ -96,9 +95,8 @@ add_library(FlyingVehicleOverhaul SHARED
     src/modeladmission.cpp
     src/trafficprofile.cpp
     src/lifecycle.cpp
-    src/native_movement_controller.cpp src/native_movement_engine.cpp src/native_movement_probe.cpp
-    src/main_vehicle.cpp src/resources.cpp src/api_client.cpp src/vehicle_probe.cpp src/hoverui.cpp src/realvehicles.cpp src/ringroad.cpp src/routeprobes.cpp src/api_traffic.cpp src/crash.cpp
-    src/npcvehicles.cpp src/flightsave.cpp src/vehicleaim.cpp src/passenger.cpp src/pilotquest.cpp src/vehicleworld.cpp src/navmap.cpp src/navfield.cpp src/environment.cpp src/traffic.cpp src/context.cpp src/viewdist.cpp src/vehiclekeep.cpp src/loadedarea.cpp src/vcontract.cpp src/profiles.cpp src/modscene.cpp src/scantarget.cpp src/bindings.cpp src/inputgate.cpp src/controlspage.cpp src/vehiclediag.cpp src/secretunpause.cpp src/vehiclehits.cpp src/features.cpp src/navseed.cpp src/mappoints.cpp src/routeedit.cpp src/disableguard.cpp src/mapguard.cpp src/cellbake.cpp src/routesurvey.cpp src/hazardfield.cpp src/navprobe.cpp src/navmesh.cpp
+    src/main_vehicle.cpp src/resources.cpp src/api_client.cpp src/vehicle_probe.cpp src/hoverui.cpp src/realvehicles.cpp src/cartrack.cpp src/memwatch.cpp src/ringroad.cpp src/routeprobes.cpp src/api_traffic.cpp src/crash.cpp
+    src/npcvehicles.cpp src/flightsave.cpp src/vehicleaim.cpp src/passenger.cpp src/pilotquest.cpp src/vehicleworld.cpp src/navmap.cpp src/navfield.cpp src/environment.cpp src/traffic.cpp src/context.cpp src/viewdist.cpp src/vehiclekeep.cpp src/renderwatch.cpp src/roadtrial.cpp src/loadedarea.cpp src/vcontract.cpp src/profiles.cpp src/modscene.cpp src/scantarget.cpp src/bindings.cpp src/inputgate.cpp src/controlspage.cpp src/vehiclediag.cpp src/secretunpause.cpp src/vehiclehits.cpp src/features.cpp src/navseed.cpp src/mappoints.cpp src/routeedit.cpp src/disableguard.cpp src/mapguard.cpp src/cellbake.cpp src/routesurvey.cpp src/roadshapes.cpp src/worldroad.cpp src/hazardfield.cpp src/navprobe.cpp src/navmesh.cpp
     src/vehicleflight.cpp src/vehiclecamera.cpp src/shipmodel.cpp src/shipvehicle.cpp
     src/flightmodel.cpp src/flighttune.cpp src/camtune.cpp)
 sp_options(FlyingVehicleOverhaul)
@@ -123,8 +121,6 @@ sp_options(traffic_compatibility_test)
 add_executable(routeclearance_test tests/routeclearance_test.cpp)
 sp_options(routeclearance_test)
 
-add_executable(trustzone_test tests/trustzone_test.cpp)
-sp_options(trustzone_test)
 add_executable(trafficpair_test tests/trafficpair_test.cpp)
 sp_options(trafficpair_test)
 
@@ -132,6 +128,17 @@ sp_options(trafficpair_test)
 # keep all of it. With ON build only these two targets: cmake --build <dir> --config Release --target FlyingVehicleOverhaul FVO_Traffic. Run the
 # offline suites from a normal build (they test the logger itself).
 option(FVO_RELEASE "Build the DLLs for publishing, without logging and diagnostics" OFF)
+option(FVO_LITE "Player-only flight in the standalone core" OFF)
+if(FVO_LITE)
+    target_compile_definitions(FlyingVehicleOverhaul PRIVATE FVO_LITE)
+endif()
+option(FVO_STREAM_TRIAL "Diagnostic only: request off-grid preloads after cover service" OFF)
+if(FVO_STREAM_TRIAL)
+    if(FVO_RELEASE)
+        message(FATAL_ERROR "Experimental cell submissions require a diagnostic build")
+    endif()
+    target_compile_definitions(FlyingVehicleOverhaul PRIVATE FVO_STREAM_TRIAL)
+endif()
 if(FVO_RELEASE)
     foreach(target sp_common FlyingVehicleOverhaul FVO_Traffic)
         target_compile_definitions(${target} PRIVATE FVO_RELEASE)
@@ -189,6 +196,8 @@ sp_options(physicssetup_test)
 
 add_executable(physicsstep_test tests/physicsstep_test.cpp)
 sp_options(physicsstep_test)
+add_executable(cellgrid_test tests/cellgrid_test.cpp)
+sp_options(cellgrid_test)
 
 add_executable(vtolphysics_test tests/vtolphysics_test.cpp)
 sp_options(vtolphysics_test)
@@ -455,6 +464,12 @@ target_compile_features(spawnhealth_test PRIVATE cxx_std_20)
 add_executable(spawnflow_test tests/spawnflow_test.cpp)
 target_include_directories(spawnflow_test PRIVATE src)
 target_compile_features(spawnflow_test PRIVATE cxx_std_20)
+add_executable(pairlease_test tests/pairlease_test.cpp)
+target_include_directories(pairlease_test PRIVATE src)
+target_compile_features(pairlease_test PRIVATE cxx_std_20)
+add_executable(stepreceipt_test tests/stepreceipt_test.cpp)
+target_include_directories(stepreceipt_test PRIVATE src)
+target_compile_features(stepreceipt_test PRIVATE cxx_std_20)
 add_executable(vehiclevel_test tests/vehiclevel_test.cpp)
 target_include_directories(vehiclevel_test PRIVATE src)
 target_compile_features(vehiclevel_test PRIVATE cxx_std_20)
@@ -470,6 +485,16 @@ target_compile_features(boostneed_test PRIVATE cxx_std_20)
 add_executable(railturn_test tests/railturn_test.cpp)
 target_include_directories(railturn_test PRIVATE src)
 target_compile_features(railturn_test PRIVATE cxx_std_20)
+add_executable(roadshapes_test tests/roadshapes_test.cpp)
+target_include_directories(roadshapes_test PRIVATE src)
+target_compile_features(roadshapes_test PRIVATE cxx_std_20)
+add_executable(roadlearn_test tests/roadlearn_test.cpp)
+target_include_directories(roadlearn_test PRIVATE src)
+target_compile_features(roadlearn_test PRIVATE cxx_std_20)
+add_executable(road_coverage tools/road_coverage.cpp)
+target_include_directories(road_coverage PRIVATE src)
+target_compile_features(road_coverage PRIVATE cxx_std_20)
+target_compile_definitions(road_coverage PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
 add_executable(roadfit_test tests/roadfit_test.cpp)
 target_include_directories(roadfit_test PRIVATE src)
 target_compile_features(roadfit_test PRIVATE cxx_std_20)
@@ -520,3 +545,45 @@ target_compile_features(stockfloat_test PRIVATE cxx_std_20)
 
 add_executable(fleetrail_policy_test tests/fleetrail_policy_test.cpp)
 target_include_directories(fleetrail_policy_test PRIVATE src)
+
+add_executable(trafficlod_test tests/trafficlod_test.cpp)
+sp_options(trafficlod_test)
+
+add_executable(residency_test tests/residency_test.cpp)
+sp_options(residency_test)
+
+add_executable(roadtrial_test tests/roadtrial_test.cpp)
+target_include_directories(roadtrial_test PRIVATE src)
+target_compile_definitions(roadtrial_test PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+
+add_executable(pairpass_test tests/pairpass_test.cpp)
+target_include_directories(pairpass_test PRIVATE src)
+target_compile_definitions(pairpass_test PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+
+add_executable(renderwatch_test tests/renderwatch_test.cpp)
+target_link_libraries(renderwatch_test PRIVATE d3d12 dxgi)
+target_include_directories(renderwatch_test PRIVATE src)
+target_compile_definitions(renderwatch_test PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+add_executable(trafficground_test tests/trafficground_test.cpp)
+target_include_directories(trafficground_test PRIVATE src)
+target_compile_features(trafficground_test PRIVATE cxx_std_20)
+
+add_executable(cartrack_test tests/cartrack_test.cpp)
+target_compile_features(cartrack_test PRIVATE cxx_std_20)
+
+target_link_options(FlyingVehicleOverhaul PRIVATE /MAP)
+
+add_executable(memwatch_test tests/memwatch_test.cpp src/memwatch.cpp)
+target_compile_features(memwatch_test PRIVATE cxx_std_20)
+
+add_executable(wallpass_test tests/wallpass_test.cpp)
+target_include_directories(wallpass_test PRIVATE src)
+target_compile_features(wallpass_test PRIVATE cxx_std_20)
+
+add_executable(continuousrail_test tests/continuousrail_test.cpp)
+target_include_directories(continuousrail_test PRIVATE src)
+target_compile_features(continuousrail_test PRIVATE cxx_std_20)
+
+add_executable(virtualphysics_test tests/virtualphysics_test.cpp)
+target_include_directories(virtualphysics_test PRIVATE src)
+target_compile_features(virtualphysics_test PRIVATE cxx_std_20)

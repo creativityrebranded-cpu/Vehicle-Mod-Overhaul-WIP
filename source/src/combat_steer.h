@@ -267,29 +267,6 @@ inline V3 LeaderFollowing(const Agent& a, const Body& leader, V3 slot, const Bod
     }
     return f + Separation(a, mates, count, 10.0);
 }
-// Path following: predict half a second ahead; off the corridor -> seek the path point 5 m on from the nearest one.
-inline V3 PathFollowing(const Agent& a, const V3* path, int count, double corridor, int* segment = nullptr)
-{
-    if (count < 2) return count == 1 ? Seek(a, path[0]) : V3{};
-    const V3 future = a.pos + a.vel * 0.5;
-    double best = 1e18;
-    V3 nearest{};
-    int seg = 0;
-    double along = 0;
-    for (int i = 0; i + 1 < count; ++i) {
-        const V3 ab = path[i + 1] - path[i];
-        const double l2 = std::max(1e-9, Dot(ab, ab));
-        const double t = std::clamp(Dot(future - path[i], ab) / l2, 0.0, 1.0);
-        const V3 p = path[i] + ab * t;
-        const double d = Len(future - p);
-        if (d < best) { best = d; nearest = p; seg = i; along = t; }
-    }
-    if (segment) *segment = seg;
-    const V3 dir = Norm(path[seg + 1] - path[seg]);
-    const V3 target = nearest + dir * 5.0;
-    if (best <= corridor && !(seg + 2 == count && along > 0.99)) return Seek(a, target) * 0.3;  // inside: a light pull along the path
-    return Seek(a, target);
-}
 
 // ---- Combination: prioritized truncated weighted sum ----
 struct Combiner

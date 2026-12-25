@@ -7,6 +7,7 @@ using Guard = std::lock_guard<std::recursive_mutex>;
 void Allow(bool allowed);
 void SaveReady(bool ready);
 void BeginLoad();
+void NoteLoadedName(const std::string& name);
 // The rail retains control while a save briefly pauses its physical writes.
 bool FleetRailAllowed();
 bool FleetRailWritesAllowed();

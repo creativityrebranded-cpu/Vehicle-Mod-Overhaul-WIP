@@ -30,7 +30,6 @@ inline constexpr double pad = .15;           // a measured face reaches this far
                                              // highest hit itself (E: padded above, a 0.30 m tyre-beam hit read 0.45, over the 0.35 climb)
 inline constexpr double walk = 2.0;          // not-measured space is cut to the field in steps this long
 inline constexpr double beyond = 6.0;        // not measured past the far end of the volume, this deep
-inline constexpr double curtain = .25;       // half width of the not-measured strip beside the volume
 inline constexpr double minGap = .2;         // shorter not-measured remainders are not worth a shape
 }
 struct Counts { int solid = 0, doubt = 0, unmeasured = 0, dropped = 0, byObject = 0, remembered = 0; };

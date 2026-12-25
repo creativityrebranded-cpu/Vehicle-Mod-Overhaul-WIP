@@ -243,28 +243,9 @@ inline V3 BoxSlot(int slot, double seconds)
     default: return { 0, -14, 0 };
     }
 }
-// Convoy attack order: escorts first (the nearest), then the cargo vehicle, else the nearest.
-inline int ConvoyTarget(const Unit& me, const Unit* units, int count)
-{
-    int best = -1, bestClass = 9;
-    double bestD = 1e18;
-    for (int i = 0; i < count; ++i) {
-        const int cls = units[i].escort ? 0 : units[i].cargo ? 1 : 2;
-        const double d = steer::Len(units[i].body.pos - me.body.pos);
-        if (cls < bestClass || (cls == bestClass && d < bestD)) { best = i; bestClass = cls; bestD = d; }
-    }
-    return best;
-}
 // Convoy defence: the formation slot of defender `rank` around the leader (left, right, behind, then wider), and whether it is one of the pair
 // that breaks off to intercept (the two defenders nearest the attacker).
 inline V3 ConvoySlot(int rank) { const int ring = rank / 3; const double s = 12.0 + ring * 8.0; return rank % 3 == 0 ? V3{ -s, -4, 0 } : rank % 3 == 1 ? V3{ s, -4, 0 } : V3{ 0, -s - 4, 0 }; }
-inline bool InterceptPair(const Body* defenders, int count, int me, const V3& attacker)
-{
-    int closer = 0;
-    const double mine = steer::Len(defenders[me].pos - attacker);
-    for (int i = 0; i < count; ++i) if (i != me && steer::Len(defenders[i].pos - attacker) < mine) ++closer;
-    return closer < 2;
-}
 
 struct TState
 {

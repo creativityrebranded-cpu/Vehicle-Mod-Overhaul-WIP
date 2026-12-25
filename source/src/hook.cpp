@@ -115,4 +115,58 @@ namespace hook
 		logger::Write("Hook: installed at %p", reinterpret_cast<void*>(target));
 		return true;
 	}
+
+	bool InstallOrChain(std::uintptr_t target, const std::uint8_t* expected, std::size_t prologueLen, void* detour, void** original)
+	{
+		if (!target || !detour || !original) return false;
+		if (prologueLen >= kJumpSize && std::memcmp(reinterpret_cast<const void*>(target), expected, prologueLen) == 0)
+			return Install(target, expected, prologueLen, detour, original);
+
+		const auto* code = reinterpret_cast<const std::uint8_t*>(target);
+		// Case 1: another plugin installed an absolute jump (FF 25 00 00 00 00 <8-byte addr>).
+		static const std::uint8_t kAbsJmp[6] = { 0xFF, 0x25, 0x00, 0x00, 0x00, 0x00 };
+		if (std::memcmp(code, kAbsJmp, 6) == 0) {
+			std::uint64_t prev = 0;
+			std::memcpy(&prev, code + 6, 8);
+			if (!prev) return false;
+			DWORD oldProtect = 0;
+			if (!VirtualProtect(reinterpret_cast<void*>(target), kJumpSize, PAGE_EXECUTE_READWRITE, &oldProtect)) return false;
+			const auto next = reinterpret_cast<std::uint64_t>(detour);
+			std::memcpy(reinterpret_cast<void*>(target + 6), &next, 8);
+			VirtualProtect(reinterpret_cast<void*>(target), kJumpSize, oldProtect, &oldProtect);
+			FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<void*>(target), kJumpSize);
+			*original = reinterpret_cast<void*>(prev);
+			logger::Write("Hook: chained over existing FF 25 hook at %p (previous %p)", reinterpret_cast<void*>(target), *original);
+			return true;
+		}
+		// Case 2: another plugin (e.g. MinHook) installed a 5-byte relative jump (E9 <rel32>).
+		if (code[0] == 0xE9) {
+			std::int32_t rel = 0;
+			std::memcpy(&rel, code + 1, 4);
+			const auto prev = target + 5 + rel;
+			auto* relay = static_cast<std::uint8_t*>(NearRelay(target));
+			if (!relay) return false;
+			WriteJump(relay, reinterpret_cast<std::uint64_t>(detour));
+			DWORD old = 0;
+			if (!VirtualProtect(relay, kJumpSize, PAGE_EXECUTE_READ, &old)) {
+				VirtualFree(relay, 0, MEM_RELEASE);
+				return false;
+			}
+			FlushInstructionCache(GetCurrentProcess(), relay, kJumpSize);
+			DWORD oldProtect = 0;
+			if (!VirtualProtect(reinterpret_cast<void*>(target), 5, PAGE_EXECUTE_READWRITE, &oldProtect)) {
+				VirtualFree(relay, 0, MEM_RELEASE);
+				return false;
+			}
+			const auto newRel = static_cast<std::int32_t>(reinterpret_cast<std::intptr_t>(relay) - static_cast<std::intptr_t>(target + 5));
+			std::memcpy(reinterpret_cast<void*>(target + 1), &newRel, 4);
+			VirtualProtect(reinterpret_cast<void*>(target), 5, oldProtect, &oldProtect);
+			FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<void*>(target), 5);
+			*original = reinterpret_cast<void*>(prev);
+			logger::Write("Hook: chained over existing E9 hook at %p (previous %p)", reinterpret_cast<void*>(target), *original);
+			return true;
+		}
+		logger::Write("Hook: target %p does not match expected bytes or a chainable jump; not installed", reinterpret_cast<void*>(target));
+		return false;
+	}
 }

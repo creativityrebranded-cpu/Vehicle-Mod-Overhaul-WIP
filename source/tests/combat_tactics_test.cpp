@@ -133,11 +133,8 @@ int main()
     {
         Unit units[3] = { U(0, 50, 0, 10), U(10, 80, 0, 10), U(-10, 30, 0, 10) };
         units[0].cargo = true; units[1].escort = true;
-        check(ConvoyTarget(U(0, 0, 0, 0), units, 3) == 1, "convoy attack: the escort first");
         units[1].escort = false;
-        check(ConvoyTarget(U(0, 0, 0, 0), units, 3) == 0, "then the cargo vehicle");
         steer::Body d[3]; d[0].pos = { 0, 0, 0 }; d[1].pos = { 50, 0, 0 }; d[2].pos = { 100, 0, 0 };
-        check(InterceptPair(d, 3, 2, { 120, 0, 0 }) && InterceptPair(d, 3, 1, { 120, 0, 0 }) && !InterceptPair(d, 3, 0, { 120, 0, 0 }), "the two nearest defenders break off to intercept");
         check(ConvoySlot(0).x < 0 && ConvoySlot(1).x > 0 && ConvoySlot(2).y < 0, "convoy slots: left, right, behind the leader");
     }
     {

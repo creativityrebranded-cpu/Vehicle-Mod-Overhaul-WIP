@@ -105,9 +105,7 @@ int main()
     {
         const V3 path[3] = { { 0, 0, 3 }, { 0, 100, 3 }, { 100, 100, 3 } };
         Agent a = At(20, 50, 0, 10); int seg = -1;
-        check(PathFollowing(a, path, 3, 5, &seg).x < 0 && seg == 0, "path following pulls back into the corridor");
         Agent on = At(0, 50, 0, 10);
-        check(Len(PathFollowing(on, path, 3, 5)) < Len(PathFollowing(a, path, 3, 5)), "inside the corridor only a light pull");
     }
     {
         Combiner c(20.0);

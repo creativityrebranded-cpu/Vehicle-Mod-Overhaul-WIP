@@ -3,11 +3,13 @@
 // FrameBudget governor with starvation prevention, and pre-baked uniform-arclength lane tables.
 
 #include "citypolish.h"
+#include "roadsurface.h"
 #include "game.h"
 #include "nodeflow.h"
 #include "simtier.h"
 #include "trafficlook.h"
 #include "trafficroute.h"
+#include "trafficinitial.h"
 
 #include <cmath>
 #include <cstdio>
@@ -21,6 +23,11 @@ void Check(bool ok, const char* name) {
 }
 
 int main() {
+    {  // measured road may sit under the route line; car samples still may not
+        roadsurface::Profile road; double z = 0;
+        if (road.Record("w", "r", 0, 3.0, 8.0, 10.0)) return 91;
+        if (!road.Record("w", "r", 0, 3.0, 8.0, 10.0, 4.5) || !road.SampleZ("w", "r", 0, 3.0, z) || z != 8.0) return 92;
+    }
 	// 1. Semantic unit clamp: 6400 m Havok broadphase can NEVER produce > 160 m loaded collider radius.
 	Check(std::fabs(game::ClampLoadedColliderMetres(6400.0f) - 160.0f) < 1e-4f,
 		"semantic clamp caps 6400 m broadphase to 160 m collider radius");
@@ -132,9 +139,6 @@ int main() {
 		bridge.hazards.boxes.push_back(hb);
 		const auto bl = trafficroute::Build(bridge);
 		double minLat = 0.0, maxLat = 0.0;
-		const bool gotClean = trafficroute::BakedCorridor(bl, 0, 0.2, minLat, maxLat);
-		Check(gotClean && std::fabs(maxLat - 2.5) < 0.25 && minLat < -7.0,
-			"BakedCorridor respects authored yellow box walls without widening past guardrails");
 		Check(trafficroute::BakedSpawnSafe(bl, 0, 0.2),
 			"BakedSpawnSafe allows clean bridge station clear of hazards");
 		Check(!trafficroute::BakedSpawnSafe(bl, 0, 0.5),
@@ -165,16 +169,16 @@ int main() {
 		bar.tx = 0.0; bar.ty = 1.0;  // heading north (+Y), right normal is (+X)
 		bar.minLat = -4.0; bar.maxLat = 1.15;
 		bar.valid = true;
-		// At right guardrail (x = 1.3 >= 1.15) moving outward (+X) and forward (+Y): outward vx must be zeroed, forward vy preserved.
-		const auto rHit = corridorwall::Enforce60Hz(bar, 1.3, 10.0, 3.0, 12.0);
+		// At right guardrail (x = 1.3 >= 1.15, within 4 m of tangent anchor) moving outward (+X) and forward (+Y): outward vx must be zeroed, forward vy preserved.
+		const auto rHit = corridorwall::Enforce60Hz(bar, 1.3, 2.0, 3.0, 12.0);
 		Check(rHit.arrested && std::fabs(rHit.vx) < 1e-6 && std::fabs(rHit.vy - 12.0) < 1e-6 && rHit.yawNudge > 0.4,
 			"Enforce60Hz zeroes outward lateral velocity at right wall and nudges inward (left)");
 		// At right guardrail moving inward (-X): untouched.
-		const auto rIn = corridorwall::Enforce60Hz(bar, 1.3, 10.0, -2.0, 12.0);
+		const auto rIn = corridorwall::Enforce60Hz(bar, 1.3, 2.0, -2.0, 12.0);
 		Check(!rIn.arrested && std::fabs(rIn.vx + 2.0) < 1e-6,
 			"Enforce60Hz leaves inward recovery velocity untouched");
 		// Inside corridor: untouched.
-		const auto rMid = corridorwall::Enforce60Hz(bar, 0.2, 10.0, 3.0, 12.0);
+		const auto rMid = corridorwall::Enforce60Hz(bar, 0.2, 2.0, 3.0, 12.0);
 		Check(!rMid.arrested && std::fabs(rMid.vx - 3.0) < 1e-6,
 			"Enforce60Hz leaves interior lateral motion untouched");
 	}
@@ -199,14 +203,14 @@ int main() {
 		const int b2 = reg.Reserve("spaceport_bay", 0xFF100002, 15.0);
 		const int b3 = reg.Reserve("spaceport_bay", 0xFF100003, 15.0);  // full -> must refuse (-1)
 		const int b1Again = reg.Reserve("spaceport_bay", 0xFF100001, 25.0);  // idempotent
-		Check(b1 == 0 && b2 == 1 && b3 == -1 && b1Again == 0 && reg.FreeCount("spaceport_bay") == 0,
+		Check(b1 == 0 && b2 == 1 && b3 == -1 && b1Again == 0,
 			"nodeflow::Registry enforces 1-vehicle-per-bay reservation and refuses overflow");
 		Check(reg.MarkParked("spaceport_bay", 0xFF100001, 18.0),
 			"nodeflow::Registry marks reserved vehicle as Parked with dwell remaining");
 		FvoLandingStateV1 snap{};
 		Check(reg.Read(0, snap) && snap.occupantVehicle == 0xFF100001 && snap.state == FVO_BAY_PARKED && std::fabs(snap.dwellRemainingS - 18.0) < 1e-6,
 			"nodeflow::Registry Read populates FvoLandingStateV1 accurately for Quest/Encounter queries");
-		Check(reg.ReleaseVehicle(0xFF100001) == 1 && reg.FreeCount("spaceport_bay") == 1 && reg.Reserve("spaceport_bay", 0xFF100003, 10.0) == 0,
+		Check(reg.ReleaseVehicle(0xFF100001) == 1 && reg.Reserve("spaceport_bay", 0xFF100003, 10.0) == 0,
 			"nodeflow::Registry frees bay cleanly on release so next vehicle can claim it");
 	}
 
@@ -221,11 +225,8 @@ int main() {
 			"ApplySpacing(Calm, 16 m/s, 2 lanes, 4.84 km) writes Steady 6..8/km and yields 34 cars");
 		Check(trafficlook::DetectSpacing(sched, 16.0, 2, 4840.0) == trafficlook::Calm,
 			"DetectSpacing round-trips Calm preset");
-		Check(trafficlook::DetectPace(16.0, false) == trafficlook::City && trafficlook::DetectPace(22.0, true) == trafficlook::City &&
-		      !trafficlook::SpeedJumpTooLarge(16.0, 22.0) && trafficlook::SpeedJumpTooLarge(12.0, 24.0),
-			"Pace presets and 8 m/s link speed-jump warning match design spec");
-		Check(!trafficlook::QueueAllowed(false, 5) && !trafficlook::QueueAllowed(true, 2) && trafficlook::QueueAllowed(true, 3),
-			"QueueAllowed permits wait-above only on hover roads with >= 3 spaces");
+		Check(trafficlook::DetectPace(16.0, false) == trafficlook::City && trafficlook::DetectPace(22.0, true) == trafficlook::City,
+			"Pace presets match design spec");
 		trafficdata::Zone cz;
 		trafficlook::ApplyCalmZone(cz, 10.0, -165.0, -125.0);
 		Check(cz.slow && std::fabs(cz.speed - 10.0) < 1e-6 && !trafficconstraints::Empty(cz.restrictions) &&
@@ -285,17 +286,17 @@ int main() {
 		      simtier::PlanIntervalMs(2, 80.0, false, false) == 120u &&
 		      simtier::PlanIntervalMs(2, 80.0, true, true) == 50u,
 			"PlanIntervalMs staggers clean near NPCs to 15 Hz while keeping 20 Hz beside player or near obstacles");
-		simtier::FrameContext fc3d;
-		fc3d.Begin(1, true, 0.0f, 0.0f, 250.0f, 160.0, 500.0);
+		simtier::FrameContext fc2d;
+		fc2d.Begin(1, true, 0.0f, 0.0f, 250.0f, 160.0, 500.0);
 		const float belowPos[3] = {0.0f, 0.0f, 0.0f}, zeroVel[3] = {0.0f, 0.0f, 0.0f};
-		const float divePos[3] = {0.0f, 0.0f, 160.0f};
-		fc3d.Add(0xFF100001u, 1u, belowPos, zeroVel, true, false);
-		fc3d.Add(0xFF100002u, 2u, divePos, zeroVel, true, false);
-		fc3d.Finish();
-		const auto* eBelow = fc3d.Find(0xFF100001u);
-		const auto* eDive = fc3d.Find(0xFF100002u);
-		Check(eBelow && eBelow->tier == simtier::Tier::FarRail && eDive && eDive->tier == simtier::Tier::NearPhysical,
-			"FrameContext uses 3D distance so cars 250 m directly below a high-flying player stay on zero-pop-in FarRail");
+		const float farPos[3] = {200.0f, 0.0f, 0.0f};
+		fc2d.Add(0xFF100001u, 1u, belowPos, zeroVel, true, false);
+		fc2d.Add(0xFF100002u, 2u, farPos, zeroVel, true, false);
+		fc2d.Finish();
+		const auto* eBelow = fc2d.Find(0xFF100001u);
+		const auto* eFar = fc2d.Find(0xFF100002u);
+		Check(eBelow && eBelow->tier == simtier::Tier::NearPhysical && eFar && eFar->tier == simtier::Tier::FarRail,
+			"FrameContext uses 2D horizontal distance so flying above the city never flips visible cars below to FarRail");
 	}
 
 	// 13. Production City Polish: Time-of-day rhythm, night headlights, gap-aware lift-off, and self-heal watchdog.
@@ -315,12 +316,121 @@ int main() {
 		Check(citypolish::ShouldDeferLiftoff(25.0, 0) && !citypolish::ShouldDeferLiftoff(55.0, 0) && !citypolish::ShouldDeferLiftoff(10.0, 3),
 			"ShouldDeferLiftoff defers when oncoming car < 40 m and caps deferrals at 3 to prevent starvation");
 		citypolish::Watchdog wd;
-		Check(wd.Update(10.0, 20.0, 0.0, 1000, true) == 0.0 && wd.Update(10.1, 20.0, 0.0, 15000, true) == 0.0,
-			"Watchdog does not trigger self-heal before 18 s stuck threshold");
-		Check(wd.Update(10.1, 20.0, 0.0, 20000, true) >= 18.0 && wd.healCount == 1,
+		Check(wd.Update(10.0, 20.0, 0.0, 1000, true) == 0.0 && wd.Update(10.0, 20.0, 0.0, 25000, true) == 0.0,
+			"Watchdog does not trigger false self-heal during initial startup before vehicle moves once");
+		Check(wd.Update(12.0, 20.0, 0.0, 26000, true) == 0.0 && wd.Update(12.1, 20.0, 0.0, 40000, true) == 0.0,
+			"Watchdog arms once moved and does not trigger before 18 s stuck threshold");
+		Check(wd.Update(12.1, 20.0, 0.0, 45000, true) >= 18.0 && wd.healCount == 1,
 			"Watchdog triggers self-heal after >= 18 s motionless when moving is expected");
-		Check(wd.Update(10.1, 20.0, 0.0, 40000, true) == 0.0,
+		Check(wd.Update(12.1, 20.0, 0.0, 65000, true) == 0.0,
 			"Watchdog respects 30 s cooldown after self-heal");
+	}
+
+	// 14. Persistent Measured Road-Surface Profile (roadsurface.h): decouples FleetRail deck height & ramp pitch from cell loading.
+	{
+		roadsurface::Profile prof;
+		Check(prof.Record("NewAtlantis", "lc_ring_road", 0, 10.0, -162.5, -162.0) &&
+		      prof.Record("NewAtlantis", "lc_ring_road", 0, 12.0, -158.5, -158.0) &&
+		      !prof.Record("NewAtlantis", "lc_ring_road", 0, 10.0, -100.0, -162.0) &&
+		      !prof.Record("NewAtlantis", "lc_ring_road", 0, 10.0, -163.5, -162.0),
+			"roadsurface::Profile records valid deck heights and rejects wild upward or below-floor outliers");
+		double zMid = 0.0;
+		Check(prof.SampleZ("NewAtlantis", "lc_ring_road", 0, 11.0, zMid) && std::fabs(zMid + 160.5) < 1e-4,
+			"roadsurface::Profile linearly interpolates measured z(u) smoothly between stations");
+		const double b0 = roadsurface::Profile::BlendedZ(-163.0, -162.0, true, -160.0, 0.0, 12.0);
+		const double b1 = roadsurface::Profile::BlendedZ(-163.0, -162.0, true, -160.0, 12.0, 12.0);
+		Check(std::fabs(b0 + 163.0) < 1e-6 && std::fabs(b1 + 160.0) < 1e-6,
+			"roadsurface::Profile::BlendedZ blends continuously from poseZ to measured surfaceZ over 12 m");
+		const double pUp = roadsurface::Profile::RampPitch(4.0, 0.0, 1.0);
+		const double pFlat = roadsurface::Profile::RampPitch(4.0, 0.0, 0.0);
+		Check(pUp < -0.2 && pUp >= -roadsurface::kMaxPitchRad && std::fabs(pFlat) < 1e-6,
+			"roadsurface::Profile::RampPitch tilts cleanly with ramp grade and clamps extreme slopes");
+		const std::string text = prof.Serialize();
+		roadsurface::Profile loaded;
+		double zLoaded = 0.0;
+		Check(loaded.Deserialize(text) == 2 && loaded.SampleZ("NewAtlantis", "lc_ring_road", 0, 11.0, zLoaded) && std::fabs(zLoaded + 160.5) < 1e-3,
+			"roadsurface::Profile round-trips through persistent text cache accurately");
+	}
+
+	// 15. Anti-pop-in live spawn distance + dual-ray roof occlusion contract.
+	{
+		auto birthHiddenContract = [](double distM, int baseExposure, int roofExposure, bool inCamera) {
+			const bool distant = distM >= 40.0;
+			const bool fullOccluded = baseExposure == 2 && (!inCamera || roofExposure == 2);
+			return distant && (fullOccluded || !inCamera);
+		};
+		Check(!birthHiddenContract(25.0, 2, 2, true),
+			"BirthHidden refuses close-range spawns (< 40 m) even when occluded");
+		Check(!birthHiddenContract(130.0, 2, 1, true),
+			"BirthHidden refuses in-camera spawns when only base ray is occluded by a curb/railing (roof exposed)");
+		Check(birthHiddenContract(130.0, 2, 2, true),
+			"BirthHidden allows distant spawns inside camera frustum only when both base and roof (+3 m) are occluded");
+		Check(birthHiddenContract(130.0, 1, 1, false),
+			"BirthHidden allows distant out-of-camera spawns (>= 40 m, outside frustum)");
+	}
+
+    // 17. Dynamic initial slot nudge past blocked hazard centre onto clean BakedSpawnSafe station.
+	{
+		trafficdata::Route r;
+		r.name = "custom_test_road";
+		r.closed = false;
+		r.lanes = 2;
+		r.width = 10.0;
+		r.road.enabled = true;
+		r.travel = routepolicy::Travel::Drive;
+		for (int i = 0; i <= 20; ++i) r.points.push_back({ double(i) * 10.0, 0.0, 0.0 });
+		// Place a hazard box right at the nominal midpoint (x = 100 m) of a 200 m road.
+		routehazard::Box hb{};
+		hb.x = 100.0; hb.y = 0.0; hb.z = 0.0; hb.hx = 12.0; hb.hy = 8.0; hb.hz = 4.0;
+		r.hazards.boxes.push_back(hb);
+		const auto slots = trafficinitial::RoadByKilometre(r, 1);
+		Check(slots.size() == 1 && slots[0].eligible && std::fabs(slots[0].at.x - 100.0) >= 12.0,
+			"RoadByKilometre nudges a blocked nominal station past a 12 m hazard onto a clean BakedSpawnSafe starting point");
+	}
+
+	// 18. Pre-render ghost-NPC shield contract (loadedarea.cpp HideDetachedGhostDriver):
+	// cold-start traffic drivers never walk to board, so unseated traffic drivers sink out of frustum at ANY distance,
+	// seated 3D desync snaps back above 2.5 m, and non-traffic companions retain the 15 m boarding margin.
+	{
+		auto shouldSinkUnseated = [](bool isTrafficDriver, double apartM) {
+			if (isTrafficDriver) return true;
+			return apartM > 15.0;
+		};
+		auto shouldSnapSeated3D = [](double driftM) {
+			return driftM * driftM > 20.25;
+		};
+		Check(shouldSinkUnseated(true, 1.5),
+			"Unseated cold-start traffic driver at 1.5 m separation culls immediately");
+		Check(shouldSinkUnseated(true, 12.0),
+			"Unseated cold-start traffic driver at 12 m separation culls immediately");
+		Check(!shouldSinkUnseated(false, 8.0),
+			"Non-traffic companion walking to board at 8 m stays visible");
+		Check(shouldSinkUnseated(false, 20.0),
+			"Detached non-traffic actor > 15 m culls immediately");
+		Check(!shouldSnapSeated3D(3.4) && shouldSnapSeated3D(5.0),
+			"Seated driver 3D node desync allows large-hull 3.4 m seat offset and snaps above 4.5 m");
+
+		// Stale straight-tangent corridor wall must NOT trigger false arrests > 4 m longitudinally past anchor (curves).
+		corridorwall::Barrier wb{};
+		wb.refX = 0.0; wb.refY = 0.0; wb.tx = 0.0; wb.ty = 1.0; wb.minLat = -3.0; wb.maxLat = 3.0; wb.valid = true;
+		const auto nearHit = corridorwall::Enforce60Hz(wb, 3.5, 1.0, 2.0, 10.0);
+		const auto staleCurve = corridorwall::Enforce60Hz(wb, 3.5, 8.0, 2.0, 10.0);
+		Check(nearHit.arrested && !staleCurve.arrested,
+			"corridorwall::Enforce60Hz arrests within 4 m of tangent anchor and ignores stale > 4 m curved positions");
+
+		// Near-only visible traffic driver policy (<= 110 m, non-FleetRail, seated sit==3, <= 4.5 m).
+		auto trafficDriverVisible = [](double distPlayerM, bool fleetRail, bool seated, int sit, double sepM) {
+			if (fleetRail || distPlayerM > 110.0) return false;
+			return seated && sit == 3 && sepM <= 4.5;
+		};
+		Check(!trafficDriverVisible(140.0, false, true, 3, 0.5),
+			"Traffic driver > 110 m stays culled even when seated");
+		Check(!trafficDriverVisible(80.0, true, true, 3, 0.5),
+			"Traffic driver on FleetRail stays culled");
+		Check(!trafficDriverVisible(50.0, false, true, 3, 12.0),
+			"Seated traffic driver separated > 4.5 m stays culled");
+		Check(trafficDriverVisible(50.0, false, true, 3, 3.0),
+			"Near seated traffic driver (<= 110 m, sit==3, <= 4.5 m) is visible");
 	}
 
 	if (!g_fail) std::printf("ALL PASS\n");

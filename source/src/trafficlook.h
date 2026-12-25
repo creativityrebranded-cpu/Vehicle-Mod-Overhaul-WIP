@@ -27,10 +27,8 @@ inline const char* PaceName(int p) {
 }
 
 enum SharePreset : int { Few = 0, Some = 1, Many = 2, ShareCustom = 3 };
-inline constexpr double kSharePreset[3] = { 0.15, 0.30, 0.45 };
 
 enum DwellPreset : int { ShortDwell = 0, MediumDwell = 1, LongDwell = 2, UntilNeeded = 3, DwellCustom = 4 };
-inline constexpr double kDwellSeconds[4] = { 60.0, 120.0, 300.0, 0.0 };
 
 // Convert Spacing preset (time gap in seconds between cars in one lane) -> existing traffic_level + traffic_ranges.
 // Leaves density untouched so older builds without traffic_level continue reading it unchanged.
@@ -76,29 +74,6 @@ inline int DetectPace(double speedMps, bool isSky) {
 	return PaceCustom;
 }
 
-inline bool SpeedJumpTooLarge(double speedA, double speedB) {
-	return std::fabs(speedA - speedB) > 8.0;
-}
-
-inline int DetectShare(double share) {
-	for (int p = Few; p <= Many; ++p) {
-		if (std::fabs(share - kSharePreset[p]) <= 0.04) return p;
-	}
-	return ShareCustom;
-}
-
-inline int DetectDwell(double staySeconds) {
-	if (staySeconds <= 0.5) return UntilNeeded;
-	for (int p = ShortDwell; p <= LongDwell; ++p) {
-		if (std::fabs(staySeconds - kDwellSeconds[p]) <= 15.0) return p;
-	}
-	return DwellCustom;
-}
-
-// Wait-above (queue) is only safe on hover roads with >= 3 landing spaces (prevents hovering pile-ups).
-inline bool QueueAllowed(bool isHoverRoad, int totalSpacesOnRoad) {
-	return isHoverRoad && totalSpacesOnRoad >= 3;
-}
 
 // Calm-here slow zone helper: writes BOTH kind=slow/speed AND height-banded restrictions so
 // trip-goal, lane-following, and FleetRail cars all slow smoothly without leaking to other levels.
@@ -154,13 +129,5 @@ struct CityBudget {
 	int cap = fvolimits::kVehicles;
 	bool overCap = false;
 };
-
-inline CityBudget EvaluateCityBudget(int totalWanted, int cityCap) {
-	CityBudget b{};
-	b.wanted = std::max(0, totalWanted);
-	b.cap = std::max(0, cityCap);
-	b.overCap = b.cap > 0 && b.wanted > b.cap;
-	return b;
-}
 
 }  // namespace trafficlook

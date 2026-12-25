@@ -27,7 +27,6 @@ int main() {
     std::vector<P3> path{{0, 0, 0}, {0, 100, 0}};
     const double hit = FirstHit(g, path, 0, 1.0, 2.0);
     check(hit > 43 && hit < 47.5, "first contact before the box");
-    check(StopBefore(hit, 3.0, 2.0) < hit - 4.9, "stops short by half length and gap");
     const double off = DetourOffset(g, path, 1.0, 2.0, 8.0);
     check(off != 0 && std::fabs(off) >= 2.9 && std::fabs(off) <= 4.0, "detour found beside the box");
     check(DetourOffset(g, path, 1.0, 2.0, 1.5) == kNoDetour, "no detour inside the allowed width: stop");

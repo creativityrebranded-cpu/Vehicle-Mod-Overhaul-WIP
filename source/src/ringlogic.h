@@ -10,7 +10,7 @@
 // the 4 quarter points (north, east, south, west before the rotation). Traffic flies clockwise. Pure math:
 // tests/ringlogic_test.cpp.
 namespace ringlogic {
-constexpr int kPoints = 24, kExits = 4, kLayers = 2;  // two parallel rings: the lower flown clockwise, the upper counter-clockwise
+constexpr int kPoints = 24, kExits = 4;  // two parallel rings: the lower flown clockwise, the upper counter-clockwise
 constexpr double kPi = 3.14159265358979323846;
 constexpr double kMinRadius = 100, kMaxRadius = 3000, kMinAspect = 0.3, kMaxAspect = 3;
 constexpr double kDefaultRadius = 600, kDefaultHeight = 150;  // m; height above the given top (the highest street level)

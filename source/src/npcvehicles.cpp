@@ -1,4 +1,5 @@
 #include "fvo_addon_api.h"
+#include "pairlease.h"
 #include "npcvehicles.h"
 #include "trafficpool.h"
 #include "loadedarea.h"
@@ -33,6 +34,7 @@
 #include "pilotquest.h"
 #include "vcontract.h"
 #include "vehicleflight.h"
+#include "trafficlod.h"
 #include "vehiclediag.h"
 #include "simtier.h"
 #include "vehiclekeep.h"
@@ -58,6 +60,7 @@
 #include <unordered_map>
 
 #include <Windows.h>
+#include "passscene.h"
 #include <intrin.h>
 
 #include <cmath>
@@ -109,7 +112,7 @@ namespace npcvehicles
 		constexpr ULONGLONG kFollowStillMs = 5000, kRelaunchWaitMs = 4000;
 		constexpr double kGiveUp = 300.0;        // m: farther than this from the player ends following when the job has no origin (never, normally)
 		constexpr double kLeash = 600.0;         // m: following ends when the vehicle is this far from where the NPC started (its origin: an outpost, wherever it stood)
-		constexpr ULONGLONG kBoardTimeoutMs = 45000, kSettleMs = 2500, kLeaveTimeoutMs = 10000;
+		constexpr ULONGLONG kBoardTimeoutMs = 45000, kSettleMs = 2500;
 		constexpr ULONGLONG kIdleAboardMs = 10000;  // the aboard watchdog's window and line interval
 		// A traffic trip (task 9) that has not moved 2 m for this long is ended (2026-10-29 log: a cold-start vehicle fell off its
 		// spot, backed into a wall and sat "IDLE ABOARD" 264 s with its trip still holding a traffic slot; nothing ever ended it).
@@ -195,8 +198,7 @@ namespace npcvehicles
 			ULONGLONG no3DSince = 0;           // aboard but the vehicle has no 3D yet: the pilot waits for it (0 = not waiting)
 			int passTries = 0; bool passMarked = false; ULONGLONG passAt = 0, passLoadAt = 0;  // observed far-cell membership
             bool questPending=false;
-			ULONGLONG flyOnSince = 0;  // flying with the driver's model out of the loaded cells (trafficpair::FlyWithoutDriverModel)
-			int flyOnPins = 0;
+			ULONGLONG farTraceAt = 0; bool farModelTold = false;  // trace: from the driver's first cell move to its model and its seat
 			int order = 0;
 			double orderX=0, orderY=0, orderZ=0;                     // npcvehicles::CrewOrder: a crew job on the player's own vehicle (0 none)
 			bool rescueParked = false;         // rescue: landed beside the player
@@ -209,7 +211,6 @@ namespace npcvehicles
 			ULONGLONG armedAt = 0;
 			bool coldStartLogged = false;
 			int reseats = 0; ULONGLONG reseatAt = 0;  // a cold-start driver knocked out of its seat on a trip: instant seats tried
-			ULONGLONG seatBrakeSince = 0;             // holding still while that driver is out of the seat (trafficpair::SeatBrake)
 			ULONGLONG cellBringAt = 0;                // last BringDriverIntoCell
 			int boardSnaps = 0; ULONGLONG seatWatchAt = 0, dropTraceUntil = 0; bool wasAboard = false;
 			bool haveSeatOff = false; float seatOff[3] = {}; float seatYaw = 0; unsigned seatHolds = 0;  // the driver's seat, vehicle frame                      // cold-start boarding snaps tried before the pilot takes the vehicle
@@ -251,10 +252,12 @@ namespace npcvehicles
 			bool sideEvents[3] = {};           // this frame: an ally wrecked, an ally driver killed, the leader killed
 			bool reinforced = false;
 		} g_jobs[kJobs];
+		// A new job takes a slot that is idle and not flying a driverless car.
+		bool SlotFree(const Job& j) { return j.phase == Phase::Idle && !vehicleflight::VehicleOwnedPilot(int(&j - g_jobs) + 1); }
 		// Boarding steps (2026-10-17 15:21-15:22: the walk package was accepted, board -> 1, but 5 of 6 NPCs never moved):
 		// 1 walk (FUN_141951FB0); 2 no 2 m of progress after kWalkMs: direct board (FUN_141993710); 3 still out kDirectMs
 		// later: moved next to the vehicle and direct-boarded again.
-		constexpr ULONGLONG kWalkMs = 5000, kDirectMs = 4000;
+		constexpr ULONGLONG kWalkMs = 5000;
 		constexpr ULONGLONG kStandMs = 1500;  // a sitting NPC asked to get in stands first; asked again after this
 		bool g_told = false;
 		// Aggro (the user, 2026-10-17: "a button to make them aggro so they can shoot at me with the vehicle"): the
@@ -291,13 +294,6 @@ namespace npcvehicles
 		// the weapon's FUN_14128EE90 (start); fire falling -> each weapon's vfunc +0x58 (stop). An NPC vehicle gets the
 		// same input from a handler-shaped block of ours.
 		constexpr std::uint32_t kVehicleSystem = 0x023FF640, kSubmitVehicleInput = 0x012C0550;
-		// 2026-10-21: longer bursts, shorter gaps (1.2 s / 1.5 s fired 44 % of the time, about 2 shots a burst). The cone stays 8 deg (the approved
-		// proposal); the nose is now held on the aim point while moving (manoeuvres), and the shots are also turned onto it at launch (vehicleaim).
-		// The fire gate (2026-10-21, the user: "vehicles spend too much time nose pointing to shoot"): shots are re-aimed at the
-		// target at launch (vehicleaim), so the nose only needs to be roughly on it: 25 deg, widening up to 40 deg up close (a
-		// near target fills more of the view); pitch 1.5x. Never wider, so a gun never fires sideways or backwards.
-		constexpr double kFireCone = 0.44;         // rad (25 deg) yaw; pitch 1.5x
-		constexpr double kFireConeNear = 0.70;     // rad (40 deg) at close range
 		double FireCone(double dist) { return coverfight::FireCone(dist); }
 		// Aim: the weapon fires along the vehicle's nose, so the whole vehicle aims. The aim point leads the player by
 		// the shot's flight time (kShotSpeed) and sits at chest height.
@@ -463,36 +459,7 @@ namespace npcvehicles
 		bool CanMount(uptr actor, uptr vehicle);
 		uptr DriverSeatKeyword(uptr vehicle);
 		bool GiveKeyword(uptr ref, uptr kw);
-		int BoardDirect(uptr actor, uptr vehicle)
-		{
-			if (!CanMount(actor, vehicle)) return -2;  // never without a free seat (15:24:53: 'success' on a seatless T-47 near the player)
-			__try {
-				return EngineFn<char (*)(uptr, uptr, char)>(kBoardDirect)(actor, vehicle, 0) ? 1 : 0;
-			}
-			__except (EXCEPTION_EXECUTE_HANDLER) {
-				return -1;
-			}
-		}
 
-		// Puts the actor 2.5 m beside the vehicle (MoveReference, as the rover call uses), facing it.
-		bool MoveBeside(uptr actor, uptr vehicle)
-		{
-			const uptr cell = At<uptr>(vehicle, off::kRefParentCell);
-			const uptr ws = cell ? At<uptr>(cell, off::kCellWorldspace) : 0;
-			if (!cell) return false;
-			const auto vp = At<game::Vec3>(vehicle, off::kRefPosition);
-			const double yaw = At<game::Vec3>(vehicle, off::kRefRotation).z;
-			float pos[3] = { float(vp.x + std::cos(yaw) * 2.5), float(vp.y - std::sin(yaw) * 2.5), vp.z + 0.2f };
-			float rot[3] = { 0.0f, 0.0f, float(yaw - 1.5707963) };
-			std::uint64_t handle = *reinterpret_cast<std::uint32_t*>(game::Base() + addr::kInvalidHandle);
-			__try {
-				EngineFn<void (*)(uptr, std::uint64_t*, uptr, uptr, float*, float*)>(addr::kMoveReference)(actor, &handle, cell, ws, pos, rot);
-				return true;
-			}
-			__except (EXCEPTION_EXECUTE_HANDLER) {
-				return false;
-			}
-		}
 
 		// The actor's current package type (process +8 middle-high +0x40 package, its +0x3C type; else process +0x20) and
 		// IsInCombat (vtable +0xB58), for the boarding check. -1 when unreadable.
@@ -514,24 +481,6 @@ namespace npcvehicles
 			}
 		}
 
-		// What FUN_141951FB0(actor, vehicle) really does (2026-10-17 evening, decompile; the 19:56 log: one NPC got
-		// "get-in -> 1" and never moved, another "-> 0"):
-		//  - Actor +0x378 bit 3 ("getting on / off") set: the package push (Actor vtable +0xB38 = FUN_1418D9EA0) returns at
-		//    once, yet FUN_141951FB0 still says 1. The game clears the bit when a mount completes (FUN_141993710 /
-		//    FUN_141A03F70), is cancelled (FUN_141995310) or times out (FUN_141A098E0). A stale one is cleared here first,
-		//    the way FUN_141995310 does it (bit off, the middle-high +0x4D8 mount timer to -FLT_MAX).
-		//  - Sitting / in furniture (the state object at actor +0xF0, vfunc +0x1A0, not 0): it only makes the actor get up
-		//    (vtable +0xB30) and says 1, no package. Asked again once standing.
-		//  - Process level 0: the get-in package (type 0x29), unless no seat entry is reachable (FUN_141A05D40: says 0).
-		//    Never followed by EvaluatePackage: with immediate = 1 that clears the process's package stack
-		//    (FUN_141A07C90) and picks the actor's own package again (FUN_1419B5E40); only a type 0x27 package survives.
-		//    That threw away every get-in package since 16:52.
-		//  - Level 1: seats at once (FUN_141995460 + FUN_141993710 snap) and returns whether the vehicle has a passenger
-		//    keyword, 0 for a REV-8 even when seated. Level 2+: only builds the interaction and always says 0.
-		// Returns 1 walking (package given), 2 standing up (ask again), 3 seated, 0 refused, -1 fault.
-		// SetForceRun / GetForceRun (console handlers FUN_140C3A040 / FUN_140C39FA0): actor +0xF8 bit 26. Used so an NPC RUNS to the vehicle in combat and
-		// walks (the package's own pace) otherwise.
-		bool GetForceRun(uptr actor) { return (At<std::uint32_t>(actor, 0xF8) & 0x4000000u) != 0; }
 		void SetForceRun(uptr actor, bool on)
 		{
 			auto& f = At<std::uint32_t>(actor, 0xF8);
@@ -862,12 +811,35 @@ namespace npcvehicles
 			__except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 		}
 
+		// A traffic driver that is not sitting, moved with its vehicle (hidden meanwhile). Its model is written in the service only.
+		bool KeepOnVehicle(uptr actor, uptr vehicle)
+		{
+			if (!Has3D(actor)) return PinToVehicle(actor, vehicle);
+			if (!lifecycle::InService()) {
+				const unsigned id = At<unsigned>(actor, off::kFormId), vid = At<unsigned>(vehicle, off::kFormId);
+				return lifecycle::Post("seat-pose:" + std::to_string(id), id, [=]() -> lifecycle::Work {
+					const auto a = lifecycle::Keep(actor, id), v = lifecycle::Keep(vehicle, vid);if (!a || !v) return {};
+					return [=]() -> std::uint64_t { return lifecycle::InService() && KeepOnVehicle(reinterpret_cast<uptr>(a.get()), reinterpret_cast<uptr>(v.get())) ? 1 : 0; };
+				});
+			}
+			const auto v = At<game::Vec3>(vehicle, off::kRefPosition);
+			const float at[3] = { v.x, v.y, v.z };
+			return PlaceSeatedNative(actor, at, At<game::Vec3>(vehicle, off::kRefRotation).z);
+		}
+
 		// Worked out in the service from where the vehicle is at that moment: a point taken by the controller is a frame behind a flying
 		// vehicle. Judged again there too: since it was asked, the driver may have got out, or the game may be carrying it again.
-		bool PlaceSeatedNow(uptr actor, uptr vehicle, const trafficpair::SeatPose& pose)
+		pairpass::SeatKey SeatIdentity(uptr actor,uptr vehicle,unsigned id){
+            return {passscene::Root(actor),passscene::Root(vehicle),vehiclediag::ComponentOf(id),
+                PoseGeneration(id),pairlease::PlacementGen(id),pairpass::Revision(id),vehiclediag::ChassisIdentity(id)};
+        }
+        bool PlaceSeatedNow(uptr actor, uptr vehicle, const trafficpair::SeatPose& pose)
 		{
-			if (InVehicle(actor) != vehicle) return false;
-			if (pose.hold ? (ProcessLevel(actor) == 0 && CellAttached(actor)) : !trafficpair::NeedsBringing(SitState(actor), Dist3(actor, vehicle))) return false;
+			const auto vid=At<unsigned>(vehicle,off::kFormId);
+            if(pairlease::Recovering(vid)||!PoseGeneration(vid)||InVehicle(actor)!=vehicle||
+               !vehiclekeep::Matches(vid,At<unsigned>(actor,off::kFormId)))return false;
+            if(pose.hold&&!passscene::Coherent(vehicle,passscene::Root(vehicle),4.))return false;
+            if (pose.hold ? (ProcessLevel(actor) == 0 && CellAttached(actor)) : !trafficpair::NeedsBringing(SitState(actor), Dist3(actor, vehicle))) return false;
 			const auto v = At<game::Vec3>(vehicle, off::kRefPosition);
 			const float heading = At<game::Vec3>(vehicle, off::kRefRotation).z;
 			float target[3];trafficpair::SeatPoint(v.x, v.y, v.z, heading, pose, target);
@@ -887,10 +859,13 @@ namespace npcvehicles
 				at = now;
 			}
 			if(!lifecycle::InService()) {
-				return lifecycle::Post("seat-pose:"+std::to_string(id),id,[=]()->lifecycle::Work {
+				const auto key=SeatIdentity(actor,vehicle,vid);
+                const auto issued=GetTickCount64();
+                return lifecycle::Post("seat-pose:"+std::to_string(id),id,[=]()->lifecycle::Work {
 					const auto a=lifecycle::Keep(actor,id),v=lifecycle::Keep(vehicle,vid);if(!a||!v)return {};
 					return [=]()->std::uint64_t {
-						return lifecycle::InService()&&PlaceSeatedNow(reinterpret_cast<uptr>(a.get()),reinterpret_cast<uptr>(v.get()),pose)?1:0;
+						if(GetTickCount64()-issued>250||!key.Current(SeatIdentity(reinterpret_cast<uptr>(a.get()),reinterpret_cast<uptr>(v.get()),vid)))return 0;
+                        return lifecycle::InService()&&PlaceSeatedNow(reinterpret_cast<uptr>(a.get()),reinterpret_cast<uptr>(v.get()),pose)?1:0;
 					};
 				});
 			}
@@ -915,6 +890,13 @@ namespace npcvehicles
 		{
 			const double d = SeatDist(actor, vehicle);
 			return trafficpair::ReadyAt(Has3D(vehicle), Has3D(actor), aboard, SitState(actor), d);  // sitting (sit state 3), not merely linked
+		}
+
+		// How far a driver is from its seat for a snap. On a moving car the drawn model can lag the reference by a frame: the nearer counts.
+		double SnapDistance(uptr actor, uptr vehicle)
+		{
+			const double seat = SeatDist(actor, vehicle), ref = Dist3(actor, vehicle);
+			return std::isfinite(seat) && std::isfinite(ref) ? std::min(seat, ref) : std::isfinite(ref) ? ref : seat;
 		}
 
 		double Dist(uptr a, uptr b)
@@ -1136,8 +1118,6 @@ namespace npcvehicles
 
 		// The animated entry (the Activate quest package; the game's mount package starts but the NPC only reaches the door in some spots) is PAUSED
 		// (2026-10-18, user): on arrival the instant seat is used. Set true to try the animation first again.
-		constexpr bool kAnimatedEntry = false;
-		constexpr ULONGLONG kAnimWaitMs = 6000;   // how long the animated entry may take before the instant seat
 		constexpr double kSnapRange = 8.0;         // m: the instant seat is only used this close to the vehicle
 
 		void LogCmdState(const Job& j, uptr npc, uptr vehicle);
@@ -2629,7 +2609,7 @@ namespace npcvehicles
 			// Any driver listed aboard (2026-10-30 07:44 run: after the game reloaded drivers' models their sit state reset to 0, and
 			// at reduced simulation a snap does not stick (the sit animation does not run): they stayed at sit 2 or fell out while
 			// the hold only covered sit 3, and their vehicles flew off without them).
-			if (!aboard || !Has3D(npc) || !Has3D(vehicle)) return;
+			if (!aboard || !Has3D(npc) || !Has3D(vehicle)||pairlease::Recovering(j.vehicle)) return;
 			const bool sitting = trafficpair::Sitting(SitState(npc));
 			const auto v = At<game::Vec3>(vehicle, off::kRefPosition), d = At<game::Vec3>(npc, off::kRefPosition);
 			const float h = At<game::Vec3>(vehicle, off::kRefRotation).z, c = std::cos(h), sn = std::sin(h);
@@ -2643,14 +2623,14 @@ namespace npcvehicles
 			// of 276). The cell, not the level: with the level kept at 0 these drivers are still left behind.
 			const bool attached = CellAttached(npc);
 			if (level == 0 && attached) {
-				if (sitting && inReach) learn();  // the game seats and moves it: learn its seat, never write its position
+				if (sitting && inReach && SeatDist(npc,vehicle)<=trafficpair::kSnapReach) learn();  // the game seats and moves it: learn its seat, never write its position
 				// Not sitting: the snap repair handles it; the hold stays off (07:49 run: holding these drivers at the vehicle centre
 				// before a snap knocked them out).
 				return;
 			}
 			// Seat not learned yet: its current place in the vehicle is taken as its seat when it is within reach; never a guess
 			// such as the vehicle centre.
-			if (!j.haveSeatOff) { if (inReach) learn(); return; }
+			if (!j.haveSeatOff) { if (sitting&&inReach&&SeatDist(npc,vehicle)<=trafficpair::kSnapReach) learn(); return; }
 			const float lx = j.seatOff[0], ly = j.seatOff[1], lz = j.seatOff[2];
 			const float target[3] = { v.x + lx * c + ly * sn, v.y - lx * sn + ly * c, v.z + lz };
 			const float ex = d.x - target[0], ey = d.y - target[1], ez = d.z - target[2];
@@ -2658,33 +2638,6 @@ namespace npcvehicles
 			if (PlaceSeated(npc, vehicle, trafficpair::SeatPose{ lx, ly, lz, j.seatYaw, true }) && ++j.seatHolds == 1)
 				logger::Write("NPC vehicles: [%d] seat hold: driver %08X in %08X (sit %d) is not moved by the game (process level %d, %.1f m off its seat); FVO keeps it in the seat",
 					j.pilot, j.npc, j.vehicle, SitState(npc), level, std::sqrt(ex * ex + ey * ey + ez * ez));
-		}
-
-		// A traffic driver whose seat link dropped, kept at its seat, in the service (the vehicle's position at that moment). Only TaskTick's
-		// re-seat branch calls it, where a fight, a wreck or the player pulling the driver out has already been ruled out.
-		constexpr double kHoldReach = 15.0;
-		void HoldUnlinked(uptr npc, uptr vehicle)
-		{
-			const unsigned id = At<unsigned>(npc, off::kFormId), vid = At<unsigned>(vehicle, off::kFormId);
-			static std::atomic<unsigned> held{0};
-			lifecycle::Post("seat-hold:" + std::to_string(id), id, [=]() -> lifecycle::Work {
-				const auto a = lifecycle::Keep(npc, id), v = lifecycle::Keep(vehicle, vid);
-				if (!a || !v) return {};
-				return [=]() -> std::uint64_t {
-					if (!lifecycle::InService()) return 0;
-					const uptr actor = reinterpret_cast<uptr>(a.get()), veh = reinterpret_cast<uptr>(v.get());
-					// Eligibility can change while this command waits in the service queue.
-					if (IsDead(actor) || !Has3D(actor) || !Has3D(veh) || InVehicle(actor) || InCombat(actor) || vehiclehits::Wrecked(vid)) return 0;
-					const double d = Dist3(actor, veh);
-					if (!std::isfinite(d) || d > kHoldReach || !trafficpair::NeedsBringing(SitState(actor), d)) return 0;
-					const auto vp = At<game::Vec3>(veh, off::kRefPosition);
-					const float heading = At<game::Vec3>(veh, off::kRefRotation).z;
-					float target[3]; trafficpair::SeatPoint(vp.x, vp.y, vp.z, heading, trafficpair::SeatPose{}, target);
-					if (!PlaceSeatedNative(actor, target, heading)) return 0;
-					if (held.fetch_add(1) < 8) logger::Write("NPC vehicles: traffic driver %08X out of the seat of %08X with no seat link: held at the seat (%.1f m off) until it can be seated", id, vid, d);
-					return 1;
-				};
-			});
 		}
 
 		bool InstantExit(uptr npc, bool eject);
@@ -2698,24 +2651,21 @@ namespace npcvehicles
 				"driver=%08X pilot=%d task=%d aboard=%d sit=%d driver_model=%d vehicle_model=%d separation=%.2f driver_cell_ready=%d vehicle_cell_ready=%d reseats=%d",
 				j.npc,j.pilot,j.task,aboard,observedSit,observedDriver3D,observedVehicle3D,Dist3(npc,vehicle),CellAttached(npc),CellAttached(vehicle),j.reseats);
 			logger::Observe("npc.behaviour",j.vehicle,unsigned(j.phase)|(std::uint64_t(j.foe)<<8),"driver=%08X pilot=%d task=%d phase=%s enemy=%08X combat_ai=%d retreating=%d cold_start=%d",j.npc,j.pilot,j.task,Name(j.phase),j.foe,j.aiOn,j.retreating,j.coldStart);
-			if (j.coldStart && j.task == 9) HoldInSeat(j, npc, vehicle, aboard);
+			const bool trafficTask = (j.task == 9 || j.task == 4);
+			if (j.coldStart && trafficTask) HoldInSeat(j, npc, vehicle, aboard);
 			// At reduced simulation (process level 1+) an aboard driver is held in its seat by HoldInSeat and is snapped only once the
 			// game fully simulates it again: a snap there does not stick and knocked drivers out (07:44 run).
-			const bool heldReduced = aboard && j.coldStart && j.task == 9 && ProcessLevel(npc) >= 1 && Has3D(npc) && Has3D(vehicle);
+			const bool heldReduced = aboard && j.coldStart && trafficTask && ProcessLevel(npc) >= 1 && Has3D(npc) && Has3D(vehicle);
 			// In a fight or from a wreck a driver out of the seat stays out (below); so does one the player pulled out, whose job has already ended.
 			const bool fightOut = !aboard && (vehiclehits::Wrecked(j.vehicle) || InCombat(npc) || (player && InCombat(player) && Dist(vehicle, player) < 120.0));
-			if (!heldReduced && !j.flyOnSince && !fightOut && !SeatedNow(npc, vehicle, aboard) && j.coldStart && j.task == 9 && npc && !IsDead(npc)) {
-				// Held at the vehicle, it flies on, and the model guard keeps it out of sight: nothing shows a repair. After five failed seats it descends through the existing stop path, and at rest the
-				// driver simply gets out beside it.
-				// Held at the vehicle every frame, linked or not (09:04 run, FF01F04E: brought once a second at most and only if still linked, it fell 60 m between tries, out of snap reach each time).
-				// PlaceSeated refuses a driver whose seat link has dropped (aboard 0), and that is what happens when a model reloads far away:
-				// 17:20 run, FF1001A6 came back 1.0 m from its vehicle, unlinked, and was 66 m away on the ground 3 s later. This branch has
-				// already excluded fights, wrecks and pull-outs, so an unlinked traffic driver is held at its seat too (HoldUnlinked), but only
-				// within kHoldReach: a driver already far off is never pulled back in sight; the pair check retires that pair.
-				if (Has3D(npc) && Has3D(vehicle) && trafficpair::NeedsBringing(SitState(npc), Dist3(npc, vehicle))) {
-					if (InVehicle(npc) == vehicle) PlaceSeated(npc, vehicle, {});
-					else if (Dist3(npc, vehicle) <= kHoldReach) HoldUnlinked(npc, vehicle);
-				}
+			// Rail first (2026-12-24): seating changes nothing about the car. Update keeps the hidden driver on it; the trip below goes on.
+			const bool seating = !heldReduced && !fightOut && j.coldStart && trafficTask && npc && !IsDead(npc) && !SeatedNow(npc, vehicle, aboard);
+			// Far rail (driver hidden): no seat tries, the game strips cross-cell seats out there. No models: nothing to snap.
+			if (seating && (vehicleflight::FleetRailActive(j.vehicle) || !Has3D(npc) || !Has3D(vehicle))) {
+				j.reseats = 0;
+				j.reseatAt = now;
+			}
+			else if (seating) {
 				// While the driver's or the vehicle's cell is still loading (state below 9) a seat never sticks (16:55 run: FF10E559 and its
 				// vehicle both in state 6, knocked out and seated again every second for over a minute, then out of the seat 46 m up). The
 				// hold above keeps it at the vehicle; tries wait, uncounted, until both cells are attached.
@@ -2726,15 +2676,19 @@ namespace npcvehicles
 					ULONGLONG& at = told[j.npc];
 					if (now - at > 10000) { at = now; logger::Write("NPC vehicles: [%d] traffic driver %08X out of the seat of %08X while a cell is still loading: seat tries wait for it (none counted)", j.pilot, j.npc, j.vehicle); }
 				}
-				if (cellsReady && now - j.reseatAt >= (j.reseats < 5 ? 1000u : 5000u)) {  // past five it lands; slower tries go on, since at rest a seat often takes
+				if (cellsReady && now - j.reseatAt >= (j.reseats < 5 ? 1000u : 5000u)) {  // past five, slower tries go on
 					j.reseatAt = now;
 					if (j.reseats < 5) ++j.reseats;
 					// Every input of the seat check, so a run shows which one failed (vehicle model, driver model, aboard, sit, distance).
 					const int sitBefore = SitState(npc);const double seatDist = SeatDist(npc, vehicle), refDist = Dist3(npc, vehicle);
+					// Prefer min(seatDist, refDist) so a lagged/culled 3D root never blocks reseating a driver
+					// whose kRefPosition is already at the vehicle (prevents false -3 reseat refusals).
+					const double snapDist = (std::isfinite(seatDist) && std::isfinite(refDist)) ? std::min(seatDist, refDist)
+						: (std::isfinite(refDist) ? refDist : seatDist);
 					// Only a driver at its vehicle is snapped in (2026-10-30, 06:42 run): a snap from tens of metres left drivers stuck in the
 					// getting-in state (sit 1) frozen in mid-air, or threw them to one far point. -3: too far, not snapped.
 					// A linked driver that is not sitting (sit state 0-2) at its vehicle gets the snap; a far one is not snapped (-3).
-					const int r = trafficpair::NeedsSnap(Has3D(vehicle), Has3D(npc), sitBefore, seatDist) ? SeatNewborn(npc, vehicle) : -3;
+					const int r = trafficpair::NeedsSnap(Has3D(vehicle), Has3D(npc), sitBefore, snapDist) ? SeatNewborn(npc, vehicle) : -3;
 					// A snap still in the queue answers 0 on this poll and 2 on the next: not a failed try (2026-10-31: 65 of 186 reports; five polls ended trips over about two real snaps).
 					const bool snapPending = r == 0 && lifecycle::Pending(j.npc, "seat");
 					if (snapPending && j.reseats > 0 && j.reseats < 5) --j.reseats;
@@ -2748,31 +2702,8 @@ namespace npcvehicles
 						dp.x, dp.y, dp.z, dm.x, dm.y, dm.z, dmOk ? "" : " (no model)", vp0.x, vp0.y, vp0.z, vm.x, vm.y, vm.z, vmOk ? "" : " (no model)",
 						vehiclediag::Built(j.vehicle) ? 1 : 0, probe);
 				}
-				if(j.reseats>=5){
-					if(vehicleflight::PilotActive(j.pilot))vehicleflight::PilotStop(j.pilot,"traffic seat repair exhausted: land before repair");
-					else{
-						// In the service, like every other change to a traffic pair: several pairs can reach this together. Id 0 so the end of the job
-						// below does not cancel it; that job's seat release queues after it, the order this always ran in.
-						const unsigned npcId=j.npc,vehicleId=j.vehicle;const int pilot=j.pilot;
-						const bool taken=lifecycle::Post("traffic-exit:"+std::to_string(npcId),0,[=]()->lifecycle::Work {
-							const auto a=lifecycle::Keep(npc,npcId),v=lifecycle::Keep(vehicle,vehicleId);if(!a||!v)return {};
-							return [=]()->std::uint64_t {
-								if(!lifecycle::InService())return 0;
-								const auto driver=reinterpret_cast<uptr>(a.get()),carrier=reinterpret_cast<uptr>(v.get());
-								if(InVehicle(driver)==carrier)InstantExit(driver,true);
-								const auto vr=At<game::Vec3>(carrier,off::kRefPosition);const double yaw=At<game::Vec3>(carrier,off::kRefRotation).z;
-								const bool placed=WarpExitController(driver,float(vr.x+std::cos(yaw)*3.0),float(vr.y-std::sin(yaw)*3.0),vr.z+0.5f);
-								logger::Write("NPC vehicles: [%d] traffic driver %08X would not take its seat in %08X: got out beside it at rest (%s)",pilot,npcId,vehicleId,placed?"placed":"place failed");
-								return 1;
-							};
-						});
-						if(!taken)return;  // table full: asked again next update
-						Set(j,Phase::Idle);
-					}
-				}
-				return;
 			}
-			if (aboard && j.reseats && now - j.reseatAt > 5000) j.reseats = 0;  // seated and settled: replenish retries
+			if (!seating && aboard && j.reseats && now - j.reseatAt > 5000) j.reseats = 0;  // seated and settled: replenish retries
 			// Seat watch (2026-10-30 probe): the same readings for drivers that pass the seat check, every 5 s for their first
 			// 60 s, so a carried driver can be compared with one that is left behind.
 			if (j.coldStart && j.task == 9 && now - j.since < 60000 && now - j.seatWatchAt >= 5000) {
@@ -2782,8 +2713,7 @@ namespace npcvehicles
 				logger::Write("NPC vehicles: [%d] seat watch: driver %08X in %08X sit %d, model distance %.1f m, vehicle at (%.0f, %.0f, %.0f), vehicle built %d; %s; seat holds %u (offset %s)",
 					j.pilot, j.npc, j.vehicle, SitState(npc), SeatDist(npc, vehicle), vp1.x, vp1.y, vp1.z, vehiclediag::Built(j.vehicle) ? 1 : 0, probe, j.seatHolds, j.haveSeatOff ? "learned" : "not learned");
 			}
-			if (!aboard && j.flyOnSince && j.coldStart) return;  // no model, link dropped: kept on its vehicle (above) until it loads
-			if (!aboard) {
+			if (!aboard && !seating) {
 				logger::Write("NPC vehicles: [%d] NPC %08X left the vehicle (task)", j.pilot, j.npc);
 				vehicleflight::PilotStop(j.pilot, "driver got out");
 				Set(j, Phase::Idle);
@@ -3249,27 +3179,6 @@ namespace npcvehicles
 		constexpr int kHangTries = 10;
 		std::uint32_t g_exitRefused[8] = {};  // actors whose last exit was Refused (polled by ExitStateOf)
 
-		// The native furniture-state cleanup alone (state 0: controller and graph restored to on-foot), no position change.
-		bool ClearSeatState(uptr actor)
-		{
-			__try {
-				constexpr unsigned char sig[]{0x48,0x8B,0xC4,0x48,0x89,0x58,0x10,0x44,0x88,0x48,0x20,0x55,0x56,0x57,0x41,0x54};
-				if(std::memcmp(reinterpret_cast<void*>(game::Base()+addr::kActorFurnitureState),sig,sizeof(sig)))return false;
-				const auto process = At<uptr>(actor, 0x228);
-				const auto high = process ? At<uptr>(process, 8) : 0;
-				if (!high || !At<uptr>(high, 0x458)) return false;
-				const auto state=actor+0xF0;
-				const int before=reinterpret_cast<int(*)(uptr)>((*reinterpret_cast<void***>(state))[0x1A0/8])(state);
-				const auto freeze=At<std::uint8_t>(game::Base(),addr::kFreezeVehicleOnExit);
-				__try {
-					At<std::uint8_t>(game::Base(),addr::kFreezeVehicleOnExit)=0;
-					EngineFn<void(*)(uptr,uptr,int,char)>(addr::kActorFurnitureState)(process,actor,0,1);
-				} __finally {At<std::uint8_t>(game::Base(),addr::kFreezeVehicleOnExit)=freeze;}
-				const int after=reinterpret_cast<int(*)(uptr)>((*reinterpret_cast<void***>(state))[0x1A0/8])(state);
-				logger::Write("NPC vehicles: seat state cleanup %08X: furniture state %d -> %d",At<std::uint32_t>(actor,off::kFormId),before,after);
-				return true;
-			} __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
-		}
 
 		// One animation-graph event to an actor (as Papyrus PlayAnimation sends it, FUN_14207C1E0: the graph manager holder at
 		// +0x60, vtable +0x8 (holder, const BSFixedString& event, 0) -> processed). Main thread.
@@ -3297,22 +3206,6 @@ namespace npcvehicles
 			return nullptr;
 		}
 
-		// Asks the native furniture state machine (FUN_141A03F70) for `state`; returns the state before (-1: refused). States
-		// (Bethesda's sit/sleep numbering): 0 normal, 1 want to sit, 2 waiting for the sit animation, 3 sitting, 4 want to stand.
-		int RequestFurnitureState(uptr actor, int state)
-		{
-			__try {
-				constexpr unsigned char sig[]{0x48,0x8B,0xC4,0x48,0x89,0x58,0x10,0x44,0x88,0x48,0x20,0x55,0x56,0x57,0x41,0x54};
-				if(std::memcmp(reinterpret_cast<void*>(game::Base()+addr::kActorFurnitureState),sig,sizeof(sig)))return -1;
-				const auto process = At<uptr>(actor, 0x228);
-				const auto high = process ? At<uptr>(process, 8) : 0;
-				if (!high) return -1;
-				const auto st = actor + 0xF0;
-				const int before = reinterpret_cast<int(*)(uptr)>((*reinterpret_cast<void***>(st))[0x1A0/8])(st);
-				EngineFn<void(*)(uptr,uptr,int,char)>(addr::kActorFurnitureState)(process, actor, state, 0);
-				return before;
-			} __except (EXCEPTION_EXECUTE_HANDLER) { return -1; }
-		}
 
 		bool WarpExitController(uptr npc, float x, float y, float z)
 		{
@@ -3647,57 +3540,24 @@ namespace npcvehicles
 			}
 			const bool aboard = InVehicle(npc) == vehicle;
 			const double modelsToPlayer = Dist(vehicle, player);
-			// With no model the driver's seat link can drop too (2026-10-31 09:04 run, FF01F027: that read as "got out", the job ended 322 m up and the driver was left hanging). Not aboard counts here:
-			// nobody can leave a seat with no model, so it stays on the vehicle and the repair seats it when it loads.
-			if(j.coldStart&&trafficpair::FlyWithoutDriverModel(j.phase==Phase::Following,Has3D(vehicle),Has3D(npc),true,modelsToPlayer)){
-				// Out of the loaded cells: only data until it comes back. Kept on its vehicle (see below), so it loads in its seat.
+			// The driver's listed cell follows its vehicle, or its model never loads beside it.
+			if(j.coldStart&&(j.phase==Phase::Boarding||j.phase==Phase::Following)&&Has3D(vehicle)&&!Has3D(npc)&&loadedarea::FollowSeatedDriver(j.vehicle,j.npc)&&!j.farTraceAt){
+				j.farTraceAt=now;j.farModelTold=false;}
+			if(j.farTraceAt&&Has3D(npc)){
+				if(!j.farModelTold){j.farModelTold=true;logger::Write("OBS system=driver.far vehicle=%08X driver=%08X event=model ms=%llu distance=%.0f link=%d sit=%d",j.vehicle,j.npc,static_cast<unsigned long long>(now-j.farTraceAt),modelsToPlayer,aboard,SitState(npc));}
+				if(aboard&&trafficpair::Sitting(SitState(npc))){logger::Write("OBS system=driver.far vehicle=%08X driver=%08X event=seated ms=%llu distance=%.0f",j.vehicle,j.npc,static_cast<unsigned long long>(now-j.farTraceAt),modelsToPlayer);j.farTraceAt=0;}
+			}
+			// Rail first (2026-12-24): the car never waits, brakes or lands for its driver. A traffic driver that is not sitting is hidden
+			// (loadedarea) and kept on its moving vehicle, so it loads there and the seat can reach it. A sitting one, one at reduced
+			// simulation in its seat (HoldInSeat), one in a fight or from a wreck, and one now in another vehicle are left alone.
+			if(j.coldStart&&(j.phase==Phase::Boarding||(j.phase==Phase::Following&&(j.task==9||j.task==4)))&&!pairlease::Recovering(j.vehicle)){
+				const bool model=Has3D(npc);const uptr in=InVehicle(npc);
+				const bool loose=!model||(!trafficpair::Sitting(SitState(npc))&&!(aboard&&ProcessLevel(npc)>=1)&&!vehiclehits::Wrecked(j.vehicle)&&!InCombat(npc));
 				const double drift=Dist3(npc,vehicle);
-				if(drift>2.0&&std::isfinite(drift)&&PinToVehicle(npc,vehicle))++j.flyOnPins;
-				if(!j.flyOnSince){j.flyOnSince=now;j.flyOnPins=0;j.no3DSince=0;
-					logger::Write("NPC vehicles: [%d] driver %08X has no model, out of the loaded cells at %.0f m from the player: vehicle %08X flies on",j.pilot,j.npc,modelsToPlayer,j.vehicle);}
-			}else if(j.flyOnSince&&Has3D(npc)){
-				char probe[256];SeatProbe(npc,probe,sizeof(probe),vehicle);
-				logger::Write("NPC vehicles: [%d] driver %08X has a model again after %.0f s, at %.0f m from the player (%.1f m from the vehicle, kept on it %d time(s)); %s",
-					j.pilot,j.npc,(now-j.flyOnSince)/1000.0,modelsToPlayer,Dist3(npc,vehicle),j.flyOnPins,probe);
-				j.flyOnSince=0;
-			}else if(j.flyOnSince&&modelsToPlayer<trafficpair::kDriverModelReach){
-				// Back inside with no model: this is what the rule below is for. Logged, since a direct position write does not change the actor's cell.
-				logger::Write("NPC vehicles: [%d] driver %08X still has no model %.0f m from the player after %.0f s out; the near rule takes over",j.pilot,j.npc,modelsToPlayer,(now-j.flyOnSince)/1000.0);
-				j.flyOnSince=0;
-			}
-			if(j.coldStart&&!j.flyOnSince&&(j.phase==Phase::Boarding||j.phase==Phase::Following)&&(!Has3D(vehicle)||!Has3D(npc))){
-				// Do not dismount in mid-air or continue invisible driving while a
-				// pair's scene unloads. Preserve its lease until both models return.
-				vehicleflight::Command hold;hold.set=hold.kThrottle|hold.kStrafe|hold.kBrake|hold.kYaw;hold.brake=true;
-				vehicleflight::PilotCommand(j.pilot,hold);
-				j.watchAt=now;j.watchTickAt=now;
-				if(!j.no3DSince){j.no3DSince=now;logger::Write("NPC vehicles: [%d] traffic pair waiting for vehicle/driver 3D at %.0f m from the player; no airborne exit",j.pilot,modelsToPlayer);}
-				// 2026-10-30 (06:24 run): five pre-armed pairs waited 24 s unloaded; their drivers, listed aboard, came back 50-97 m from
-				// vehicles that had not moved (the game moves unloaded actors along their AI package without a model) and floated there.
-				// While the driver has no model its position is only data: it is kept on its vehicle, so it loads in its seat.
-				if(!Has3D(npc)){const double drift=Dist3(npc,vehicle);
-					if(drift>2.0&&std::isfinite(drift)&&PinToVehicle(npc,vehicle)){++j.pins;j.pinMax=std::max(j.pinMax,drift);
-						if(j.pins==1)logger::Write("NPC vehicles: [%d] unloaded traffic driver %08X had drifted %.1f m from vehicle %08X: kept on its vehicle until both load",j.pilot,j.npc,drift,j.vehicle);}}
-				if(trafficpair::LandForMissingModel(Has3D(vehicle),Has3D(npc),now-j.no3DSince,modelsToPlayer))vehicleflight::PilotStop(j.pilot,"traffic driver model missing: land before repair");
-				return;
-			}
-			if(j.coldStart&&j.no3DSince&&Has3D(vehicle)&&Has3D(npc)){j.no3DSince=0;
-				logger::Write("NPC vehicles: [%d] traffic pair 3D restored; validating seat (driver %.1f m from the vehicle; kept on it %d time(s) while unloaded, largest drift %.0f m)",
-					j.pilot,Dist3(npc,vehicle),j.pins,j.pinMax);j.pins=0;j.pinMax=0;}
-			// Both models here and the driver not sitting: hold still so the seat repair can reach. Bounded (trafficpair::SeatBrake).
-			if(j.coldStart&&j.phase==Phase::Following){
-				const int sit=SitState(npc);const double offSeat=Dist3(npc,vehicle);
-				const bool unseated=Has3D(vehicle)&&Has3D(npc)&&!trafficpair::Sitting(sit)&&std::isfinite(offSeat)&&offSeat<=kHoldReach;
-				const bool wasBraking=j.seatBrakeSince!=0;
-				const auto startedAt=j.seatBrakeSince;
-				if(trafficpair::SeatBrake(unseated,j.seatBrakeSince,now)){
-					vehicleflight::Command hold;hold.set=hold.kThrottle|hold.kStrafe|hold.kBrake|hold.kYaw;hold.brake=true;
-					vehicleflight::PilotCommand(j.pilot,hold);
-					j.watchAt=now;j.watchTickAt=now;
-					if(!wasBraking)logger::Write("OBS system=driver.seat vehicle=%08X driver=%08X event=seat_brake_start pilot=%d sit=%d off_seat=%.1f player=%.0f",j.vehicle,j.npc,j.pilot,sit,offSeat,modelsToPlayer);
+				if(loose&&(!in||in==vehicle)&&std::isfinite(drift)&&drift>2.0){
+					if(KeepOnVehicle(npc,vehicle)){++j.pins;j.pinMax=std::max(j.pinMax,drift);
+						logger::Observe("driver.seat",j.vehicle,0xA00u,"driver=%08X event=kept_on_vehicle pins=%d drift=%.1f model=%d largest=%.1f",j.npc,j.pins,drift,int(model),j.pinMax);}
 				}
-				else if(wasBraking&&!j.seatBrakeSince)logger::Write("OBS system=driver.seat vehicle=%08X driver=%08X event=seat_brake_end seated=%d sit=%d after_ms=%llu",j.vehicle,j.npc,trafficpair::Sitting(sit),sit,static_cast<unsigned long long>(now-startedAt));
-				else if(j.seatBrakeSince&&now-j.seatBrakeSince<trafficpair::kSeatBrakeMs+250)logger::Observe("driver.seat",j.vehicle,0xB00u,"driver=%08X event=seat_brake_gave_up sit=%d off_seat=%.1f",j.npc,sit,offSeat);
 			}
 			const double toPlayer = Dist(vehicle, player);
 			// Watchdog (2026-10-21, the user: "an NPC sat in the vehicle and did nothing"; log it instead of asking): an NPC aboard whose
@@ -3824,29 +3684,11 @@ namespace npcvehicles
 					++j.cmdTries;
 					EnsureSeat(j, npc, vehicle);
 					pilotquest::Release(j.pilot - 1);
-					if (kAnimatedEntry) {
-						const bool act = pilotquest::AssignActivate(j.pilot - 1, npc, vehicle);
-						logger::Write("NPC vehicles: [%d] arrived (%.1f m): Activate quest package assigned -> %s", j.pilot, Dist(npc, vehicle), act ? "yes" : "NO");
-					}
-					else {
-						j.cmdInstant = true;
-						int seated = -1;
-						const int link = InstantSeat(npc, vehicle, seated);
-						logger::Write("NPC vehicles: [%d] arrived (%.1f m): instant seat -> interaction %d, seat %d, the game says it is in %08X", j.pilot, Dist(npc, vehicle), link, seated,
-							InVehicle(npc) ? At<std::uint32_t>(InVehicle(npc), off::kFormId) : 0);
-					}
-				}
-				// The animated entry (when on) gets kAnimWaitMs; then, if the NPC is close, the instant seat finishes the job.
-				if constexpr(kAnimatedEntry) if (j.cmd && !aboard && j.cmdTryAt && !j.cmdInstant && now - j.cmdTryAt >= kAnimWaitMs) {
 					j.cmdInstant = true;
-					if (Dist(npc, vehicle) < kSnapRange) {
-						pilotquest::Release(j.pilot - 1);
-						EnsureSeat(j, npc, vehicle);
-						int seated = -1;
-						const int link = InstantSeat(npc, vehicle, seated);
-						logger::Write("NPC vehicles: [%d] the animated entry did not finish in %.0f s (%.1f m away): instant seat -> interaction %d, seat %d, the game says it is in %08X", j.pilot,
-							kAnimWaitMs / 1000.0, Dist(npc, vehicle), link, seated, InVehicle(npc) ? At<std::uint32_t>(InVehicle(npc), off::kFormId) : 0);
-					}
+					int seated = -1;
+					const int link = InstantSeat(npc, vehicle, seated);
+					logger::Write("NPC vehicles: [%d] arrived (%.1f m): instant seat -> interaction %d, seat %d, the game says it is in %08X", j.pilot, Dist(npc, vehicle), link, seated,
+						InVehicle(npc) ? At<std::uint32_t>(InVehicle(npc), off::kFormId) : 0);
 				}
 				if (j.cmd && !aboard && j.cmdTries == 0 && j.arrStill && now - j.arrStill >= 8000 && now - j.since > 15000 && Dist(npc, vehicle) >= kSnapRange) {
 					logger::Write("NPC vehicles: [%d] NPC %08X stopped %.1f m from the vehicle: no path to it from here; giving up", j.pilot, j.npc, Dist(npc, vehicle));
@@ -3855,7 +3697,7 @@ namespace npcvehicles
 					Set(j, Phase::Idle);
 					break;
 				}
-				if (aboard && !j.passenger && !Has3D(vehicle)) {
+				if (aboard && !j.passenger && !j.coldStart && !Has3D(vehicle)) {
 					// 2026-10-28 crash (01:16 run): the vehicle had no 3D yet, the pilot refused it, and this branch ran every frame
 					// (the "aboard" line 50 times a second) until the game faulted. Wait for the 3D; after 10 s get out.
 					if (!j.no3DSince) {
@@ -3869,19 +3711,19 @@ namespace npcvehicles
 						if (j.phase == Phase::Boarding) { pilotquest::Release(j.pilot - 1); Set(j, Phase::Idle); }
 					}
 				}
-				else if (aboard && j.coldStart && !trafficpair::Sitting(SitState(npc)) && j.boardSnaps < 5) {
+				else if (j.coldStart && Has3D(npc) && Has3D(vehicle) && !trafficpair::Sitting(SitState(npc)) && (j.boardSnaps < 5 || !aboard)) {
 					// 2026-10-30 (decompile FUN_141993710 -> FUN_1419C3980): the seat link made at the driver's creation never sits it
 					// (sit state 0). The snap, once both models exist, sits it (sit state 3, the confirmed 2026-10-25 path); only a
 					// sitting driver is carried by its vehicle, so the pilot gets the vehicle after that.
-					if (now - j.reseatAt >= 1000) {
-						j.reseatAt = now; ++j.boardSnaps;
-						const double d = SeatDist(npc, vehicle);const int before = SitState(npc);
+					if (now - j.reseatAt >= (j.boardSnaps < 5 ? 1000u : 5000u)) {
+						j.reseatAt = now; if (j.boardSnaps < 5) ++j.boardSnaps;
+						const double d = SnapDistance(npc, vehicle);const int before = SitState(npc);
 						const int r = trafficpair::NeedsSnap(true, true, before, d) ? SeatNewborn(npc, vehicle) : -3;
-						logger::Write("NPC vehicles: [%d] cold-start driver %08X linked but not sitting (sit %d, %.1f m): snap -> %d, sit now %d (try %d)",
+						logger::Write("NPC vehicles: [%d] cold-start driver %08X not sitting yet (sit %d, %.1f m): snap -> %d, sit now %d (try %d)",
 							j.pilot, j.npc, before, d, r, SitState(npc), j.boardSnaps);
 					}
 				}
-				else if (aboard) {
+				else if (aboard && (!j.coldStart || Has3D(vehicle))) {  // no model far off: the rail drives the car until there is one
 					j.no3DSince = 0;
 					logger::Write("NPC vehicles: [%d] NPC %08X aboard after %.1f s%s (sit state %d)", j.pilot, j.npc, (now - j.since) / 1000.0, j.armed ? " (pre-armed pilot)" : "", SitState(npc));
 					if (j.passenger) {  // a passenger needs no pilot: keep it in g_riders, free the slot
@@ -4592,7 +4434,6 @@ namespace npcvehicles
 		// Papyrus natives' cores: Actor.SendAssaultAlarm FUN_141FC9770(_, _, victim), ObjectReference.SendStealAlarm
 		// FUN_14207F050(_, _, ref, thief).
 		constexpr std::uint32_t kEndInteraction = 0x01A9C530, kAssaultAlarm = 0x01FC9770, kStealAlarm = 0x0207F050;
-		constexpr ULONGLONG kPullHoldMs = 500;     // Activate held this long on an occupied vehicle = pull the occupant out
 		// (2026-10-24, the user approved the gesture review: tap = the PASSENGER seat at once, hold = pull the occupant out.
 		// 2026-10-18 to 10-24 it was tap after a double-tap window / double tap, which made the seat feel late.)
 		constexpr double kReachRange = 3.0;        // m: from the vehicle's side (its footprint), not its centre (2026-10-23)
@@ -5082,7 +4923,7 @@ namespace npcvehicles
 		{
 			Job* slot = nullptr;
 			for (auto& j : g_jobs) {
-				if (j.phase == Phase::Idle) {
+				if (SlotFree(j)) {
 					slot = &j;
 					break;
 				}
@@ -6601,7 +6442,7 @@ namespace npcvehicles
 						}
 						else if (g_force.kind == Forcer::Hijacker) {
 							for (auto& j : g_jobs) {
-								if (j.phase != Phase::Idle) continue;
+								if (!SlotFree(j)) continue;
 								if (StartJob(j, a, v, false)) {
 									j.profile = Profile::Pursuit;
 									logger::Write("NPC vehicles: [%d] force-out: hijacker %08X takes %08X and comes after you", j.pilot, g_force.actor, g_force.vehicle);
@@ -6697,38 +6538,21 @@ namespace npcvehicles
 			return true;
 		}
 
-		// Full simulation for traffic drivers (2026-10-30 07:57 run + decompile). FUN_141935730 picks an actor's process level from
-		// its parent cell (attached 0, loaded 1, else 2/3); the actor update FUN_1418E8E50 queues a mismatch and the game applies it
-		// (FUN_141A8BA60 -> FUN_1418E8AD0), as do cell events. A demotion from 0 runs FUN_1418E3660: it frees the high-process data and
-		// releases a non-sitting actor's furniture (FUN_1419942C0), and at level 1 the sit animation does not run. The game's own
-		// follower flag (+0x37C bit 21) keeps an actor at level 0 this same way, but it means "teammate" elsewhere, so the answer is
-		// overridden for drivers on a trip only.
-		constexpr std::uint32_t kDesiredLevelFn = 0x01935730;
-		using DesiredLevel_t = std::uint64_t (*)(uptr);
-		DesiredLevel_t g_desiredLevelOriginal = nullptr;
-		std::atomic<std::uint32_t> g_fullSimVehicles[kJobs] = {};  // each listed driver's vehicle, same index
-		std::atomic<std::uint32_t> g_fullSimIds[kJobs] = {};    // per job, written on the main thread, read on any
+		std::atomic<std::uint64_t> g_fullSimPairs[kJobs] = {};    // per job, written on the main thread, read on any
 		std::atomic<std::uint64_t> g_fullSimFilter[64] = {};    // by the id's low 12 bits, so other actors skip the list
 		std::atomic<std::uint32_t> g_fullSimKept{ 0 };          // times the game would have lowered a listed driver
 
 		bool FullSimListed(std::uint32_t id)
 		{
 			if (!id || !(g_fullSimFilter[(id >> 6) & 63].load(std::memory_order_relaxed) >> (id & 63) & 1)) return false;
-			for (const auto& s : g_fullSimIds) if (s.load(std::memory_order_relaxed) == id) return true;
+			for (const auto& s : g_fullSimPairs) if (std::uint32_t(s.load(std::memory_order_relaxed)) == id) return true;
 			return false;
-		}
-
-		std::uint64_t DesiredLevelDetour(uptr actor)
-		{
-			// Model retention is not permission to force walking/pathing/high
-			// process at arbitrary distance. Keep the engine's complete decision.
-			return g_desiredLevelOriginal(actor);
 		}
 
 		void FullSimClear()
 		{
 			for (auto& w : g_fullSimFilter) w.store(0, std::memory_order_relaxed);
-			for (auto& s : g_fullSimIds) s.store(0, std::memory_order_relaxed);
+			for (auto& s : g_fullSimPairs) s.store(0, std::memory_order_relaxed);
 		}
 
 		// Seat trace (2026-10-30 08:15 run; notes/driver-seat-chain-20261030/CHAIN.md section 7): which native code changes a trip
@@ -6743,7 +6567,6 @@ namespace npcvehicles
 			__try { return actor ? At<std::uint32_t>(actor, off::kFormId) : 0; }
 			__except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
 		}
-		bool TraceWanted(std::uint32_t id) { return id && FullSimListed(id) && g_seatTraceBudget.fetch_sub(1, std::memory_order_relaxed) > 0; }
 
 		// The callers, as decompile addresses; "dll" for code outside the game.
 		__declspec(noinline) void CallerText(char* out, std::size_t n)
@@ -6765,18 +6588,12 @@ namespace npcvehicles
 
 		// The driver's rule exemption (trafficpair.h has the why).
 		constexpr std::uint32_t kFullLodFlag = 0x10000;
-		using ActorCellCheck_t = void (*)(uptr);
-		ActorCellCheck_t g_actorCellCheckOriginal = nullptr;
 		std::atomic<std::uint32_t> g_passMarked{ 0 }, g_passRefused{ 0 };
 		std::atomic<std::uint64_t> g_passSkips{ 0 };
-		std::atomic<bool> g_fullSimMarked[kJobs] = {};
+		// Exemption during the native call only. A cached success must never
+        // outlive a lost cell or an assignment change.
+        std::atomic<std::uint64_t> g_enteringPair{0};
 		bool VehicleHeld(uptr vehicle) { __try { return vehicle && (At<std::uint32_t>(vehicle, 0x20) & kFullLodFlag) != 0; } __except (EXCEPTION_EXECUTE_HANDLER) { return false; } }
-		void ActorCellCheckDetour(uptr actor)
-		{
-			// 1418EBF00 -> 1418EBF90 maintains collision representation.
-			// Never skip it to retain a driver's model.
-			g_actorCellCheckOriginal(actor);
-		}
 		// Main thread. One per pass of the list: each makes a reference (2026-10-29: a batch of reference changes in one frame was a visible hitch).
 
 		// The driver pass (notes/driver-pass-20261031/TRACE.md): the game's own far-cell route for actors, the one flying actors use.
@@ -6800,13 +6617,14 @@ namespace npcvehicles
 			const std::uint32_t id = TraceId(actor);
 			if (id && (g_fullSimFilter[(id >> 6) & 63].load(std::memory_order_relaxed) >> (id & 63) & 1)) {
 				for (int i = 0; i < kJobs; ++i) {
-					if (g_fullSimIds[i].load(std::memory_order_relaxed) != id) continue;
-					const std::uint32_t vehicleId = g_fullSimVehicles[i].load(std::memory_order_relaxed);
+					const auto pair=g_fullSimPairs[i].load();
+                    if(std::uint32_t(pair)!=id)continue;
+                    const auto vehicleId=std::uint32_t(pair>>32);
 					const uptr vehicle = vehicleId ? runtimeforms::LookupChecked(vehicleId) : 0;
 					// The pass also covers arrival and seat repair: a driver without a
 					// model cannot already be sitting. Pair health revokes broken jobs.
 					if (vehicle && VehicleHeld(vehicle) &&
-						trafficpair::DriverCountsAsNear(true,InFarCell(actor)||g_fullSimMarked[i].load(std::memory_order_relaxed),Has3D(vehicle))) return false;
+						trafficpair::DriverCountsAsNear(true,InFarCell(actor)||g_enteringPair.load()==trafficlod::Pair(vehicleId,id),Has3D(vehicle))) return false;
 					break;
 				}
 			}
@@ -6844,9 +6662,9 @@ namespace npcvehicles
 				EngineFn<void(*)(uptr,uptr)>(0x018C1AD0)(Ptr(0x05E71728),npc);
 				return;
 			}
-			static ULONGLONG lastMove = 0;
+			static ULONGLONG lastMove = 0, lastModel = 0;
 			if (trafficpair::DriverNeedsModelRequest(observed,held,v3D,d3D,At<std::uint8_t>(npc,0xD2)==1)) {
-				if (now-lastMove<250 || (j.passLoadAt && now-j.passLoadAt<3000)) return;
+				if (now-lastModel<250 || (j.passLoadAt && now-j.passLoadAt<3000)) return;
 				const unsigned actorId=j.npc,vehicleId=j.vehicle;
 				const bool posted=lifecycle::Post("driver-model:"+std::to_string(actorId),actorId,[=]()->lifecycle::Work {
 					const auto a=lifecycle::Keep(npc,actorId),v=lifecycle::Keep(vehicle,vehicleId);if(!a||!v)return {};
@@ -6854,8 +6672,8 @@ namespace npcvehicles
 						if(!lifecycle::InService()||!FullSimListed(actorId))return 0;
 						const auto actor=reinterpret_cast<uptr>(a.get()),carrier=reinterpret_cast<uptr>(v.get());
 						bool assigned=false;
-						for(int i=0;i<kJobs;++i)if(g_fullSimIds[i].load()==actorId&&g_fullSimVehicles[i].load()==vehicleId)assigned=true;
-						if(!assigned||Dead(actor)||!InFarCell(carrier)||WorldOf(actor)!=WorldOf(carrier)||
+						for(int i=0;i<kJobs;++i)if(g_fullSimPairs[i].load()==trafficlod::Pair(vehicleId,actorId))assigned=true;
+						if(!assigned||!vehiclekeep::Matches(vehicleId,actorId)||Dead(actor)||!InFarCell(carrier)||WorldOf(actor)!=WorldOf(carrier)||
 						   !trafficpair::DriverNeedsModelRequest(InFarCell(actor),VehicleHeld(carrier),Has3D(carrier),Has3D(actor),At<std::uint8_t>(actor,0xD2)==1))return 0;
 						// Actor vt+848 (1418DBA40): checks pending state, attached cell,
 						// load eligibility and queues through 14056EFA0. Call ONCE; the
@@ -6867,7 +6685,7 @@ namespace npcvehicles
 						return requested?1:0;
 					};
 				});
-				if(posted)lastMove=j.passLoadAt=now;
+				if(posted)lastModel=j.passLoadAt=now;
 				return;
 			}
 			if(!trafficpair::DriverNeedsPass(true,held,v3D,j.passMarked)||!InFarCell(vehicle)||
@@ -6884,18 +6702,21 @@ namespace npcvehicles
 					if(!lifecycle::InService()||!FullSimListed(actorId))return 0;
 					const auto actor=reinterpret_cast<uptr>(a.get()),carrier=reinterpret_cast<uptr>(v.get());
 					bool assigned=false;
-					for(int i=0;i<kJobs;++i)if(g_fullSimIds[i].load()==actorId&&g_fullSimVehicles[i].load()==vehicleId)assigned=true;
-					if(!assigned||TraceId(carrier)!=vehicleId||Dead(actor)||!Has3D(carrier)||
+					for(int i=0;i<kJobs;++i)if(g_fullSimPairs[i].load()==trafficlod::Pair(vehicleId,actorId))assigned=true;
+					if(!assigned||!vehiclekeep::Matches(vehicleId,actorId)||TraceId(carrier)!=vehicleId||Dead(actor)||!Has3D(carrier)||
 					   !trafficpair::DriverCanEnterPass(Has3D(actor),InVehicle(actor)==carrier,SitState(actor),Dist3(actor,carrier))||
 					   !VehicleHeld(carrier)||!InFarCell(carrier)||InFarCell(actor))return 0;
 					const auto ws=WorldOf(carrier);if(!ws)return 0;
 					const auto actorWorld=WorldOf(actor);if(actorWorld&&actorWorld!=ws)return 0;
 					// Only the atomic exemption table is touched here. Controller
 					// Job state is observed and updated on its next ordinary tick.
-					for(int i=0;i<kJobs;++i)if(g_fullSimIds[i].load()==actorId&&g_fullSimVehicles[i].load()==vehicleId)g_fullSimMarked[i].store(true);
-					EngineFn<void(*)(uptr,uptr)>(kFarCellEnter)(ws,actor);
+					{ const auto key=trafficlod::Pair(vehicleId,actorId);
+                    std::uint64_t idle=0;
+                    if(!g_enteringPair.compare_exchange_strong(idle,key))return 0;
+                    struct ClearEntry{~ClearEntry(){g_enteringPair.store(0);}} clearEntry;
+					EngineFn<void(*)(uptr,uptr)>(kFarCellEnter)(ws,actor); }
 					const bool entered=InFarCell(actor);
-					for(int i=0;i<kJobs;++i)if(g_fullSimIds[i].load()==actorId&&g_fullSimVehicles[i].load()==vehicleId)g_fullSimMarked[i].store(entered);
+					
 					logger::Write("OBS system=driver.pass vehicle=%08X driver=%08X event=entered far=%d model=%d aboard=%d sit=%d",vehicleId,actorId,entered,Has3D(actor),InVehicle(actor)==carrier,SitState(actor));
 					return InFarCell(actor)?1:0;
 				};
@@ -6914,10 +6735,10 @@ namespace npcvehicles
 			int listed = 0;
 			for (int i = 0; i < kJobs; ++i) {
 				auto& j = g_jobs[i];
-				const std::uint32_t id = j.phase != Phase::Idle && j.coldStart && j.task == 9 && trafficpair::KeepsDriverPass(trafficpair::PairHealth(trafficpool::PairHealth(j.vehicle))) ? j.npc : 0;
-				g_fullSimVehicles[i].store(id ? j.vehicle : 0, std::memory_order_relaxed);
-				g_fullSimMarked[i].store(id && j.passMarked, std::memory_order_relaxed);
-				g_fullSimIds[i].store(id, std::memory_order_relaxed);
+				const std::uint32_t id = j.phase != Phase::Idle && j.coldStart && j.task == 9 && vehiclekeep::Matches(j.vehicle,j.npc) && trafficlod::PairAllowed(trafficpair::PairHealth(trafficpool::PairHealth(j.vehicle)),vehicleflight::CensusBroken(j.vehicle),true) ? j.npc : 0;
+				g_fullSimPairs[i].store(id?trafficlod::Pair(j.vehicle,id):0);
+				if(!id)j.passMarked=false;
+				
 				if (!id) { j.wasAboard = false; continue; }
 				filter[(id >> 6) & 63] |= 1ull << (id & 63);
 				++listed;
@@ -7036,6 +6857,13 @@ namespace npcvehicles
 			g_jobs[i].pilot = i + 1;
 			if (g_jobs[i].phase != Phase::Idle) Update(g_jobs[i], player);
 			if (g_jobs[i].phase == Phase::Following && !g_jobs[i].firing) PushDrive(g_jobs[i]);
+			// A driverless traffic car's pilot (vehicleflight) has no job: its wheel controls are submitted here.
+			static bool carDriving[kJobs] = {};
+			const auto car = g_jobs[i].phase == Phase::Idle ? vehicleflight::VehicleOwnedPilot(i + 1) : 0u;
+			vehicleflight::DriveInput di;
+			const bool drv = car && vehicleflight::DriveFor(car, di);
+			if (car && (drv || carDriving[i])) SubmitFire(i, car, false);
+			carDriving[i] = drv;
 		}
 		{
 			// One line per NPC vehicle / rider: "pursuit  REV8  120 m".
@@ -7114,19 +6942,17 @@ namespace npcvehicles
 		{
 			if(!g_allowDismount && actor) {
 				const auto id=At<std::uint32_t>(actor,off::kFormId);
-				for(int i=0;i<kJobs;++i)if(g_jobs[i].npc==id && g_jobs[i].phase==Phase::Following) {
-					// 2026-10-28 18:07 run: every cold-start driver's AI asked to dismount within seconds of each trip start (it was
-					// seated directly, not by the game's get-in, so its own package keeps wanting to walk). The game refused each exit,
-					// but turning the wish into an exit stopped the trip. On its scripted trip it is ignored; the game decides as before.
-					// Task 4 too: when a trip ends the vehicle flies down to park, and an exit there left a driver 193 m up (2026-11-01 01:37). It gets out once parked.
-					if (g_jobs[i].coldStart && (g_jobs[i].task == 9 || g_jobs[i].task == 4)) {
+				for(int i=0;i<kJobs;++i)if(g_jobs[i].npc==id && g_jobs[i].phase!=Phase::Idle) {
+					// Cold-start traffic drivers (seated at creation, not by the game's get-in) have a native AI package that
+					// repeatedly tries to dismount them on FleetRail, during boarding/handoff, or mid-route. Always refuse
+					// native AI dismount for active cold-start traffic jobs (our own Leave() sets g_allowDismount = true).
+					if (g_jobs[i].coldStart && g_jobs[i].vehicle != 0) {
 						if (!g_jobs[i].coldStartLogged) { g_jobs[i].coldStartLogged = true; g_ignoredColdExit.store(id); }
-						// Refused while its autopilot flies it (07:16 run: a sitting driver stood up and fell out in mid-air). Only during
-						// the trip: when it ends the job leaves Following and the game decides as before.
-						if (vehicleflight::PilotActive(i + 1)) return 0;
-						continue;
+						return 0;
 					}
-					g_nativeExits[i].store(id);
+					if (g_jobs[i].phase == Phase::Following) {
+						g_nativeExits[i].store(id);
+					}
 				}
 			}
 			// Native AI owns its exit intent. Never trap a driver in an endless refusal loop.
@@ -7406,12 +7232,9 @@ namespace npcvehicles
 		}
 		logger::Write("NPC vehicles: native process-level selection preserved (no forced high process)");
         // Preserve native 1418EBF00/1418EBF90 collision housekeeping.
-        {  // driver pass: always on (2026-11-05 settings strip; was settings.ini [traffic] driverPass, which the user ran on)
-            static const std::uint8_t prologue[]={0x40,0x55,0x53,0x56,0x57,0x41,0x56,0x41,0x57,0x48,0x8B,0xEC,0x48,0x83,0xEC,0x48};
-            void* farOriginal=nullptr;
-            if(hook::Install(game::Base()+0x018DB800,prologue,sizeof(prologue),reinterpret_cast<void*>(&FarTestDetour),&farOriginal))g_farTestOriginal=reinterpret_cast<FarTest_t>(farOriginal);
-            logger::Write("NPC vehicles: driver pass %s; native cell/physics housekeeping preserved",g_farTestOriginal?"queued":"unavailable");
-        }
+        // Far driver mode OFF (test, 2026-12-24): the hook is not installed, so DriverPassTick returns at once and no driver
+        // is moved into the far cell. Actors there are drawn with no body (walked through, not clickable).
+        logger::Write("NPC vehicles: driver pass off (test); drivers stay in ordinary cells");
 
 		{
 			auto** slot = reinterpret_cast<void**>(game::Base() + kFireSinkSlot);
@@ -7438,6 +7261,25 @@ namespace npcvehicles
 	}
 
 	bool UsesVehicle(std::uint32_t vehicleId) { return vehicleId && Busy(vehicleId); }
+
+	bool IsTrafficDriver(std::uint32_t driverId)
+	{
+		if (!driverId) return false;
+		for (const auto& j : g_jobs) {
+			if (j.phase != Phase::Idle && j.coldStart && j.npc == driverId) return true;
+		}
+		return false;
+	}
+
+	bool PilotSlotUsed(int pilot) { return pilot >= 1 && pilot <= kJobs && g_jobs[pilot - 1].phase != Phase::Idle; }
+	bool CarYields(std::uint32_t vehicleId)
+	{
+		if (!vehicleId) return false;
+		for (const auto& t : g_exitTasks) if (t.used && t.veh == vehicleId) return true;
+		for (const auto& j : g_jobs) if (j.vehicle == vehicleId && j.phase == Phase::Settling) return true;
+		const auto driver = CombatDriver(RefById(vehicleId));
+		return driver && Dead(driver);
+	}
 
 	int FlownVehicles(std::uint32_t* vehicles, std::uint32_t* drivers, int max)
 	{
@@ -7520,7 +7362,7 @@ namespace npcvehicles
 			const int seat = PickPassengerSeat(vehicle, kw);
 			if (!seat) return false;
 			for (auto& j : g_jobs) {
-				if (j.phase != Phase::Idle) continue;
+				if (!SlotFree(j)) continue;
 				j.pilot = int(&j - g_jobs) + 1;
 				return StartWalkBoard(&j, actor, vehicle, unsigned(seat));
 			}
@@ -7530,7 +7372,7 @@ namespace npcvehicles
 		if (Locked(npcId) || Dead(actor) || InVehicle(actor) || Busy(vehId) || Busy(npcId)) return false;
 		if (!DriverSeatKeyword(vehicle) && !CanMount(actor, vehicle)) return false;
 		for (auto& j : g_jobs) {
-			if (j.phase != Phase::Idle) continue;
+			if (!SlotFree(j)) continue;
 			j.pilot = int(&j - g_jobs) + 1;
 			if (!StartWalkBoard(&j, actor, vehicle)) return false;
 			const auto vp = At<game::Vec3>(vehicle, off::kRefPosition);
@@ -7781,7 +7623,7 @@ namespace npcvehicles
 			if (Busy(vehId) || vehicleflight::AutopilotDisabled(vehId)) return false;
 			if (!DriverSeatKeyword(vehicle) && !CanMount(actor, vehicle)) return false;
 			for (auto& j : g_jobs) {
-				if (j.phase != Phase::Idle) continue;
+				if (!SlotFree(j)) continue;
 				j.pilot = int(&j - g_jobs) + 1;
 				if (!StartWalkBoard(&j, actor, vehicle)) return false;
 				const auto vp = At<game::Vec3>(vehicle, off::kRefPosition);
@@ -7870,7 +7712,7 @@ namespace npcvehicles
 		if (Busy(npcId)) return "the driver already has an NPC job";
 		if (vehicleflight::AutopilotDisabled(vehId)) return "autopilot is off for this vehicle";
 
-		for (const auto& j : g_jobs) if (j.phase == Phase::Idle) return "";
+		for (const auto& j : g_jobs) if (SlotFree(j)) return "";
 		return "every NPC job slot is in use";
 	}
 
@@ -7881,7 +7723,7 @@ namespace npcvehicles
 		const std::uint32_t vehId = At<std::uint32_t>(vehicle, off::kFormId), npcId = At<std::uint32_t>(actor, off::kFormId);
 		if (Busy(vehId) || Busy(npcId) || vehicleflight::AutopilotDisabled(vehId)) return false;
 		for (auto& j : g_jobs) {
-			if (j.phase != Phase::Idle) continue;
+			if (!SlotFree(j)) continue;
 			j = Job{};
 			j.pilot = int(&j - g_jobs) + 1;
 			j.npc = npcId; j.vehicle = vehId;
@@ -8110,7 +7952,7 @@ namespace npcvehicles
 		}
 		const std::uint32_t npcId = At<std::uint32_t>(actor, off::kFormId);
 		for (auto& j : g_jobs) {
-			if (j.phase != Phase::Idle) continue;
+			if (!SlotFree(j)) continue;
 			j = Job{};
 			j.pilot = int(&j - g_jobs) + 1;
 			j.npc = npcId; j.vehicle = vehId;
@@ -8143,7 +7985,7 @@ namespace npcvehicles
 	}
 	bool TrafficPilotFree()
 	{
-		for (const auto& j : g_jobs) if (j.phase == Phase::Idle) return true;
+		for (const auto& j : g_jobs) if (SlotFree(j)) return true;
 		return false;
 	}
     handoff::WheelAdmission AdmitWheelOutput(int pilot, unsigned vehicle)
@@ -8167,7 +8009,7 @@ namespace npcvehicles
 		const std::uint32_t vehId = At<std::uint32_t>(vehicle, off::kFormId), npcId = At<std::uint32_t>(actor, off::kFormId);
 		if (Busy(vehId) || Busy(npcId) || vehicleflight::AutopilotDisabled(vehId)) return false;
 		for (auto& j : g_jobs) {
-			if (j.phase != Phase::Idle) continue;
+			if (!SlotFree(j)) continue;
 			j = Job{};
 			j.pilot = int(&j - g_jobs) + 1;
 			j.npc = npcId; j.vehicle = vehId;
@@ -8252,11 +8094,11 @@ namespace npcvehicles
     }
     int SnapNow(std::uintptr_t actor,std::uintptr_t vehicle) {
         if(!actor||!vehicle)return 0;
-        const double d=SeatDist(actor,vehicle);
+        const double d=SnapDistance(actor,vehicle);
         const int sit=SitState(actor);
         if(InVehicle(actor)==vehicle&&trafficpair::Sitting(sit)&&std::isfinite(d)&&d<=8.0)return 2;  // sitting in it: never snapped again
         // Sitting with a pilot flying it: the reference lags behind in flight (2026-11-01: "30 m away" once a second for 165 s, with the model 1 m from the seat).
-        if(InVehicle(actor)==vehicle&&trafficpair::Sitting(sit)&&vehicleflight::PilotHolds(At<std::uint32_t>(vehicle,off::kFormId)))return 2;
+        if(InVehicle(actor)==vehicle&&trafficpair::Sitting(sit)&&(vehicleflight::PilotHolds(At<std::uint32_t>(vehicle,off::kFormId))||vehicleflight::FleetRailActive(At<std::uint32_t>(vehicle,off::kFormId))))return 2;
         if(!Has3D(actor)||!Has3D(vehicle))return 0;  // the snap needs both models (the driver's animation graph)
         if(InVehicle(actor)==vehicle&&ProcessLevel(actor)>=1)return 1;  // reduced simulation: held in its seat, snapped once fully simulated
         if(!trafficpair::NeedsSnap(true,true,sit,d)){
@@ -8661,7 +8503,7 @@ namespace npcvehicles
 		if(!targetsession::CanFollow(vehId,vehicleflight::OwnRoverId()))return false;
 		if (!actor || Busy(vehId)) return false;
 		for (auto& j : g_jobs) {
-			if (j.phase != Phase::Idle) continue;
+			if (!SlotFree(j)) continue;
 			j.pilot = int(&j - g_jobs) + 1;
 			if (!StartWalkBoard(&j, actor, vehicle)) return false;
 			j.order = int(order);

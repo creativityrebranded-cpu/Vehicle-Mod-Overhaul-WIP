@@ -73,6 +73,7 @@ namespace bindings
 		bindlogic::Capture g_capture;
 		ULONGLONG g_captureAt=0;
 		bool g_suppressInput=false;
+        commandinput::PadRelease g_padRelease;
         const auto kNames = [] {std::array<const char*,std::size(kDefs)> n{};for(std::size_t i=0;i<n.size();++i)n[i]=kDefs[i].what;return n;}();
         commandinput::Frame g_commands;
         inputevents::Buffer<commandinput::Count> g_triggerEvents,g_startEvents;
@@ -159,6 +160,20 @@ namespace bindings
 		// bindings.ini -> g_bind (under g_lock). A missing line is added with its default.
 		void Load(bool reloaded)
 		{
+#ifdef FVO_LITE
+            for(std::size_t i=0;i<std::size(kDefs);++i){
+                g_bind[i]=bindlogic::Parse(LiteSpec(Action(i)));
+                g_promptScopes[i]=hudprompts::Contexts(g_bind[i]);
+                g_defaultVk[i]=kDefs[i].defaultVk;
+                g_defaultSeen[i]=true;
+                g_gestureOn[i].assign(g_bind[i].size(),false);
+            }
+            g_suppressInput=true;
+            g_commands.Reset();g_triggerEvents.Reset();g_startEvents.Reset();
+            g_loaded=true;
+            g_generation.fetch_add(1);
+            return;
+#endif
 			const std::wstring path = IniPath();
 			if (path.empty()) return;
 			if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) WriteTemplate(path);
@@ -191,6 +206,13 @@ namespace bindings
 					const std::wstring def(spec.begin(), spec.end());
 					WritePrivateProfileStringW(L"bindings", kDefs[i].key, def.c_str(), path.c_str());
 					logger::Write("Bindings: %s upgraded to the controller default (%s)", Narrow(kDefs[i].key).c_str(), spec.c_str());
+				}
+				// Preserve Starfield's native 'G' = Local Map inside the scanner by migrating the old unmodified ride_along default.
+				if (Action(i) == Action::RideAlong && bindlogic::Same(was, "default-key:tap@foot|scanner, Pad:DRight:hold@scanner")) {
+					spec = kDefs[i].spec;
+					const std::wstring def(spec.begin(), spec.end());
+					WritePrivateProfileStringW(L"bindings", kDefs[i].key, def.c_str(), path.c_str());
+					logger::Write("Bindings: ride_along migrated off @scanner so 'G' opens Local Map in scanner");
 				}
 				if (const auto semi = spec.find(';'); semi != std::string::npos && semi > 0 && spec[semi - 1] == ' ') spec.resize(semi);  // a trailing "; comment"
 				std::string bad;
@@ -390,12 +412,14 @@ namespace bindings
 		PollPad(now);
 		std::lock_guard lk(g_lock);
 		if (!g_loaded) { Load(false); return; }
-		if (now - g_fileAt >= 1000) {
+		#ifndef FVO_LITE
+        if (now - g_fileAt >= 1000) {
 			g_fileAt = now;
 			WIN32_FILE_ATTRIBUTE_DATA fa{};
 			if (GetFileAttributesExW(IniPath().c_str(), GetFileExInfoStandard, &fa) && CompareFileTime(&fa.ftLastWriteTime, &g_stamp) != 0) Load(true);
 		}
-		GamePads(now);
+		#endif
+        GamePads(now);
 		if (g_connected.load()) DetectStyle(now);
 		const bool keyPress = FreshKeyPress(), padPress = g_padPressed.exchange(false, std::memory_order_relaxed);
         DWORD focusPid=0;GetWindowThreadProcessId(GetForegroundWindow(),&focusPid);
@@ -412,22 +436,24 @@ namespace bindings
             g_allowed=allowed;
             g_sample={};g_sample.context=ctx;g_sample.pad=g_pad.load();
             {std::lock_guard axes(g_axesLock);g_sample.axes=g_axes;}
+            g_padRelease.Filter(g_sample,g_suppressInput||g_captureAction>=0);
             g_sample.allowed=allowed&&!g_suppressInput&&g_captureAction<0;
             const auto player=*reinterpret_cast<std::uintptr_t*>(game::Base()+addr::kPlayerCharacterPtr);
             const auto driven=world&&player?reinterpret_cast<std::uintptr_t(*)(std::uintptr_t)>(game::Base()+addr::kPlayerVehicle)(player):0;
-            g_sample.driving=driven&&(!passenger::RidingVehicle()||passenger::Controlling());
+            g_sample.passengerDriver=world&&passenger::Controlling();
+            g_sample.driving=driven&&(!passenger::RidingVehicle()||g_sample.passengerDriver);
             g_sample.placement=!g_sample.driving&&realvehicles::RecordingPlacements();
             for(int key=1;key<256;++key)g_sample.keys[std::size_t(key)]=KeyDown(key);
             g_commands.Update(g_bind,g_defaultVk,g_gamePad,g_sample,now);
-            g_triggerEvents.Sample(g_commands.triggered,g_commands.enabled,ctx,g_sample.allowed);
-            g_startEvents.Sample(g_commands.started,g_commands.enabled,ctx,g_sample.allowed);
+            g_triggerEvents.Sample(g_commands.triggered,g_commands.enabled,g_sample.EventContext(),g_sample.allowed);
+            g_startEvents.Sample(g_commands.started,g_commands.enabled,g_sample.EventContext(),g_sample.allowed);
             if(gameplay){g_triggerEvents.Publish();g_startEvents.Publish();}
             g_modifiers=g_commands.modifiers;
             std::uint32_t blocked=0;std::array<bool,256> keys{};
             for(std::size_t i=0;i<std::size(kDefs);++i){
                 g_gestureOn[i]=g_commands.on[i];
                 if(!g_sample.allowed||!g_sample.Available(i))continue;
-                for(const auto& alt:g_bind[i])if(bindlogic::InCtx(alt,ctx)){
+                for(const auto& alt:g_bind[i])if(commandinput::InScope(g_sample,i,alt,g_bind,g_defaultVk,g_gamePad)){
                     const int vk=alt.useDefault?(alt.defaultKeyboard?g_defaultVk[i]:0):alt.vk;
                     const auto pb=alt.useDefault?(alt.defaultController?g_gamePad[i]:0):alt.pad;
                     bool nativeKey=kDefs[i].gameContext&&vk==g_defaultVk[i];
@@ -448,14 +474,14 @@ namespace bindings
 		const bool shownPad = PadInUse();
 		const auto style = Style();
 		if (shownPad != g_lastShownPad || style != g_lastStyle) { g_lastShownPad = shownPad; g_lastStyle = style; g_generation.fetch_add(1); }
-		if(g_captureAction<0&&g_suppressInput&&!BoundKeyHeld()&&!g_pad.load())g_suppressInput=false;  // replaces: every key on the keyboard up (CaptureKey)
+		if(g_captureAction<0&&g_suppressInput&&!BoundKeyHeld())g_suppressInput=false;
 		{   // 2026-11-14 (Cruise and Auto did nothing, Hover / Gear read UNBOUND): whether FVO's keys are live, and why not, traced on every change.
 			static int was=-1;DWORD fp=0;GetWindowThreadProcessId(GetForegroundWindow(),&fp);const bool front=fp==GetCurrentProcessId();
 			const int state=(g_allowed?1:0)|(g_suppressInput?2:0)|(front?4:0)|(g_captureAction>=0?8:0);
 			if(state!=was){was=state;const int heldKey=BoundKeyHeld();
 				logger::Write("OBS system=input.gate event=state allowed=%d suppressed=%d game_in_front=%d capturing=%d pad_bits=%08X bound_key_held=%d reason=%s",
 					int(g_allowed),int(g_suppressInput),int(front),int(g_captureAction>=0),unsigned(g_pad.load()),heldKey,
-					!front?"game_not_in_front":!g_allowed?"a_game_menu_or_input_context_holds_gameplay":g_suppressInput?"waiting_for_fvo_keys_and_buttons_up_after_a_reload":g_captureAction>=0?"capturing_a_new_binding":"fvo_keys_live");}
+					!front?"game_not_in_front":!g_allowed?"a_game_menu_or_input_context_holds_gameplay":g_suppressInput?"waiting_for_fvo_keys_up_after_a_reload":g_captureAction>=0?"capturing_a_new_binding":"fvo_keys_live");}
 		}
 	}
 
@@ -523,7 +549,8 @@ namespace bindings
 		PollPad(GetTickCount64());
 		if (KeyDown(controlmap::KeyFor(context, event, fallbackVk))) return true;
 		const auto bit = bindlogic::GamePadBit(controlmap::PadFor(context, event));
-		return bit && (g_pad.load(std::memory_order_relaxed) & bit) != 0;
+		std::lock_guard lk(g_lock);
+        return bit && (g_pad.load(std::memory_order_relaxed) & ~g_padRelease.held & bit) != 0;
 	}
 	std::string GameLabel(const char* context, const char* event, int fallbackVk)
 	{
@@ -598,7 +625,7 @@ namespace bindings
         {
             std::lock_guard lk(g_lock);if(g_captureAction<0)return;
             result=g_capture.Update(CaptureKey(),g_pad.load());
-            if(result.kind==bindlogic::Capture::Kind::Wait&&now-g_captureAt<20000)return;
+            if(result.kind==bindlogic::Capture::Kind::Wait&&now-g_captureAt<8000)return;
             action=Action(g_captureAction);targetPad=g_capturePad;g_captureAction=-1;g_generation.fetch_add(1);
         }
         if(result.kind==bindlogic::Capture::Kind::Key||result.kind==bindlogic::Capture::Kind::Pad)

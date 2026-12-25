@@ -31,15 +31,12 @@ constexpr double keepDynamic = 1.5;    // s for a body that can move (debris, cl
 constexpr double range = 70.0;         // m: further boxes leave the list
 constexpr double windowHalf = 30.0;    // m: a body larger than the plan's window (terrain tile, building) cannot be steered round as one solid: its points
 constexpr double floorTol = .2;        // m: a hit point this close to the wanted surface is that surface (under the path sweep's 0.3 m lift)
-constexpr int floorPoints = 2;         // points that must all lie on the wanted surface before a box is dropped as floor
-constexpr int floorContrary = 2;       // points above the wanted surface that end a floor verdict
 constexpr std::uint64_t groundLayers = (1ull << 13) | (1ull << 17);  // terrain, ground: the floor, never a box
 // Path sweep (2026-11-13, after the 19:14 run's fallen tree): the vehicle's own hull swept along the path it is about to drive.
 constexpr int sweepSegments = 4;       // straight pieces per pass
 constexpr double segmentMax = 20.0;    // m: longest piece
 constexpr double chordError = .2;      // m: a piece ends before any path point it covers would lie further than this off it (bends)
 constexpr double sweepLift = .3;       // m: the hull is swept this high over the floor (a kerb lower than this is driven over)
-constexpr double sweepSide = .5;       // m: every other pass also sweeps this far to one side (the follower's tracking error), alternating sides
 // What a contact is (floor or not, and how high over the floor the wheels still roll) is the one surface rule (surface.h) with the one car
 // record's climb (carcap.h, D2 2026-11-19); this file's own floor rule (normal z over 0.5, at most 0.4 m over the floor) is removed.
 constexpr double pointKeep = 1.5;      // s: a hit point of a moving body, or one no longer listed

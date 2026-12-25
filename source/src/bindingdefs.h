@@ -41,7 +41,7 @@ inline constexpr Def kDefs[] = {
     {L"turn_left", "default-key@vehicle, Pad:LStickLeft@vehicle", "Turn / roll left", "Vehicle","VehicleTurnLeft",'A'},
     {L"turn_right", "default-key@vehicle, Pad:LStickRight@vehicle", "Turn / roll right", "Vehicle","VehicleTurnRight",'D'},
     {L"vertical_boost", "default@ground", "Ground vertical boost", "Vehicle","VehicleVertBoost",0x20},
-    {L"ride_along", "default-key:tap@foot|scanner, Pad:DRight:hold@scanner", "Board a nearby NPC vehicle as passenger",nullptr,nullptr,'G'},
+    {L"ride_along", "default-key:tap@foot, Pad:DRight:hold@scanner", "Board a nearby NPC vehicle as passenger",nullptr,nullptr,'G'},
     {L"retry_trip", "default-key@foot|vehicle|scanner, Pad:DLeft:tap@scanner", "Retry held trip",nullptr,nullptr,0xBA},
     {L"skip_stop", "default-key@foot|vehicle|scanner, Pad:DRight:tap@scanner", "Skip route stop",nullptr,nullptr,0xDB},
     {L"own_profile", "default-key@foot|vehicle|scanner, Pad:DLeft:hold@vehicle|scanner", "Cycle own vehicle navigation profile",nullptr,nullptr,0xDD},
@@ -77,10 +77,22 @@ inline constexpr Def kDefs[] = {
     {L"hud_reset", "default-key@editor, Pad:X@editor", "HUD: reset selected element",nullptr,nullptr,0x2E,Layer::Editor},
     {L"hud_fast", "default-key@editor, Pad:LS@editor", "HUD: larger movement step",nullptr,nullptr,0x11,Layer::Editor},
     {L"ship_preview", "default-key@vehicle, Pad:RS:hold@vehicle", "Toggle ship hull preview",nullptr,nullptr,0x79},  // F10; F8 is the Traffic Manager (user, 2026-11-04: F8 showed the ship hull on the car)
-    {L"npc_profile", "default-key@foot|scanner, Pad:DRight:double@scanner", "Cycle escort NPC navigation profile",nullptr,nullptr,0x78},
+    {L"npc_profile", "default-key@foot|scanner, Pad:DRight:double@scanner", "Cycle escort NPC navigation profile",nullptr,nullptr,0x6F},
     {L"cruise", "default-key:double@vehicle, Pad:DLeft:double@vehicle", "Cruise: join traffic with no destination",nullptr,nullptr,'T'},
 };
 static_assert(std::size(kDefs)==std::size_t(Action::Count));
+// Input policy only. Lite consumes the native driving map and never rewrites full-edition slots.
+inline constexpr const char* LiteSpec(Action action) {
+    switch(action){
+    case Action::HoverToggle: return "default-key@vehicle";
+    case Action::Gear: return "default-key:tap@flying";
+    case Action::Boost: return "default@vehicle";
+    case Action::LiftUp: case Action::LiftDown: case Action::DriverExit:
+    case Action::Accelerate: case Action::Brake: case Action::TurnLeft: case Action::TurnRight:
+    case Action::VerticalBoost: return kDefs[std::size_t(action)].spec;
+    default: return "none";
+    }
+}
 inline bool LayersOverlap(Layer a,Layer b) {
     return !((a==Layer::Target&&b==Layer::Placement)||(a==Layer::Placement&&b==Layer::Target));
 }

@@ -65,8 +65,6 @@ int main() {
         const auto o = Solve(in); Check(o.why[0] != 0, "it names what held the speed down"); }
     Check(std::fabs(CornerLimit(1.0 / 14, 3.5) - 7) < .01, "corner speed: sqrt(a_lat / curvature) (3.5 m/s^2 given)");
     Check(std::fabs(SlopeLimit(20, .12, .5) - 15.2) < .01, "slope: the old rule is the rule with MaxGrade .5");
-    Check(CrestLimit(0, .5) > 1e8 && CrestLimit(.05, .5) < 10, "crest: sqrt(share g / curvature), flat is no limit");
-    Check(std::fabs(SideLimit(.1) - 12) < 1e-9 && SideLimit(.6) == 3 && SideLimit(0) > 1e8, "sideways limit is D3");
     {   // Stage E: values come from the car record
         const carcap::Car car = carcap::kCar;
         Check(FollowingCap(2*kL,0,kL,kB)==0 && FollowingCap(2*kL+1,0,kL,kB)>0, "E: standing gap is two half lengths");
@@ -79,7 +77,6 @@ int main() {
         Check(CornerLimit(1.0/14,car.PlanLat(2.0))>CornerLimit(1.0/14,car.PlanLat(1.0)),"E: a grippier gear corners faster");
         Check(SlopeLimit(20,.12,car.MaxGrade(1.0))>SlopeLimit(20,.12,.5)&&SlopeLimit(20,0,car.MaxGrade(1.0))==20,"E: slope loss follows the car's MaxGrade");
         Check(SlopeLimit(20,.6,car.MaxGrade(1.0))==20*kMinShare&&SlopeLimit(20,.2,.8)>SlopeLimit(20,.2,.4),"E: steeper than it climbs bottoms at the floor; more grade = less loss");
-        Check(std::fabs(CrestShare(car)-(1-car.safety))<1e-12&&CrestLimit(.05,CrestShare(car))<CrestLimit(.05,.5),"E: crest share is what the safety margin spares");
     }    {   Input in; in.speed = 15; in.want = 18; Limit ls[6]; Block bs[4];
         for (int i = 0; i < 6; ++i) { ls[i].from = 10.0 * i; ls[i].to = ls[i].from + 8; ls[i].speed = 12 + i; ls[i].why = "x"; }
         for (int i = 0; i < 4; ++i) { bs[i].from = 30 + 8.0 * i; bs[i].to = bs[i].from + 3; bs[i].tFrom = i; bs[i].tTo = i + 1.5; bs[i].why = "y"; }

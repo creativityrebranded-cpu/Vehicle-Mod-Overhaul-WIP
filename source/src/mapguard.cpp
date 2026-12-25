@@ -205,9 +205,6 @@ namespace mapguard
 		// Removed here like the console's disable + markfordelete: only run-time (FF) references whose base is one of these six,
 		// never within kKeepNear of the player (a puff still playing), at most kDeletesPerTick a frame.
 		constexpr std::uint32_t kDustLocal[] = { 0x2DF, 0x317, 0x332, 0x333, 0x334, 0x339 };  // dirt, water, stone, snow, ice, concrete
-		constexpr unsigned kScanPerTick = 4000, kDeletesPerTick = 100;
-		constexpr double kKeepNear = 30.0;
-		constexpr ULONGLONG kPassEveryMs = 20000;
 		constexpr unsigned kSetDeleteSlot = 0x33;  // TESForm::SetDelete(bool), as loadedarea.cpp uses it
 		std::uint32_t g_dust[6] = {};
 		bool g_dustResolved = false;
@@ -299,11 +296,6 @@ namespace mapguard
 			}
 			__except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 		}
-		bool SetCell(uptr data, uptr cell)
-		{
-			__try { *reinterpret_cast<uptr*>(data + 0x38) = cell; return true; }
-			__except (EXCEPTION_EXECUTE_HANDLER) { return false; }
-		}
 		void* NotMade(void* handleOut)
 		{
 			if (handleOut) *reinterpret_cast<std::uint32_t*>(handleOut) = *reinterpret_cast<const std::uint32_t*>(game::Base() + addr::kInvalidHandle);
@@ -316,12 +308,9 @@ namespace mapguard
 				TraceDust(kind, data, _ReturnAddress());
 				uptr playerCell = 0;
 				if (!NearPlayer(data, playerCell)) { g_dustFar.fetch_add(1, std::memory_order_relaxed); return NotMade(handleOut); }
-				// Headed for the persistent cell: not made, near you too (moving it into your cell is OFF since the 2026-10-29 17:38 crash,
-				// one of the two dust changes new in that run; kMoveDustToYourCell brings it back).
-				constexpr bool kMoveDustToYourCell = false;
+				// Headed for the persistent cell: not made, near you too (moving it into your cell was removed after the 2026-10-29 17:38 crash).
 				if (kind == 1) {
-					if (kMoveDustToYourCell && playerCell && SetCell(data, playerCell)) g_dustMoved.fetch_add(1, std::memory_order_relaxed);
-					else { g_dustBlocked.fetch_add(1, std::memory_order_relaxed); return NotMade(handleOut); }
+					g_dustBlocked.fetch_add(1, std::memory_order_relaxed); return NotMade(handleOut);
 				}
 				else if (kind == 2) g_dustOther.fetch_add(1, std::memory_order_relaxed);
 				else g_dustNoCell.fetch_add(1, std::memory_order_relaxed);
@@ -332,74 +321,6 @@ namespace mapguard
 		// One chunk of the pass. Plain data only (a __try function). Returns false when the pass is over.
 		float g_vehicles[world::kMaxVehicles][2];
 		unsigned g_vehicleCount = 0;
-		bool CleanChunk(uptr player, unsigned& deleted)
-		{
-			__try {
-				const uptr cell = At<uptr>(player, off::kRefParentCell);
-				const uptr ws = cell ? At<uptr>(cell, off::kCellWorldspace) : 0;
-				const uptr pc = PersistentCell(ws);
-				if (!pc) return false;
-				const unsigned n = At<std::uint32_t>(pc, 0x80);
-				const uptr arr = At<uptr>(pc, 0x88);
-				if (!arr || g_cursor >= n) return false;
-				const auto pp = At<game::Vec3>(player, off::kRefPosition);
-				const unsigned stop = std::min(n, g_cursor + kScanPerTick);
-				for (; g_cursor < stop && deleted < kDeletesPerTick; ++g_cursor) {
-					const uptr r = At<uptr>(arr, g_cursor * 8);
-					if (!r) continue;
-					const std::uint32_t id = At<std::uint32_t>(r, off::kFormId);
-					if ((id >> 24) != 0xFF) continue;
-					const std::uint32_t flags = At<std::uint32_t>(r, 0x20);
-					if (flags & 0x20) continue;  // already marked deleted
-					const uptr base = At<uptr>(r, 0x98);
-					if (!base || !IsDust(At<std::uint32_t>(base, off::kFormId))) continue;
-					// 2026-10-29 15:00 run: 48 removed while ~29 000 stayed and the count grew: the game disables a puff when its effect
-					// ends but never removes it, and this skipped disabled ones. A disabled puff is only marked deleted (no new disable).
-					const bool disabled = (flags & 0x800) != 0;
-					const auto p = At<game::Vec3>(r, off::kRefPosition);
-					const double dx = double(p.x) - pp.x, dy = double(p.y) - pp.y;
-					if (dx * dx + dy * dy < kKeepNear * kKeepNear) continue;
-					bool busy = false;  // a vehicle's own fresh puffs stay
-					for (unsigned k = 0; k < g_vehicleCount && !busy; ++k) {
-						const double vx = double(p.x) - g_vehicles[k][0], vy = double(p.y) - g_vehicles[k][1];
-						busy = vx * vx + vy * vy < 15.0 * 15.0;
-					}
-					if (busy) continue;
-					if (!disabled) reinterpret_cast<void (*)(uptr, char)>(game::Base() + addr::kDisableReference)(r, 0);
-					reinterpret_cast<void (*)(uptr, bool)>((*reinterpret_cast<void***>(r))[kSetDeleteSlot])(r, true);
-					++deleted;
-				}
-				return true;
-			}
-			__except (EXCEPTION_EXECUTE_HANDLER) { return false; }
-		}
-
-		void CleanDust(ULONGLONG now)
-		{
-			if (!g_passAt) { g_passAt = now; return; }  // the first pass 20 s in (the world settles first)
-			if (!g_dust[5] && !g_dust[0]) return;
-			const uptr player = Player();
-			if (!player) return;
-			if (!g_passing) {
-				if (g_passAt && now - g_passAt < kPassEveryMs) return;
-				g_passing = true; g_cursor = 0; g_passDeleted = 0; g_passAt = now;
-			}
-			{
-				static thread_local world::Snapshot snap;
-				g_vehicleCount = 0;
-				if (world::Vehicles(snap))
-					for (std::uint32_t k = 0; k < snap.count && g_vehicleCount < world::kMaxVehicles; ++k) {
-						g_vehicles[g_vehicleCount][0] = float(snap.v[k].pos[0]); g_vehicles[g_vehicleCount][1] = float(snap.v[k].pos[1]); ++g_vehicleCount;
-					}
-			}
-			unsigned deleted = 0;
-			const bool more = CleanChunk(player, deleted);
-			g_passDeleted += deleted; g_totalDeleted += deleted;
-			if (!more) {
-				g_passing = false;
-				if (g_passDeleted) logger::Write("Map guard: removed %u REV-8 wheel dust puff(s) from the persistent cell (%u this session; %u not made there)", g_passDeleted, g_totalDeleted, g_dustBlocked.load());
-			}
-		}
 	}
 
 	bool IsDustBase(std::uintptr_t base)

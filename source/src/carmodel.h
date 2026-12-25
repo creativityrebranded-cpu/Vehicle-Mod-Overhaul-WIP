@@ -31,10 +31,6 @@ inline double WheelAngle(const Car& c,double input,double speed){
     if(speed>c.fullSpeed&&c.fullSpeed>0){const double s=c.fullSpeed/speed;angle*=s*s;}
     return angle;
 }
-// Yaw rate of the bicycle model for a steering input.
-inline double YawRate(const Car& c,double input,double speed){
-    return speed/std::max(1.0,c.wheelbase)*std::tan(WheelAngle(c,input,speed));
-}
 // Fallback for a model never measured: the old controller's assumptions (0.55 rad, 1.4 x half length).
 inline Car Fallback(double halfLength){Car c;c.lock=.55;c.wheelbase=std::max(1.0,halfLength*1.4);c.slopePoint=1;c.initialSlope=1;c.fullSpeed=1e9;return c;}
 }

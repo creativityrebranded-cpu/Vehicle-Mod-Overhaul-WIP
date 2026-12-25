@@ -1,6 +1,7 @@
 #include "passenger.h"
 #include "inputgate.h"
 #include "bindings.h"
+#include "commandinput.h"
 
 #include "addresses.h"
 #include "controlmap.h"
@@ -49,11 +50,11 @@ namespace passenger
 		ULONGLONG g_nearSince = 0, g_downAt = 0;
 		bool g_exitPending = false;  // the player asked to get out while the vehicle moved: retried until it is at rest
 		// Passenger control (2026-11-17, the user: "rather than doing any of these we can just take control directly / we dont need to swap
-		// seats / at least whilst in vehicle"): hold G in the passenger seat and your driving keys go to the vehicle's autopilot as the
+		// seats / at least whilst in vehicle"): tap the passenger control binding and your driving keys go to the vehicle's autopilot as the
 		// player's own command (vehicleflight Command::kManual), the NPC staying at the wheel. Replaces the take-the-wheel seat swap.
 		struct Control { bool on = false; int travel = 0, gear = 2; bool refusedSaid = false, holdSaid = false; ULONGLONG adoptAt = 0; } g_ctrl;
-		int g_key = 0;
-		bool g_keyDown = false;
+		commandinput::ExitWatch g_exitWatch;
+		
 		double g_lead = 50.0;
 		ULONGLONG g_lastTick = 0;
 
@@ -217,7 +218,7 @@ namespace passenger
             }
             g_exitPending = false;
             vehicleflight::EndTargetSession(checked);
-            g_riding.store(0);
+            g_riding.store(0);g_exitWatch={};
 			const uptr vehicle = RefById(id);
 			const bool out = EndSeat(player);
 			const bool placed = vehicle && PlaceBeside(player, vehicle, !safe);
@@ -399,7 +400,7 @@ namespace passenger
 	{
 		const uptr player = Ptr(addr::kPlayerCharacterPtr);
 		if (!player) return;
-        g_key='G';
+
         const bool press=bindings::Triggered(bindings::Action::RideAlong);
         const bool toggle=bindings::Triggered(bindings::Action::PassengerExit);  // G in the passenger seat: take / give back control
 		const ULONGLONG now = GetTickCount64();
@@ -407,6 +408,7 @@ namespace passenger
 		if (riding) {
 			const uptr vehicle = RefById(riding);
 			if (!vehicle || VehicleOf(player) != vehicle) {
+                g_exitWatch={};
 				if(vehicle)vehicleflight::EndTargetSession(vehicle);
 				g_riding = 0;
 				g_ctrl = Control{};
@@ -419,33 +421,20 @@ namespace passenger
 				GetOut(player, "arrived");
 				return;
 			}
-            // 2026-10-28 (the user: "g didn't work" in the passenger seat; no exit or take-the-wheel line in the log): when the
-            // bindings do not take input there, G is read directly (a tap, on release).
-            static bool gDown = false;
-            bool rawToggle = false;
-            // While you have control your keys are a driver's (bindings.cpp Situation), so G is read here to give it back.
-            const bool rawG = (!bindings::Allowed() || g_ctrl.on) && inputgate::ModKeysAllowed() && Focused() && (GetAsyncKeyState('G') & 0x8000) != 0;
-            if (rawG && !gDown && !g_ctrl.on) logger::Write("Passenger: G pressed (bindings not taking input here; read directly)");
-            if (!rawG && gDown) rawToggle = true;
-            gDown = rawG;
-            // The game's own exit (E) refused in the passenger seat ("obstructed"): still seated 1.5 s after the key went up -> out
-            // our way, as with G.
-            static bool eDown = false;
-            static ULONGLONG eUpAt = 0;
-            static int exitKey = 0;
-            if (!exitKey) exitKey = controlmap::KeyFor("Vehicle", "VehicleExit", 'E');
-            const bool eNow = Focused() && (GetAsyncKeyState(exitKey) & 0x8000) != 0;
-            if (!eNow && eDown) eUpAt = now;
-            eDown = eNow;
-            const bool refused = eUpAt && now - eUpAt >= 1500;
-            if (refused) { eUpAt = 0; logger::Write("Passenger: the game's exit did not let you out of %08X in 1.5 s", riding); }
-            if(refused){ControlOff("getting out");GetOut(player,"the game's exit refused",true);return;}
-            // G (2026-11-17, the user: "pressing G in a vehicle ... swap [control] if [a driver] exists otherwise does nothing / pressing G
-            // again takes it back / that's all"): no seat change; leaving is the game's own hold E.
-            if(toggle||rawToggle){
-                if(g_ctrl.on)ControlOff("G: control back to the driver");
-                else if(npcvehicles::PilotFor(riding)||npcvehicles::HasDriver(riding)){g_ctrl=Control{};g_ctrl.on=true;logger::Write("Passenger: G: you take control of %08X",riding);notify::Show("You have control");}
-                else logger::Write("Passenger: G: nobody drives %08X; nothing to take",riding);
+            // Resolve the native exit on each sample. Only a release observed during
+            // gameplay in this same seat can start the existing obstructed-exit retry.
+            const int exitKey=controlmap::KeyFor("Vehicle","VehicleExit",'E');
+            const bool canExit=exitKey>0&&exitKey<256&&Focused()&&inputgate::ModKeysAllowed();
+            const bool exitHeld=canExit&&(GetAsyncKeyState(exitKey)&0x8000)!=0;
+            if(g_exitWatch.Refused(riding,exitKey,canExit,exitHeld,now)){
+                logger::Write("Passenger: native exit refused in %08X after 1.5 s",riding);
+                ControlOff("getting out");GetOut(player,"the game's exit refused",true);return;
+            }
+            // One binding in both directions. The passenger never changes seats.
+            if(toggle&&Focused()){
+                if(g_ctrl.on)ControlOff("control back to the driver");
+                else if(npcvehicles::PilotFor(riding)||npcvehicles::HasDriver(riding)){g_ctrl=Control{};g_ctrl.on=true;logger::Write("Passenger: you take control of %08X",riding);notify::Show("You have control");}
+                else logger::Write("Passenger: nobody drives %08X; nothing to take",riding);
             }
             if (g_exitPending) {
                 static ULONGLONG retryAt = 0;
@@ -469,7 +458,7 @@ namespace passenger
 				if (vehicle && seat > 0 && seat != static_cast<std::intptr_t>(DriverSeat(vehicle))) {
 					g_riding = At<std::uint32_t>(vehicle, off::kFormId);
 					g_nearSince = 0; g_lead = 50.0;
-					logger::Write("Passenger: the game seated you in %08X's passenger seat; G gets you out from here", g_riding.load());
+					logger::Write("Passenger: the game seated you in %08X's passenger seat", g_riding.load());
 					return;
 				}
 			}
@@ -480,7 +469,7 @@ namespace passenger
 	void Reset()
 	{
 		g_riding = 0;
-		g_keyDown = false;
+		g_exitWatch={};
 		g_ctrl = Control{};
 	}
 }

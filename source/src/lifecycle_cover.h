@@ -45,14 +45,18 @@ public:
     // Runs in order until `budgetMs` has passed (at least one command when any is waiting). Returns how many ran;
     // `longest` gets the slowest single command in ms.
     template<class Clock>
-    std::size_t Run(double budgetMs,Clock clock,double& longest) {
+    std::size_t Run(double budgetMs,Clock clock,double& longest,bool* retry=nullptr,bool (*stop)(const Ticket&)=nullptr) {
         const double start=clock();std::size_t ran=0;
-        for(;;) {
+        const auto initial=Size(); // a deferred ticket never runs twice in this drain
+        while(ran<initial) {
             Ticket next;
             {std::lock_guard lock(mutex_);if(list_.empty())break;next=std::move(list_.front());list_.pop_front();size_=list_.size();}
-            const double before=clock();next->Run();const double took=clock()-before;
+            const double before=clock();next->Run(retry);const double took=clock()-before;
             if(took>longest)longest=took;
-            ++ran;next.reset();
+            ++ran;
+            if(retry && next->state.load()==Request::Queued)Add(next);
+            if(stop && stop(next))break;
+            next.reset();
             if(clock()-start>=budgetMs)break;
         }
         return ran;

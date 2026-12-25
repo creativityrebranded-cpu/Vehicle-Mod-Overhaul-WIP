@@ -235,7 +235,8 @@ inline Line BuildBase(const trafficdata::Route& r)
             const double length=std::hypot(b.x-a.x,b.y-a.y);
             if(length<1e-6){l.error="road tile has no horizontal extent";return l;}
             const auto centre=spine[i];
-            const double half=r.road.width>0?r.road.width*.5:r.corridor*std::clamp(r.lanes,1,2)*.5;
+            const double whole=r.road.width>0?r.road.width:r.corridor*std::clamp(r.lanes,1,2);
+            const double half=roadplan::WidthAlong(r.road,section,fraction,sections,r.closed,whole)*.5;  // RW-1: per-tile width, tapered
             const double divider=half*(tile.side+tile.swing*(2*fraction-1));
             const auto previous=spine[i?i-1:(l.closed?l.Count()-1:0)];
             const auto next=spine[i+1<l.Count()?i+1:(l.closed?0:i)];
@@ -465,8 +466,8 @@ inline void BakeLanes(Line& l, double stepM = 2.0, const trafficdata::Route* rou
                 const int tile = routeTiles > 0 ? std::clamp(int(std::floor(l.ToSource(bl.samples[std::size_t(si)].u))), 0, routeTiles - 1) : -1;
                 if (tile >= 0 && tile < int(route->road.boxes.size()) && route->road.boxes[std::size_t(tile)].width > 0.0) {
                     halfBox = route->road.boxes[std::size_t(tile)].width * 0.5;
-                } else if (route->road.width > 0.0) {
-                    halfBox = route->road.width * 0.5;
+                } else if (route->road.width > 0.0 || (tile >= 0 && std::size_t(tile) < route->road.widths.size())) {
+                    halfBox = roadplan::TileWidth(route->road, std::size_t(std::max(tile, 0)), route->road.width > 0.0 ? route->road.width : std::max(1.0, route->corridor * std::max(1, route->lanes))) * 0.5;
                 } else {
                     halfBox = std::max(1.0, route->corridor * std::max(1, route->lanes)) * 0.5;
                 }
@@ -550,26 +551,6 @@ inline bool BakedSpawnSafe(const Line& l, int lane, double u) {
     if (l.closed) { idx %= n; if (idx < 0) idx += n; }
     else idx = std::clamp(idx, 0, n - 1);
     return bl.samples[std::size_t(idx)].spawnSafe;
-}
-
-inline bool BakedCorridor(const Line& l, int lane, double u, double& minLat, double& maxLat) {
-    if (!l.baked || lane < 0 || lane >= int(l.baked->size())) return false;
-    const auto& bl = (*l.baked)[std::size_t(lane)];
-    const int n = int(bl.samples.size());
-    if (n < 2 || bl.prefixU.empty() || !(bl.stepM > 0.0)) return false;
-    const double span = l.Span();
-    if (l.closed && span > 0.0) { u = std::fmod(u, span); if (u < 0) u += span; }
-    else u = std::clamp(u, 0.0, span);
-    const auto seg = std::min(std::size_t(u), bl.prefixU.size() - 1);
-    const double s0 = seg + 1 < bl.prefixU.size()
-        ? bl.prefixU[seg] + (bl.prefixU[seg + 1] - bl.prefixU[seg]) * (u - double(seg))
-        : bl.prefixU.back();
-    int idx = int(std::llround(s0 / bl.stepM));
-    if (l.closed) { idx %= n; if (idx < 0) idx += n; }
-    else idx = std::clamp(idx, 0, n - 1);
-    minLat = bl.samples[std::size_t(idx)].minLat;
-    maxLat = bl.samples[std::size_t(idx)].maxLat;
-    return true;
 }
 
 // Compile transforms into the same sampled lane geometry consumed by the existing controllers.
@@ -732,6 +713,20 @@ inline Trip StartLap(const Line& l, int lane, Vec home)
     if (!l.closed) t.targetU = Direction(l,t.lane)>0 ? l.Span() : 0.0;  // a path's lap: to the end of its lane
     return t;
 }
+// A pool slot names a lane, but a persisted or redirected car may be away
+// from it. Use the ordinary Join gate before claiming lane progress.
+inline Trip InitialLap(const Line& l, int lane, Vec home) {
+    Trip t = StartLap(l, lane, home);
+    const double u = Nearest(l, t.lane, home.x, home.y);
+    const Vec at = At(l, t.lane, u);
+    t.leg = Leg::Join;
+    if (std::hypot(at.x-home.x,at.y-home.y) < kReach && std::fabs(at.z-home.z) < kReach) {
+        t.leg = Leg::Follow;
+        t.lastU = u;
+        t.uKnown = true;
+    }
+    return t;
+}
 // To a destination: leave at `exitU` (the exit nearest it), on the lane that gets there sooner.
 inline Trip StartTo(const Line& l, int lanes, Vec home, Vec dest, double exitU)
 {
@@ -760,10 +755,28 @@ inline double NearestProgress(const Line& l,int lane,double x,double y,double z,
     }
     return best;
 }
+// Rejoin through the normal route gate. Never replace the committed trip,
+// its destination, its lane, its branch at a crossing, or its lap counter.
+inline bool RestoredLaneOffset(const Line& l, const Trip& t, Vec position, double& xy, double& dz) {
+    if (t.leg != Leg::Follow || l.error || t.lane < 0 || std::size_t(t.lane) >= l.lane.size() ||
+        l.lane[t.lane].size() < 2 ||
+        !std::isfinite(position.x) || !std::isfinite(position.y) || !std::isfinite(position.z)) return false;
+    const double u=NearestProgress(l,t.lane,position.x,position.y,position.z,t.uKnown,t.lastU);
+    const auto p=At(l,t.lane,u);
+    xy=std::hypot(position.x-p.x,position.y-p.y);
+    dz=position.z-p.z;
+    return std::isfinite(xy)&&std::isfinite(dz);
+}
+inline bool RejoinIfDisplaced(const Line& l, Trip& t, Vec position) {
+    double xy=0,dz=0;
+    if(!RestoredLaneOffset(l,t,position,xy,dz)||(xy<kReach&&std::fabs(dz)<kReach))return false;
+    t.leg=Leg::Join;
+    return true;
+}
 inline Goal Step(const Line& l, Trip& t, double x, double y, double z, double reach=kReach, double lead=kLead)
 {
     Goal g;
-    double joinU = reach<kReach ? NearestProgress(l,t.lane,x,y,z,t.uKnown,t.lastU) : Nearest(l, t.lane, x, y);
+    double joinU = (reach<kReach || (t.leg==Leg::Join && t.uKnown)) ? NearestProgress(l,t.lane,x,y,z,t.uKnown,t.lastU) : Nearest(l, t.lane, x, y);
     if(t.leg==Leg::Follow&&t.uKnown){
         const auto old=At(l,t.lane,t.lastU);
         const double direct=std::hypot(old.x-x,old.y-y,old.z-z),limit=std::max(20.0,2*direct+5);
@@ -784,7 +797,8 @@ inline Goal Step(const Line& l, Trip& t, double x, double y, double z, double re
     }
     if (t.leg == Leg::Join) {
         if (std::hypot(join.x - x, join.y - y) < reach && std::fabs(z - join.z) < reach) {
-            t.leg = Leg::Follow; t.lastU = joinU; t.uKnown = true; t.travelled = 0;
+            if(!t.uKnown)t.travelled=0;
+            t.leg = Leg::Follow; t.lastU = joinU; t.uKnown = true;
         }
         else { g.x = join.x; g.y = join.y; g.z = join.z; g.passThrough = true; return g; }
     }

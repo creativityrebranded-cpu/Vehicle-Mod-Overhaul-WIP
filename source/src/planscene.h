@@ -79,8 +79,6 @@ struct Scene {
     struct Goal { bool have = false; double x = 0, y = 0, radius = 2.0, arriveYaw = std::numeric_limits<double>::quiet_NaN(); bool stop = true; };
     Goal goal;
     bool continuousRecovery = false, managerHeld = false;
-    struct CheckedSpan { double x0, y0, z0, x1, y1, z1, at; };
-    std::vector<CheckedSpan> checkedPath;
     bool lanes = true;                 // false: no lane to keep (goal driving): the energy pays no lateral term
     bool goalFinal = false;            // the field's goal is the goal region itself (the goal is within the sub-goal reach)
     double goalStation = std::numeric_limits<double>::infinity();  // the station of the field's goal (the goal, or the sub-goal mark)
@@ -343,13 +341,6 @@ struct Scene {
         const int x0 = int(std::floor((x - r) / cell)), x1 = int(std::floor((x + r) / cell)), y0 = int(std::floor((y - r) / cell)), y1 = int(std::floor((y + r) / cell));
         for (int gx = x0; gx <= x1; ++gx) for (int gy = y0; gy <= y1; ++gy) { auto it = grid.find(Key(gx, gy)); if (it != grid.end()) for (int i : it->second) f(solids[i]); }
     }
-    // Signed distance from the body footprint to a point box (negative = inside), in the plane.
-    static double BodyDistance(double x, double y, double heading, double hw, double hl, const Solid& s) {
-        const double dx = s.x - x, dy = s.y - y, c = std::cos(heading), n = std::sin(heading);
-        const double across = dx * c - dy * n, along = dx * n + dy * c;
-        const double ox = std::fabs(across) - hw - s.half, oy = std::fabs(along) - hl - s.half;
-        return ox > 0 || oy > 0 ? std::hypot(std::max(ox, 0.0), std::max(oy, 0.0)) : std::max(ox, oy);
-    }
     // The same distance with the heading's cos/sin given (step 2: computed once per query, not once per solid point).
     static double BodyDistanceCS(double dx, double dy, double c, double n, double hw, double hl, double half) {
         const double across = dx * c - dy * n, along = dx * n + dy * c;
@@ -393,25 +384,6 @@ struct Scene {
             else if (s.top > ref + std::max(.05, 2.5 * s.roadSpread) && d < 0) ++p.low;  // RF-1: inside the road's pattern is road
         });
         return p;
-    }
-    int LowEdges(double x, double y, double heading, double floorZ, const bicycle::Spec& k, bool tilt = true) const {
-        int n = 0;
-        Near(x, y, k.halfLength + k.halfWidth + 1, [&](const Solid& s) {
-            if (s.soft) return;
-            const double ref = RoadRef(s.road, s.x - x, s.y - y, floorZ, tilt);
-            if (s.top > ref + std::max(.05, 2.5 * s.roadSpread) && s.top <= ref + k.climb && BodyDistance(x, y, heading, k.halfWidth, k.halfLength, s) < 0) ++n;
-        });
-        return n;
-    }
-    // ED-1: predicted solids in the body's height band within `margin` of the body (cost only, never a block).
-    int SoftNear(double x, double y, double heading, double floorZ, const bicycle::Spec& k, double margin = .3, bool tilt = true) const {
-        int n = 0;
-        Near(x, y, k.halfLength + k.halfWidth + margin + 1, [&](const Solid& s) {
-            if (!s.soft) return;
-            const double ref = RoadRef(s.road, s.x - x, s.y - y, floorZ, tilt);
-            if (s.top > ref + k.climb && s.base < ref + k.height && BodyDistance(x, y, heading, k.halfWidth, k.halfLength, s) < margin) ++n;
-        });
-        return n;
     }
     bool Floor(double x, double y, double& z) const { return floor && floor(x, y, z); }
     // RP-1 (2026-11-19): every solid is judged against the road at its own position, not one flat floor at the body's centre. On a ramp

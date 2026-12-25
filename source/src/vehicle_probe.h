@@ -9,6 +9,10 @@
 // traversal plugin is absent. Never installed alongside the core hook.
 namespace vehicle_probe
 {
+#ifndef FVO_RELEASE
+    void RoadRay(unsigned index,unsigned ticket,const float from[3],const float to[3]);
+    bool RoadResult(unsigned index,unsigned ticket,prefetch::RayHit& hit,unsigned& age);
+#endif
 	bool Install();
     // Completed native ship-system updates. Monotonic across save resets;
     // the composition root uses this pulse instead of command-pump frequency.

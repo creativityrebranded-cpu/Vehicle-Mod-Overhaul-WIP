@@ -45,6 +45,10 @@ struct Plan {
     // road_boxes (WriteBoxes / ReadBoxes), so road_tiles and every older reader stay as they were. Empty: no key, the runtime derives.
     std::vector<FieldBox> boxes;
     std::string boxesUnsupported;            // road_boxes text this build cannot read: kept and written back unchanged
+    // RW-1 (2026-12-17, lc_ring_road ramp): per-tile road width in metres, indexed like `boxes`; 0 = the road's `width`. Its own key
+    // road_widths, so road_tiles and every older reader stay as they were (an older build ignores the key and drives the road's width).
+    std::vector<double> widths;
+    std::string widthsUnsupported;           // road_widths text this build cannot read: kept and written back unchanged
 };
 inline bool Valid(const Plan& p) {
     if(!p.unsupported.empty() || !std::isfinite(p.height) || p.height<0 || p.height>200)return false;
@@ -125,6 +129,38 @@ inline bool ReadBoxes(const std::string& value,Plan& p) {
     std::string extra;if(in>>extra)return fail();
     return true;
 }
+// road_widths = 1 <tiles> then per tile one width (0 = the road's). Written only when some tile has its own width.
+inline std::string WriteWidths(const Plan& p,std::size_t tiles) {
+    if(!p.widthsUnsupported.empty())return p.widthsUnsupported;
+    bool any=false;for(double w:p.widths)any=any||w>0;
+    if(!any)return {};
+    std::ostringstream out;out<<std::setprecision(17)<<"1 "<<tiles;
+    for(std::size_t i=0;i<tiles;++i)out<<" "<<(i<p.widths.size()?p.widths[i]:0.0);
+    return out.str();
+}
+inline bool ReadWidths(const std::string& value,Plan& p) {
+    p.widths.clear();p.widthsUnsupported.clear();
+    if(value.empty())return true;
+    std::istringstream in(value);int version=0;std::size_t count=0;
+    auto fail=[&]{p.widths.clear();p.widthsUnsupported=value;return false;};
+    if(!(in>>version)||version!=1||!(in>>count)||count>10000)return fail();
+    p.widths.resize(count);
+    for(auto& w:p.widths)if(!(in>>w)||!std::isfinite(w)||(w!=0&&(w<1||w>400)))return fail();
+    std::string extra;if(in>>extra)return fail();
+    return true;
+}
+// A tile's own width, else the road's (`whole`: road width, or corridor x lanes on older roads).
+inline double TileWidth(const Plan& p,std::size_t tile,double whole) {return tile<p.widths.size()&&p.widths[tile]>0?p.widths[tile]:whole;}
+// Width at `fraction` along `tile`: each point takes the mean of the tiles either side, blended along the tile, so a narrowed stretch
+// tapers in and out over its neighbouring tiles and the lanes never step sideways. Equal widths everywhere give exactly `whole`.
+inline double WidthAlong(const Plan& p,std::size_t tile,double fraction,std::size_t tiles,bool closed,double whole) {
+    if(p.widths.empty()||tiles==0)return whole;
+    const double here=TileWidth(p,tile,whole);
+    const double before=tile>0?TileWidth(p,tile-1,whole):closed?TileWidth(p,tiles-1,whole):here;
+    const double after=tile+1<tiles?TileWidth(p,tile+1,whole):closed?TileWidth(p,0,whole):here;
+    const double start=(before+here)*.5,end=(here+after)*.5,f=std::clamp(fraction,0.0,1.0);
+    return start+(end-start)*f;
+}
 inline FieldBox BoxAt(const Plan& p,std::size_t index,bool hoverOnly) {return index<p.boxes.size()?p.boxes[index]:DefaultBox(hoverOnly);}
 // Reversed markers: the box stays where it is, so its own left / right and front / back swap, and pitch and roll change sign (as tilt does).
 inline FieldBox Reversed(FieldBox b) {
@@ -166,6 +202,7 @@ inline void SetDividerCount(Plan& p,int count,std::size_t points) {
 }
 inline void Insert(Plan& p,std::size_t index) {
     // A new point splits a tile: both halves keep its box. Boxes follow points whether or not road tiles are on.
+    if(!p.widths.empty()&&p.widthsUnsupported.empty()){p.widths.resize(std::max(p.widths.size(),index));const double w=index&&index-1<p.widths.size()?p.widths[index-1]:index<p.widths.size()?p.widths[index]:0.0;p.widths.insert(p.widths.begin()+std::ptrdiff_t(index),w);}
     if(!p.boxes.empty()&&p.boxesUnsupported.empty()){p.boxes.resize(std::max(p.boxes.size(),index));const FieldBox b=index&&index-1<p.boxes.size()?p.boxes[index-1]:index<p.boxes.size()?p.boxes[index]:FieldBox{};p.boxes.insert(p.boxes.begin()+std::ptrdiff_t(index),b);}
     if(!p.enabled)return;
     p.tiles.resize(std::max(p.tiles.size(),index));
@@ -177,6 +214,7 @@ inline void Insert(Plan& p,std::size_t index) {
 }
 inline void Remove(Plan& p,std::size_t index) {
     if(index<p.boxes.size()&&p.boxesUnsupported.empty())p.boxes.erase(p.boxes.begin()+std::ptrdiff_t(index));
+    if(index<p.widths.size()&&p.widthsUnsupported.empty())p.widths.erase(p.widths.begin()+std::ptrdiff_t(index));
     if(index<p.tiles.size())p.tiles.erase(p.tiles.begin()+index);
     for(auto& row:p.dividers)if(index<row.size())row.erase(row.begin()+index);
     if(index<p.primitives.size())p.primitives.erase(p.primitives.begin()+index);
@@ -187,12 +225,15 @@ inline Plan Remap(const Plan& p,const std::vector<int>& indices) {
     for(std::size_t d=0;d<p.dividers.size();++d){out.dividers[d].clear();for(int i:indices)out.dividers[d].push_back(i>=0&&std::size_t(i)<p.dividers[d].size()?p.dividers[d][i]:Tile{});}
     if(!p.primitives.empty()){out.primitives.clear();for(int i:indices)out.primitives.push_back(i>=0&&std::size_t(i)<p.primitives.size()?p.primitives[i]:Primitive{});}
     if(!p.boxes.empty()&&p.boxesUnsupported.empty()){out.boxes.clear();for(int i:indices)out.boxes.push_back(i>=0&&std::size_t(i)<p.boxes.size()?p.boxes[std::size_t(i)]:FieldBox{});}
+    if(!p.widths.empty()&&p.widthsUnsupported.empty()){out.widths.clear();for(int i:indices)out.widths.push_back(i>=0&&std::size_t(i)<p.widths.size()?p.widths[std::size_t(i)]:0.0);}
     return out;
 }
 inline void Reverse(Plan& p,std::size_t points,bool closed) {
     // A box belongs to its tile, which reverses with it (tiles run between points, so tile i takes tile points-2-i, mod points).
     if(points>=2&&!p.boxes.empty()&&p.boxesUnsupported.empty()){const auto old=p.boxes;p.boxes.assign(points,FieldBox{});
         for(std::size_t i=0;i<points;++i){const auto source=(2*points-2-i)%points;if(source<old.size())p.boxes[i]=Reversed(old[source]);}}
+    if(points>=2&&!p.widths.empty()&&p.widthsUnsupported.empty()){const auto old=p.widths;p.widths.assign(points,0.0);  // widths follow their tiles, as boxes do
+        for(std::size_t i=0;i<points;++i){const auto source=(2*points-2-i)%points;if(source<old.size())p.widths[i]=old[source];}}
     if(!p.enabled||points<2)return;
     auto old=p;p.tiles.resize(points);
     for(std::size_t i=0;i<points;++i){

@@ -24,7 +24,6 @@ inline const char* TravelWord(routepolicy::Travel t) {
 }
 // What a tile really uses: its own section travel, else the route's.
 inline routepolicy::Travel TileTravel(const trafficdata::Route& r, std::size_t tile) { return Concrete(routepolicy::Resolve(r.travel, r.sections, tile).travel); }
-inline double TileSpeed(const trafficdata::Route& r, std::size_t tile) { return tile < r.sections.size() && r.sections[tile].speed > 0 ? r.sections[tile].speed : r.speed; }
 inline bool SolidsAllowed(const trafficdata::Route& r, std::size_t tile) { return tile < r.road.boxes.size() && r.road.boxes[tile].solids == 1; }
 // The tile a sample belongs to, from its source position (Line::ToSource); `tiles` is the route's tile count (>= 1).
 inline std::size_t TileOf(double source, std::size_t tiles) {

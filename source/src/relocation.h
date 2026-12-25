@@ -143,8 +143,6 @@ public:
         consumers_.at[consumers_.size_++] = Consumer{ name, apply, user, 0, 0, 0 };
         return true;
     }
-    std::size_t ConsumerCount() const { return consumers_.size_; }
-    const Consumer* ConsumerAt(std::size_t i) const { return i < consumers_.size_ ? &consumers_.at[i] : nullptr; }
 
     // Handoff's grant. 0 = refused (a pair relocates one at a time, never two for one vehicle, never against an old epoch).
     std::uint64_t Arm(const Request& q, std::uint64_t epoch, const char*& reason) {
@@ -222,7 +220,6 @@ public:
         return false;
     }
     const Active* Lookup(std::uint64_t serial) const { for (const auto& a : active_) if (a.serial == serial && a.phase != Phase::Idle) return &a; return nullptr; }
-    std::uint64_t LastSerial() const { return serial_; }
     // Late or duplicate receipts: a consumer holds the epoch it lives in and applies a serial once.
     static bool Current(const Receipt& r, std::uint64_t epoch) { return r.epoch == epoch; }
 

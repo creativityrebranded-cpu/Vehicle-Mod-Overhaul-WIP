@@ -18,9 +18,6 @@ inline bool Valid(const Rules& r) {
         r.minHeight>=0&&r.maxHeight>=r.minHeight&&r.maxHeight<=200&&r.hoverHeight>=r.minHeight&&r.hoverHeight<=r.maxHeight&&
         r.supportRange>=.25&&r.supportRange<=200&&r.settleSeconds>=.25&&r.settleSeconds<=30;
 }
-inline double VerticalCommand(double z,double minimum,double maximum,double command){if(!std::isfinite(z)||!std::isfinite(minimum)||!std::isfinite(maximum)||!std::isfinite(command)||minimum>maximum)return 0;if(z>=maximum&&command>0)return 0;if(z<=minimum&&command<0)return 0;return command;}
-inline bool Sideways(const Rules& r){return r.bypass==Around||r.bypass==AroundThenOver;}
-inline bool FlyOver(const Rules& r){return r.mode!=Drive&&(r.bypass==Over||r.bypass==AroundThenOver);}
 inline const char* Name(Mode m){const char* s[]{"Existing rules","Drive only","Hover only","Surface-first"};return s[std::clamp(int(m),0,3)];}
 inline const char* Name(Bypass m){const char* s[]{"Hold","Go around","Fly over","Around, then over"};return s[std::clamp(int(m),0,3)];}
 inline bool Same(const Rules& a,const Rules& b){return a.mode==b.mode&&a.bypass==b.bypass&&a.minHeight==b.minHeight&&a.maxHeight==b.maxHeight&&a.hoverHeight==b.hoverHeight&&a.supportRange==b.supportRange&&a.settleSeconds==b.settleSeconds;}

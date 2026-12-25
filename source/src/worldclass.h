@@ -1,14 +1,13 @@
 #pragma once
 // World truth, Build A (notes/WORLD_TRUTH_PROPOSAL_20261107.md, design section 2, World). Pure.
 // Every ray hit gets a CLASS (what it is) and a CONTEXT (does the known world already explain it). Build A only records them
-// (Ledger); nothing here decides anything. Build B's stop rule reads WouldStop. Tests: tests/worldclass_test.cpp.
+// (Ledger); nothing here decides anything. Tests: tests/worldclass_test.cpp.
 #include "carcap.h"
 #include <cmath>
 #include <cstdint>
 
 namespace worldclass {
 namespace rules {
-constexpr double explainTol = .25;   // m: an up-facing hit this close to the measured floor is that floor
 constexpr double bigStatic = 8.0;    // m: a static owner this long (largest side) is a structure
 constexpr double smallStatic = 3.0;  // m: a static owner no longer than this is a loose object (post, crate, barrier piece)
 constexpr int roadLearn = 3;         // floor-explained hits on one base before that base counts as road
@@ -18,12 +17,10 @@ constexpr int roadLearn = 3;         // floor-explained hits on one base before 
 // B1.3 (user: "something on the ground ... less than half [or] a quarter of my tires isn't something to stop for"): every height limit
 // follows the tire. tireHeight is the wheel's height (m); a quarter of it is dropped, not even slowed; half of it is climbed.
 constexpr double tireHeight = 2 * carcap::kCar.climb;  // one car (2026-11-19): the record's climb is half a tyre, so the tyre is twice it (was an assumed 1.0)
-constexpr double driveOverLow = tireHeight * .25, driveOverHigh = tireHeight * .5;
+constexpr double driveOverLow = tireHeight * .25;
 }
 enum class Class : std::uint8_t { Unknown, Terrain, Road, Structure, Loose, Plant, Barrier, Vehicle, Person, Count };
 inline const char* Name(Class c) { constexpr const char* n[]{ "unknown", "terrain", "road", "structure", "loose", "plant", "barrier", "vehicle", "person" }; return c < Class::Count ? n[int(c)] : "?"; }
-enum class Context : std::uint8_t { Unexplained, Floor, KnownSolid, Seam, Count };
-inline const char* Name(Context c) { constexpr const char* n[]{ "unexplained", "floor", "known_solid", "seam" }; return c < Context::Count ? n[int(c)] : "?"; }
 
 struct Hit {
     int layer = -1;                    // the game's collision layer (-1 unknown)
@@ -55,39 +52,6 @@ inline Class Classify(const Hit& h) {
     if (h.size > 0 && h.size <= rules::smallStatic) return Class::Loose;
     if (h.layer == 1 || h.layer == 35) return Class::Structure;
     return Class::Unknown;
-}
-// Does the known world already explain this hit? A floor where the floor was measured; a solid the sweep knows; a seam: a road
-// or terrain face no higher than lipStep over the measured floor (the step a car drives up).
-inline Context Explain(const Hit& h, Class c, double lipStep) {
-    if (h.haveFloor && h.haveNormal && h.up > .7 && std::fabs(h.z - h.floor) <= rules::explainTol) return Context::Floor;
-    if (h.knownSolid && (c == Class::Structure || c == Class::Road || c == Class::Terrain)) return Context::KnownSolid;
-    if (h.haveFloor && (c == Class::Road || c == Class::Terrain) && h.z - h.floor <= lipStep) return Context::Seam;
-    return Context::Unexplained;
-}
-// Build B's stop rule, recorded in Build A: an unexplained hit of these classes may stop the car; a structure needs the body check;
-// terrain and road never stop it by a ray alone.
-enum class Verdict : std::uint8_t { NoStop, MayStop, BodyCheck };
-inline const char* Name(Verdict v) { constexpr const char* n[]{ "no_stop", "may_stop", "body_check" }; return n[int(v)]; }
-// Small enough to drive over (needs the measured floor; the owner's size when it has one).
-// Lower than a quarter tire over the measured floor, whatever it is (not a vehicle or person): not even slowed for.
-inline bool UnderQuarterTire(const Hit& h, Class c) {
-    if (c == Class::Vehicle || c == Class::Person || !h.haveFloor) return false;
-    return h.z - h.floor <= rules::driveOverLow;
-}
-inline bool DriveOver(const Hit& h, Class c) {
-    if (c != Class::Loose && c != Class::Plant && c != Class::Unknown) return false;
-    if (!h.haveFloor) return false;
-    const double rise = h.z - h.floor;
-    if (rise <= rules::driveOverLow) return true;
-    return rise <= rules::driveOverHigh;
-}
-inline Verdict WouldStop(Class c, Context x) {
-    if (x != Context::Unexplained) return Verdict::NoStop;
-    switch (c) {
-    case Class::Loose: case Class::Plant: case Class::Barrier: case Class::Unknown: case Class::Vehicle: case Class::Person: return Verdict::MayStop;
-    case Class::Structure: return Verdict::BodyCheck;
-    default: return Verdict::NoStop;
-    }
 }
 // The road set, learned from what the measured floor is made of (no list per city).
 template <int N = 64>

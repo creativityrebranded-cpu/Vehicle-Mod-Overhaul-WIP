@@ -1,4 +1,5 @@
 #include "crash.h"
+#include "cellwatch.h"
 
 #include "fvopaths.h"
 #include "log.h"
@@ -717,6 +718,9 @@ namespace crash
 			ULONGLONG toldFor = 0;
 			int lines = 0;
 			bool hangDumped = false;
+#ifndef FVO_RELEASE
+            bool cellDumpAttempted=false;
+#endif
 			unsigned dumpAttempts = 0;
 			stallcapture::Policy stall;
 			ULONGLONG watchAt=0,healthAt=0,recoveryReported=0;
@@ -731,6 +735,22 @@ namespace crash
 				DWORD foregroundOwner=0;if(const HWND front=GetForegroundWindow())GetWindowThreadProcessId(front,&foregroundOwner);
 				const bool gameplay=g_gameplay.load(std::memory_order_relaxed),foreground=foregroundOwner==GetCurrentProcessId();
 				const auto gate=stall.Check(now,beat,gameplay,foreground);
+#ifndef FVO_RELEASE
+                // Gameplay stall capture excludes loading screens. Record only a prolonged
+                // cell operation, never a long loading screen by itself.
+                const auto stamp=cellwatch::pending.load();
+                const auto age=cellwatch::Age(stamp,now);
+                if(!cellDumpAttempted&&stamp&&age>=3000&&age<cellwatch::mask/2){
+                    const auto path=fvopaths::File(L"last-cell-stall.dmp");
+                    if(cellwatch::pending.load()==stamp){
+                        cellDumpAttempted=true;
+                        DWORD error=0;
+                        const bool written=WriteStallDump(path,error);
+                        logger::WriteUnlocked("OBS system=world.cell event=stall stage=%s grid=%d,%d ms=%u written=%d error=%lu still_pending=%d",
+                            cellwatch::Name(stamp),cellwatch::Axis(stamp>>16),cellwatch::Axis(stamp),age,written,error,cellwatch::pending.load()==stamp);
+                    }
+                }
+#endif
 				// A hitch in play ends before the hang dump's delay (2026-11-01: 6.1 s, twice, with nothing in any log). Up to 3 a run, one per hitch; not when another window is in front, which also stops updates.
 				if (gate==stallcapture::Gate::Capture) {
 						const unsigned index=stall.successes+1;

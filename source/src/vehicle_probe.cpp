@@ -69,6 +69,9 @@ namespace vehicle_probe
 		};
 		struct RayProbe
 		{
+#ifndef FVO_RELEASE
+            unsigned roadTicket=0,completed=0;
+#endif
 			bool requested = false;
 			float from[3] = {}, to[3] = {};
 			std::uint64_t mask = 0;
@@ -78,7 +81,12 @@ namespace vehicle_probe
 			bool refused = false;     // the last cast had no world to run in (from a place not loaded): no answer is coming
 			float refusedFrom[3] = {}, refusedTo[3] = {};
 		};
-		RayProbe g_rays[prefetch::kRaySlots];
+		#ifndef FVO_RELEASE
+        constexpr int kAllRays=prefetch::kRaySlots+64;
+#else
+        constexpr int kAllRays=prefetch::kRaySlots;
+#endif
+        RayProbe g_rays[kAllRays];
 		// Queued slots (2026-10-29 audit): the service used to copy the whole table onto the stack and age every slot on every game update
 		// (about 470 KB a call with 256 pilots). Now a request lists its slot once, the service takes only those (in slot order, as
 		// before), and a result's age is the service count since it arrived: the same number the old per-slot increment reached.
@@ -147,7 +155,10 @@ namespace vehicle_probe
 		// R1 (2026-11-07): a ray fault is the broadphase being rebuilt while the cell grid moves (22 of 25 faults within 1.4 s of
 		// map.procgen); the faulting walk holds no game lock. Rays and sweeps pause for the grid-settle window and come back; never off
 		// until restart (that left every car blind for the rest of the session).
-		Backoff g_rayBackoff{ 0, 0, false, probeguard::kProcgenHoldMs }, g_sweepBackoff{ 0, 0, false, probeguard::kProcgenHoldMs };
+		#ifndef FVO_RELEASE
+        Backoff g_roadBackoff{};
+#endif
+        Backoff g_rayBackoff{ 0, 0, false, probeguard::kProcgenHoldMs }, g_sweepBackoff{ 0, 0, false, probeguard::kProcgenHoldMs };
 		// Direct rays (the doubt probe, the sweep, F7) run outside the queued rays' safe point and fault at Starfield.exe+0x3730CC0 while the
 		// world streams (2026-11-07). They pause on their own: five of them once turned every ray off and left all cars blind for 18 minutes.
 		Backoff g_directBackoff{ 0, 0, false, probeguard::kProcgenHoldMs };
@@ -258,6 +269,7 @@ namespace vehicle_probe
 			return held;
 		}
 
+		std::uint32_t BodyRefId(std::uintptr_t bs, std::uint32_t body, bool staticOnly=false);
 		bool CastRayNow(std::uintptr_t tes, const RayProbe& r, prefetch::RayHit& out)
 		{
 			out = prefetch::RayHit{};
@@ -311,6 +323,17 @@ namespace vehicle_probe
 				if (loadedarea::IsWall(F<std::uint32_t>(h, 0x48))) continue;  // the game's loaded-area wall: FVO vehicles pass it
 				const float hx = F<float>(h, 0), hy = F<float>(h, 4), hz = F<float>(h, 8);
 				const float d = std::sqrt((hx - r.from[0]) * (hx - r.from[0]) + (hy - r.from[1]) * (hy - r.from[1]) + (hz - r.from[2]) * (hz - r.from[2]));
+#ifndef FVO_RELEASE
+                // A support ray can start inside the chassis. Ignore non-static surfaces.
+                if(r.roadTicket){
+                    if(!(d<best)||d>len+1.0f||F<float>(h,0x18)<=.75f)continue;
+                    auto b=F<std::uint32_t>(h,0x48);
+                    if((b&0xffffff)==0xffffff)continue;
+                    auto owner=BodyRefId(bs,b,true);
+                    if(!owner)continue;
+                    out.formId=owner;
+                }
+#endif
 				if (!(d < best) || d > len + 1.0f) continue;
 				best = d;
 				out.hit = true;
@@ -690,9 +713,15 @@ namespace vehicle_probe
 			if (g_rayBackoff.Blocked() || !navmap::RaysEnabled()) return;
 			for (const auto& [i, w] : work) {
 				prefetch::RayHit hit;
-				const int r = CastRayGuarded(tes, &w, &hit);
+				#ifndef FVO_RELEASE
+                if(w.roadTicket&&g_roadBackoff.Blocked())continue;
+#endif
+                const int r = CastRayGuarded(tes, &w, &hit);
 				if (r < 0) {
-					g_rayBackoff.Fault("forward ray");
+					#ifndef FVO_RELEASE
+                    if(w.roadTicket){g_roadBackoff.Fault("road diagnostic");return;}
+#endif
+                    g_rayBackoff.Fault("forward ray");
 					return;
 				}
 				if (r == 0) {
@@ -710,6 +739,9 @@ namespace vehicle_probe
 				g_rays[i].hit = hit;
 				g_rays[i].haveResult = true;
 				g_rays[i].resultTick = tick;
+#ifndef FVO_RELEASE
+                g_rays[i].completed = w.roadTicket;
+#endif
 			}
 		}
 
@@ -761,7 +793,16 @@ namespace vehicle_probe
 			return F<std::int32_t>(fr.collector, 0xC);
 		}
 		// Outside the lock, as the game does: a hit body's reference form id (its count raised, then released).
-		std::uint32_t BodyRefId(std::uintptr_t bs, std::uint32_t body)
+		bool StaticReference(std::uintptr_t ref){
+            __try{
+                if(*reinterpret_cast<unsigned char*>(ref+0x2e)!=0x4a)return false;
+                auto form=*reinterpret_cast<std::uintptr_t*>(ref+0x98);
+                if(!form)return false;
+                auto type=*reinterpret_cast<unsigned char*>(form+0x2e);
+                return type==0x29||type==0x2a;
+            }__except(EXCEPTION_EXECUTE_HANDLER){return false;}
+        }
+        std::uint32_t BodyRefId(std::uintptr_t bs, std::uint32_t body, bool staticOnly)
 		{
 			const auto base = game::Base();
 			const std::uintptr_t obj = reinterpret_cast<std::uintptr_t (*)(std::uintptr_t, std::uint32_t)>(base + kRvaBodyObject)(bs, body);
@@ -769,7 +810,7 @@ namespace vehicle_probe
 			const std::uintptr_t ref = reinterpret_cast<std::uintptr_t (*)(std::uintptr_t, int)>(base + kRvaObjectRef)(obj, 1);
 			if (!ref) return 0;
 			InterlockedExchangeAdd64(reinterpret_cast<volatile LONG64*>(ref + 8), 0x80000200001LL);
-			const std::uint32_t id = *reinterpret_cast<std::uint32_t*>(ref + 0x28);
+			const std::uint32_t id = staticOnly&&!StaticReference(ref)?0:*reinterpret_cast<std::uint32_t*>(ref + 0x28);
 			reinterpret_cast<void (*)(std::uintptr_t)>(base + kRvaRelease)(ref);
 			return id;
 		}
@@ -1054,7 +1095,26 @@ namespace vehicle_probe
 		return result;
 	}
 
-	void RequestRay(int slot, const float from[3], const float to[3], std::uint64_t mask)
+	#ifndef FVO_RELEASE
+    void RoadRay(unsigned index,unsigned ticket,const float from[3],const float to[3]){
+        if(index>=64||!ticket)return;
+        const int i=int(index)+prefetch::kRaySlots;
+        std::lock_guard guard(g_lock);
+        auto& ray=g_rays[i];
+        if(!ray.requested)g_rayPending.push_back(i);
+        ray.requested=true;ray.roadTicket=ticket;ray.haveResult=false;
+        ray.mask=0xA5C12671Eull;
+        for(int j=0;j<3;j++){ray.from[j]=from[j];ray.to[j]=to[j];}
+    }
+    bool RoadResult(unsigned index,unsigned ticket,prefetch::RayHit& hit,unsigned& age){
+        if(index>=64||!ticket)return false;
+        std::lock_guard guard(g_lock);
+        const auto& ray=g_rays[prefetch::kRaySlots+index];
+        if(!ray.haveResult||ray.completed!=ticket||ray.roadTicket!=ticket)return false;
+        hit=ray.hit;age=g_rayTick-ray.resultTick;return true;
+    }
+#endif
+    void RequestRay(int slot, const float from[3], const float to[3], std::uint64_t mask)
 	{
 		if (slot < 0 || slot >= prefetch::kRaySlots) return;
 		std::lock_guard lk(g_lock);

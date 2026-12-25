@@ -9,22 +9,34 @@
 #include <vector>
 
 namespace fleetrail {
+// Actuator admission only. A queued far placement still owns this reference
+// until physics consumes it, even if 3D or the pilot binding is between frames.
+// Limit visible reference-only travel from the observed pose, including reprojection and late jobs.
+inline double VisualStep(double distance,double speed,double dt) {
+    if (!std::isfinite(distance)||!std::isfinite(speed)||!std::isfinite(dt)||dt<=0||speed<=0||distance<=0) return 0.0;
+    return std::min(1.0,std::min(2.0,speed*std::min(dt,0.10))/distance);
+}
+inline constexpr bool PilotBudgetMayYield(int served,int overflowServed) {
+    return served>=2 && overflowServed>0;
+}
+inline constexpr bool WaitingForPlacement(bool npc,bool birthHeld) {
+    return npc && birthHeld;
+}
+inline constexpr bool MayCarryVirtual(bool npc, bool birthHeld, bool proving, bool stepping, bool bodyInScene) {
+    return npc && !birthHeld && !proving && !stepping && !bodyInScene;
+}
+
 // Reference: outside the attached cells the engine drops the body and stops stepping the car, so the rail moves its
 // reference (and seated driver) along the path instead. Reported to the add-on as Rail (2): the core owns its motion.
 enum class Mode { Auto = 1, Rail = 2, Awaiting = 3, Reference = 4 };
 
 // Soft switching between autopilot and the rail.
-//  - Buffer zone: autopilot hands to the rail when the cells kExitAhead metres ahead are not attached, and only takes the
-//    car back once the cells kEnterAhead metres ahead are attached as well, so a car near the edge does not flap.
-//  - Minimum time in a mode (kMinDwellMs) before a planned switch. The one exception: a car whose own cell is no longer
-//    attached goes to the rail at once, because the engine may stop stepping it.
+//  - The manager uses simtier::Decide for distance hysteresis. ExitAhead is diagnostic.
 //  - Entry blend: the rail starts from the car's actual offset and speed and eases onto its line over kBlendSeconds.
 //  - Exit ramp: for kRampMs after the rail hands back, autopilot's commanded speed may rise only kRampAccel m/s^2
 //    above the rail's last speed. Braking is never limited.
 namespace rules {
 constexpr double kExitAheadMin = 30.0, kExitAheadMax = 80.0, kExitAheadSeconds = 2.5;
-constexpr double kEnterAheadExtra = 25.0;
-constexpr unsigned long long kMinDwellMs = 1500;
 constexpr double kBlendSeconds = 1.0, kMaxBlendOffset = 6.0;
 constexpr double kAccel = 2.5, kDecel = 4.0;        // m/s^2: rail speed changes
 constexpr double kLateralAccel = 3.0;               // m/s^2: rail corner speed
@@ -39,32 +51,55 @@ inline double ExitAhead(double speed)
     return std::clamp(speed * rules::kExitAheadSeconds, rules::kExitAheadMin, rules::kExitAheadMax);
 }
 
-struct Facts {
-    bool attachedNow = false;        // the car's own cell is attached and the car is listed in it
-    bool exitAheadAttached = false;  // the cell ExitAhead(speed) metres along the path is attached
-    bool enterAheadAttached = false; // the cell ExitAhead(speed) + kEnterAheadExtra metres along is attached
-    bool chassisReady = false;
-    bool autopilotReady = false;
-};
-
-inline Mode Choose(Mode current, const Facts& f, unsigned long long sinceSwitchMs)
+// Relative movement (2026-12-24, the user: a car is moved from where it is, never put somewhere it can be seen leaving): the
+// gap between the car and its line closes at no more than kEaseRate, however large it is.
+constexpr double kEaseRate = 2.0;  // m/s
+inline double EaseSeconds(double metres) { return std::max(rules::kBlendSeconds, 1.5 * metres / kEaseRate); }  // smoothstep's peak rate
+inline FvoFleetRailPoint Eased(const FvoFleetRailPoint& offset, double dt)
 {
-    if (!f.chassisReady) return Mode::Awaiting;
-    const bool dwellDone = sinceSwitchMs >= rules::kMinDwellMs;
-    if (current == Mode::Auto) {
-        if (!f.attachedNow) return Mode::Rail;
-        if (!f.exitAheadAttached && dwellDone) return Mode::Rail;
-        return Mode::Auto;
-    }
-    if (f.attachedNow && f.exitAheadAttached && f.enterAheadAttached && f.autopilotReady && dwellDone) return Mode::Auto;
-    if (current == Mode::Rail) return Mode::Rail;
-    return (!f.attachedNow || !f.exitAheadAttached) ? Mode::Rail : Mode::Awaiting;
+    const double length = std::hypot(offset.x, offset.y, offset.z), left = length - kEaseRate * std::max(0.0, dt);
+    if (!(left > 0.0)) return {};
+    const double k = left / length;
+    return {offset.x * k, offset.y * k, offset.z * k};
+}
+
+// One actuator with a distance share (2026-12-24, the user: where both are possible both work toward the same result, and one's
+// part scales with distance to zero, so no switching point is ever seen). Share is the physics part: 1 pure physics, 0 pure rail.
+// After any loading screen the rail has every car with a body for this long, then hands to distance's share over the ramp.
+inline constexpr unsigned long long kLoadHoldMs = 3000, kLoadRampMs = 3000;
+inline double LoadShare(unsigned long long loadedAt, unsigned long long now) {
+    if (!loadedAt || now >= loadedAt + kLoadHoldMs + kLoadRampMs) return 1.0;
+    return now <= loadedAt + kLoadHoldMs ? 0.0 : double(now - loadedAt - kLoadHoldMs) / double(kLoadRampMs);
+}
+constexpr double kShareNear = 140.0, kShareFar = 160.0;  // m; kShareFar is as far as colliders are counted on
+constexpr double kShareRate = 1.0;                       // per second: the fastest the share changes, when a side drops out
+inline double PhysicsShare(double metres)
+{
+    if (!std::isfinite(metres)) return 1.0;
+    return std::clamp((kShareFar - metres) / (kShareFar - kShareNear), 0.0, 1.0);
+}
+inline double ShareToward(double share, double want, double dt)
+{
+    const double step = kShareRate * std::max(0.0, dt);
+    return std::clamp(want, share - step, share + step);
+}
+
+// Output hysteresis (2026-12-24, the user): small differences are left to physics. A correction starts past `on` and stops once
+// back within `off`; the distance that sets the share only moves after the car has moved past its slack.
+constexpr double kMissOn = 0.5, kMissOff = 0.2;    // m off the line
+constexpr double kSpeedOn = 1.0, kSpeedOff = 0.3;  // m/s from the line's speed
+constexpr double kShareSlack = 2.5;                // m each way
+inline bool Correcting(bool was, double miss, double on, double off) { return std::abs(miss) > (was ? off : on); }
+inline double Slacked(double held, double metres)
+{
+    if (!std::isfinite(metres)) return held;
+    return held < 0.0 ? metres : std::clamp(held, metres - kShareSlack, metres + kShareSlack);
 }
 
 // 1 at the start of the entry blend, 0 once it is over (smoothstep).
-inline double BlendWeight(double seconds)
+inline double BlendWeight(double seconds, double total = rules::kBlendSeconds)
 {
-    const double t = std::clamp(seconds / rules::kBlendSeconds, 0.0, 1.0);
+    const double t = std::clamp(seconds / total, 0.0, 1.0);
     return 1.0 - t * t * (3.0 - 2.0 * t);
 }
 
@@ -156,6 +191,26 @@ public:
             }
         }
         return station;
+    }
+
+    // The station nearest a point, searching only `window` metres each side of where the car last was (cost does not grow
+    // with the route). Nothing within 10 m there: the whole line is searched.
+    double ProjectNear(double x, double y, double z, double around, double window = 30.0) const
+    {
+        const FvoFleetRailPoint position{x, y, z};
+        double best = std::numeric_limits<double>::infinity(), station = 0;
+        auto it = std::lower_bound(knots_.begin(), knots_.end(), around - window, [](const Knot& a, double s) { return a.s < s; });
+        if (it != knots_.begin()) --it;
+        for (; it != knots_.end() && it + 1 != knots_.end() && it->s <= around + window; ++it) {
+            const auto& a = *it;
+            const auto& b = *(it + 1);
+            const double segment = b.s - a.s;
+            const double t = std::clamp(((x - a.p.x) * (b.p.x - a.p.x) + (y - a.p.y) * (b.p.y - a.p.y) +
+                (z - a.p.z) * (b.p.z - a.p.z)) / (segment * segment), 0.0, 1.0);
+            const double d = Length(position, Interpolate(a.p, b.p, t));
+            if (d < best) { best = d; station = a.s + t * segment; }
+        }
+        return best <= 10.0 ? station : Project(x, y, z);
     }
 
     // The speed the rail may hold here: the lowest corner cap within 60 m, each relaxed by the braking

@@ -1,10 +1,13 @@
+#include "../pathgrade.h"
 #include "../roadfield.h"
 #include "../nodeflow.h"
 #include "../trafficlook.h"
 #include "../citypolish.h"
+#include "../roadsurface.h"
 #include "../routecache.h"
 #include "../populationinspect.h"
 #include "engineport.h"
+#include "journeybounds.h"
 #include "../trafficinspect.h"
 #include <mutex>
 #include "slotcookie.h"
@@ -34,6 +37,7 @@
 #include "observations.h"
 #include "fvolimits.h"
 #include "generator.h"
+#include "leaderrule.h"
 #include "factorysite.h"
 #include "everyday.h"
 #include "fvopaths.h"
@@ -262,7 +266,6 @@ namespace
 		if (dir.empty()) { g_reloadWanted = true; return; }
 		if (dir != g_loadedProfile) { g_loadedProfile = dir; g_stamp = ~0ull; g_found.clear(); g_reloadWanted = true; }
 		if (!g_reloadWanted.exchange(false)) return;
-		const ULONGLONG now = GetTickCount64();
 		std::vector<std::wstring> files;
 		unsigned long long stamp = 0;
 		auto scan = [&] {
@@ -330,6 +333,7 @@ namespace
         trafficdata::Route spec;std::vector<trafficdata::Route> plannedRoutes;std::vector<trafficdata::Link> plannedLinks;bool networkSnapshot=false;
         roadnetwork::Itinerary itinerary;
         unsigned heldWhyLogged=0;  // last traffic.lane_hold reasons logged
+        double roadGap=0.0;  // the route line's height over the last measured road (not saved)
         int travelLogged=-9;const char* travelWhyLogged="";  // last traffic.travel kind logged
         const char* liftWhyLogged="";  // last traffic.lift rules choice logged
         placeaccess::Plan accessPlan,manoeuvrePlan;bool placeApproach=false,placePath=false,pickupWait=false;unsigned scriptSignal=0;const char* scriptReason="following journey";journeyplan::Plan authoredJourney;std::vector<ScriptStop> script;std::size_t scriptAt=0;double scriptDwell=0;bool scriptHolding=false;
@@ -386,6 +390,30 @@ namespace
 	nodeflow::LinkDirector g_linkDirector;
 	std::map<std::string, trafficdata::Zone> g_zoneBackup;
 	std::map<unsigned, std::pair<double, std::string>> g_departDelay;
+	// Measured road along the routes (2026-12-24): where the road is loaded near the player, the core's measured floor is kept
+	// per route lane and saved; far cars take their height from it. Its own file: RoadSurfaceCache.txt (car heights) is untouched.
+	using RoadFloorFn = int (*)(double, double, double, double, double*);
+	RoadFloorFn g_coreRoadFloor = nullptr;
+	using HeightMapFn = int (*)(double, double, double*);
+	HeightMapFn g_coreHeightMap = nullptr;
+	constexpr double kRoadWindowM = 4.5;   // the road may sit this far above or below the route line
+	constexpr double kRoadRideM = 0.15;    // the car's origin over the road (the far path's existing clearance)
+	constexpr double kSnapDeepM = 200.0;   // how far below the line a surface is looked for
+    constexpr double kRoadOverM = 0.3;     // the road is beneath the route line: anything higher is a rail or ledge (user, 2026-12-24)
+	// World's road surface at a route point: the route line is over the road, so something above it is asked past.
+	bool MeasuredRoad(double x, double y, double lineZ, double& z) {
+		if (!g_coreRoadFloor || g_coreRoadFloor(x, y, lineZ, kRoadWindowM, &z) != 1) return false;
+		return z <= lineZ + kRoadOverM || g_coreRoadFloor(x, y, lineZ - 0.5 * (kRoadWindowM + kRoadOverM), 0.5 * (kRoadWindowM - kRoadOverM), &z) == 1;
+	}
+	// A ground route point always comes down to the surface below it, however far (user, 2026-12-24): the first known surface going
+    // down from the line, road pieces and measured road first, then the game's height map. False: nothing is known there yet.
+    bool FloorUnderLine(double x, double y, double lineZ, double& z) {
+        if (MeasuredRoad(x, y, lineZ, z) && z <= lineZ + kRoadOverM) return true;
+        if (g_coreRoadFloor)
+            for (double ref = lineZ - 2 * kRoadWindowM; ref > lineZ - kSnapDeepM; ref -= 2 * kRoadWindowM)
+                if (g_coreRoadFloor(x, y, ref, kRoadWindowM, &z) == 1 && z <= lineZ + kRoadOverM) return true;
+        return g_coreHeightMap && g_coreHeightMap(x, y, &z) == 1 && z <= lineZ + kRoadOverM;
+    }
 
 	void NodeMetaFor(FvoNodeKindV1 kind, const std::string& name, std::string& tag, std::string& eventId) {
 		tag.clear(); eventId.clear();
@@ -426,6 +454,7 @@ namespace
 			EmitNodeEvent(FVO_NODE_LANDING, FVO_EVT_DEPART, &s, s.place, reason.empty() ? "divert_release" : reason);
 		}
 		s.place.clear();
+		if (s.pickupWait) { s.pickupWait = false; s.holding = false; }
 		s.space = -1;
 		s.queue = false;
 		s.stay = 0;
@@ -458,7 +487,7 @@ namespace
     // Natural travel for a "both" tile. Steepness = rise over horizontal run of the tile's two markers.
     routepolicy::Travel NaturalTravel(const trafficdata::Route& r,const trafficroute::Line& line,double u,const char*& why){
         const int n=int(r.points.size());if(n<2){why="natural_both";return routepolicy::Travel::Both;}
-        const int t=std::clamp(int(line.ToSource(u)),0,n-1);const auto& a=r.points[std::size_t(t)];const auto& b=r.points[std::size_t((t+1)%n)];
+        const int t=std::clamp(int(line.ToSource(u)),0,n-1);
         if(r.road.enabled&&roadplan::PrimitiveAt(r.road,std::size_t(t)).kind==roadplan::Open){why="open_air_lift";return routepolicy::Travel::Hover;}
         if(liftpath::IsLift(r,t)){why="steep_climb_lift";return routepolicy::Travel::Hover;}
         if(r.road.enabled){why="road_tile";return routepolicy::Travel::Drive;}
@@ -494,7 +523,9 @@ namespace
         WriteVector(out,s.trip.home);WriteVector(out,s.trip.dest);out<<s.trip.laneZ<<' '<<s.x<<' '<<s.y<<' '<<s.z<<' '<<s.speed<<' '<<s.flown<<' '<<s.homeLane<<' '<<s.leftU<<' '<<s.leftTravelled<<' '<<s.homeTarget<<' '<<s.space<<' '<<s.queue<<' '<<s.stay<<' ';
         out<<s.itineraryAt<<' '<<s.itinerary.routes.size()<<' ';for(std::size_t i=0;i<s.itinerary.routes.size();++i)out<<std::quoted(s.itinerary.routes[i])<<' '<<s.itinerary.entries[i]<<' '<<s.itinerary.exits[i]<<' '<<s.itinerary.lanes[i]<<' ';
         out<<s.scriptAt<<' '<<s.script.size()<<' ';for(const auto& stop:s.script){WriteVector(out,stop.at);out<<stop.dwell<<' '<<stop.routes.size()<<' ';for(const auto& route:stop.routes)out<<std::quoted(route)<<' ';}
-        out<<s.turnAt<<' '<<s.turn.size()<<' ';for(auto p:s.turn)WriteVector(out,p);out<<' '<<std::quoted(s.turnFrom)<<' '<<s.turnFromLane<<' ';if(!s.turnFrom.empty()){Slot from;from.route=s.turnFrom;from.world=s.world;from.spec=s.turnSpec;out<<std::quoted(JourneyRoute(from))<<' ';}else out<<std::quoted(std::string())<<' ';
+        auto cursor = s.turnAt;
+        if (!journeybounds::NormalizeTurn(cursor, s.turn.size())) { out.setstate(std::ios::failbit); return; }
+        out<<cursor<<' '<<s.turn.size()<<' ';for(auto p:s.turn)WriteVector(out,p);out<<' '<<std::quoted(s.turnFrom)<<' '<<s.turnFromLane<<' ';if(!s.turnFrom.empty()){Slot from;from.route=s.turnFrom;from.world=s.world;from.spec=s.turnSpec;out<<std::quoted(JourneyRoute(from))<<' ';}else out<<std::quoted(std::string())<<' ';
         out<<(s.scriptDwell?std::max(0.0,GetTickCount64()*0.001-s.scriptDwell):-1.0)<<' '<<(s.stayUntil?std::max(0.0,double(s.stayUntil)-double(GetTickCount64())):0.0)<<' '<<s.completedControl<<'\n';
     }
     bool ReadJourney(std::istream& in,Slot& s){
@@ -513,7 +544,8 @@ namespace
         if(count&&s.itineraryAt>=count)return false;
         if(!(in>>s.scriptAt>>count)||count>128)return false;for(std::size_t i=0;i<count;++i){ScriptStop stop;std::size_t routes=0;if(!ReadVector(in,stop.at)||!(in>>stop.dwell>>routes)||routes>128||!std::isfinite(stop.dwell)||stop.dwell<0)return false;for(std::size_t j=0;j<routes;++j){std::string route;if(!(in>>std::quoted(route)))return false;stop.routes.push_back(route);}s.script.push_back(stop);}
         if(count&&s.scriptAt>=count)return false;
-        if(!(in>>s.turnAt>>count)||count>4096||s.turnAt>count)return false;for(std::size_t i=0;i<count;++i){trafficdata::Vec p;if(!ReadVector(in,p))return false;s.turn.push_back(p);}
+        if(!(in>>s.turnAt>>count)||!journeybounds::NormalizeTurn(s.turnAt,count))return false;
+        for(std::size_t i=0;i<count;++i){trafficdata::Vec p;if(!ReadVector(in,p))return false;s.turn.push_back(p);}
         for(double v:{s.trip.targetU,s.trip.lastU,s.trip.travelled,s.trip.laneZ,s.x,s.y,s.z,s.speed,s.flown,s.leftU,s.leftTravelled,s.homeTarget,s.stay})if(!std::isfinite(v))return false;
         std::string fromText;if(!(in>>std::quoted(s.turnFrom)>>s.turnFromLane>>std::quoted(fromText))||s.turnFromLane<0||s.turnFromLane>=laneplan::kMaxLanes)return false;
         if(!s.turnFrom.empty()){trafficdata::Data old;trafficdata::Read(fromText,"saved_turn.ini",old);if(old.routes.size()!=1||!old.problems.empty())return false;s.turnSpec=old.routes[0];s.turnFromLine=trafficroute::Build(old.routes[0]);const double u=trafficroute::Nearest(s.turnFromLine,s.turnFromLane,s.x,s.y);s.turnRule=routepolicy::Resolve(old.routes[0].travel,old.routes[0].sections,routepolicy::Segment(old.routes[0].points.size(),old.routes[0].closed,s.turnFromLine.ToSource(u),s.turnFromLane));}
@@ -530,16 +562,55 @@ namespace
             if(s.borrowedChassis)records.erase(s.vehicleId);
             else records[s.vehicleId]=s;
         }
-        std::ofstream out(temp,std::ios::binary|std::ios::trunc);out.precision(17);out<<"FVO_JOURNEYS 1 "<<records.size()<<' '<<std::quoted(g_roadWorld)<<' '<<g_signalSeconds<<'\n';for(auto& [id,s]:records){(void)id;WriteJourney(out,s);}out.flush();if(!out)return 0;out.close();
+        if (!std::isfinite(g_signalSeconds) || g_signalSeconds < 0) return 0;
+        if (!journeybounds::Stage(temp, records.size(), [&](std::ofstream& out) {
+            out.precision(17);
+            out<<"FVO_JOURNEYS 1 "<<records.size()<<' '<<std::quoted(g_roadWorld)<<' '<<g_signalSeconds<<'\n';
+            for (auto& [id,s] : records) {
+                (void)id;
+                WriteJourney(out,s);
+                if (!out || out.tellp() > std::streamoff(journeybounds::maxBytes)) return false;
+            }
+            return true;
+        })) {
+            Log("FVO traffic: journey staging failed (%zu records, limit 4096 records / 64 MiB). Previous file retained.", records.size());
+            return 0;
+        }
         return MoveFileExW(temp.c_str(),target.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)?1:0;
     }
     void LoadJourneys(const std::wstring& profile){
         std::lock_guard journeyLock(g_journeyMutex);
         if(profile==g_journeyProfile)return;g_journeyProfile=profile;g_journeyWritable=true;g_rememberedJourneys.clear();
         const auto path=std::filesystem::path(profile)/L"journeys.state";std::error_code error;const auto bytes=std::filesystem::file_size(path,error);if(error){if(error!=std::errc::no_such_file_or_directory)g_journeyWritable=false;return;}
-        if(bytes>64*1024*1024){g_journeyWritable=false;Log("FVO traffic: journey state too large; keeping legacy route admission");return;}
-        std::ifstream in(path,std::ios::binary);std::string magic,world,line;std::getline(in,line);std::istringstream header(line);unsigned version=0,count=0;if(!(header>>magic>>version>>count>>std::quoted(world))||magic!="FVO_JOURNEYS"||version!=1||count>4096){g_journeyWritable=false;return;}double seconds=0;if(header>>seconds){if(!std::isfinite(seconds)||seconds<0){g_journeyWritable=false;return;}}g_signalSeconds=seconds;g_signalLastTick=0;
-        std::map<unsigned,Slot> loaded;for(unsigned i=0;i<count;++i){Slot s;if(!ReadJourney(in,s)||loaded.count(s.vehicleId)){g_journeyWritable=false;Log("FVO traffic: invalid journey state retained on disk; not resuming saved journeys");return;}loaded[s.vehicleId]=std::move(s);}g_rememberedJourneys=std::move(loaded);
+        if(!journeybounds::Fits(0,bytes)){g_journeyWritable=false;Log("FVO traffic: journey state too large; keeping legacy route admission");return;}
+        std::ifstream in(path,std::ios::binary);std::string magic,world,line;std::getline(in,line);std::istringstream header(line);unsigned version=0,count=0;if(!(header>>magic>>version>>count>>std::quoted(world))||magic!="FVO_JOURNEYS"||version!=1||!journeybounds::Fits(count,bytes)){g_journeyWritable=false;return;}
+        // Legacy v1 headers omit the signal clock. A present token must be valid.
+        double seconds=0;
+        header>>std::ws;
+        if(!header.eof()){
+            if(!(header>>seconds)||!std::isfinite(seconds)||seconds<0){g_journeyWritable=false;return;}
+            header>>std::ws;
+            if(!header.eof()){g_journeyWritable=false;return;}
+        }
+        std::map<unsigned,Slot> loaded;
+        for(unsigned i=0;i<count;++i){
+            Slot s;
+            if(!ReadJourney(in,s)||loaded.count(s.vehicleId)){
+                g_journeyWritable=false;
+                Log("FVO traffic: invalid journey state retained on disk; not resuming saved journeys (record %u of %u, vehicle %08X)",i+1,count,s.vehicleId);
+                return;
+            }
+            loaded[s.vehicleId]=std::move(s);
+        }
+        in>>std::ws;
+        if(in.bad()||!in.eof()){
+            g_journeyWritable=false;
+            Log("FVO traffic: undeclared or unreadable journey data retained on disk");
+            return;
+        }
+        g_signalSeconds=seconds;g_signalLastTick=0;
+        g_rememberedJourneys=std::move(loaded);
+        Log("OBS system=traffic.journey event=loaded records=%u version=%u",count,version);
     }
 
     bool SavedFleetJourney(unsigned vehicle,unsigned base,const char* world){
@@ -549,6 +620,16 @@ namespace
         const auto& journey=found->second;
         return base&&journey.baseId==base&&journey.world==world&&
             journey.dest!="your marker"&&journey.dest!="cruise";
+    }
+
+    bool SavedLane(unsigned id,unsigned base,const char* world,double x,double y,double z,double& xy,double& dz){
+        std::lock_guard lock(g_journeyMutex);
+        const auto it=g_rememberedJourneys.find(id);
+        if(it==g_rememberedJourneys.end()||!base||!world||!*world)return false;
+        const auto& j=it->second;
+        return j.baseId==base&&j.world==world&&j.dest!="your marker"&&j.dest!="cruise"&&
+            j.turn.empty()&&!j.placePath&&!j.placeApproach&&!j.scriptHolding&&!j.pickupWait&&!j.holding&&
+            trafficroute::RestoredLaneOffset(j.line,j.trip,{x,y,z},xy,dz);
     }
 
 	// Trips that end where they started (2026-10-30 18:42 run, Neon: vehicles at the end of the editor's 40-60 m feeder routes got a lap,
@@ -1087,6 +1168,13 @@ namespace
         holds.lane.speed=float(lanecoord::rules::approachSpeed);
         observations::Record(g_log,GetTickCount64(),"traffic.lane_block",self.vehicleId,0x41ull,"event=approach ahead_m=%.1f cap_mps=%.1f reason=known_fixed_blockage_in_own_lane",ahead,lanecoord::rules::approachSpeed);
     }
+    // R2: leaf lock (never held while taking another); the list is at most 256 ids, refreshed every 1 s on the tick thread.
+    std::mutex g_brokenLock;std::vector<unsigned> g_brokenIds;double g_brokenAt=-1;
+    bool BrokenListed(unsigned id,double now){
+        std::lock_guard lk(g_brokenLock);
+        if(g_brokenAt<0||now-g_brokenAt>leaderrule::kBrokenListMaxAgeS)return false;
+        return std::find(g_brokenIds.begin(),g_brokenIds.end(),id)!=g_brokenIds.end();
+    }
     void FollowLane(const Slot& self,double u,double now,coordinator::Holds<FvoLaneGuidanceV1>& holds) {
         if(self.trip.leg!=trafficroute::Leg::Follow||self.placePath||!self.turn.empty())return;
         UpdateLaneCoordination(now);
@@ -1118,6 +1206,15 @@ namespace
                (!merging&&std::hypot(point.x-other.x,point.y-other.y)>holds.lane.halfWidth+laneSideAllowance))continue;
             const double distance=trafficroute::DistanceAlong(self.line,lane,u,at);
             if(!(distance>0&&distance<=followingReach))continue;
+            // C3 (2026-12-19): a car still under its birth hold is not released, so it is never a following leader (V5). It stays a
+            // physical obstacle (the core plan sees it as a world vehicle shape); Health and Retirement own the stuck pair.
+            // R2: nor is a pair Health judged Broken (the same list the core passes round). Both are comfort only: the core plans against
+            // every vehicle body whatever its label (leaderrule.h).
+            if(const auto skip=leaderrule::Decide(generator::HeldForPlacement(other.vehicleId),BrokenListed(other.vehicleId,now));skip!=leaderrule::Skip::None){
+                observations::Record(g_log,GetTickCount64(),"traffic.spacing",self.vehicleId,skip==leaderrule::Skip::Broken?0x42524Bull:0x48454C44ull,
+                    "event=not_leader other=%08X reason=%s",other.vehicleId,leaderrule::Name(skip));
+                continue;
+            }
             const auto next=trafficroute::At(self.line,lane,trafficroute::LeadU(self.line,lane,at,1,false,false));
             const double length=std::hypot(next.x-point.x,next.y-point.y,next.z-point.z);
             const double pace=length>1e-6?((next.x-point.x)*other.stepVelocity.x+
@@ -1538,20 +1635,33 @@ namespace
     }
 
 	// ---- Landing areas: a free space, or what its occupancy rules say to do when it is full ----
-	const trafficdata::Place* PlaceNamed(const std::string& name)
+	const trafficdata::Place* PlaceNamed(const std::string& name, const std::string& world)
 	{
-		for (const auto& p : g_data.places) if (p.name == name) return &p;
+		for (const auto& p : g_data.places)
+			if (p.name == name && (world.empty() || trafficdata::SameWorld(g_data, p.world, world))) return &p;
 		return nullptr;
 	}
 	int FreeSpace(const trafficdata::Place& p, const Slot* me)
 	{
 		const int n = int(trafficdata::Spaces(p).size());
 		std::vector<bool> taken(std::size_t(n), false);
-		for (const auto& o : g_slots) if (o.used && &o != me && o.place == p.name && o.space >= 0 && o.space < n) taken[std::size_t(o.space)] = true;
+		for (const auto& o : g_slots) if (o.used && &o != me && o.place == p.name && o.space >= 0 && o.space < n &&
+			(o.world.empty() || trafficdata::SameWorld(g_data, p.world, o.world))) taken[std::size_t(o.space)] = true;
 		for (int i = 0; i < n; ++i) if (!taken[std::size_t(i)]) return i;
 		return -1;
 	}
 	struct PlacePick { const trafficdata::Place* place = nullptr; int space = -1; bool queue = false; trafficdata::Vec at; };
+	// Destination selection and reservation must agree on the entrance without
+	// consuming a departure roll while evaluating candidate stands.
+	const placeaccess::Wire* InboundWire(const trafficdata::Place& place, const std::string& route)
+	{
+		const placeaccess::Wire* first = nullptr;
+		for (const auto& w : place.wires) if (w.socket == 0) {
+			if (w.route == route) return &w;
+			if (!first) first = &w;
+		}
+		return first;
+	}
 	PlacePick PickPlace(const char* world, const trafficdata::Route& route, double x, double y, const Slot* me)
 	{
 		PlacePick pick;
@@ -1560,10 +1670,25 @@ namespace
 			if (trafficdata::SameWorld(g_data, p.world, world) && std::hypot(p.at.x - x, p.at.y - y) >= kMinTripDistance && trafficdata::RouteMayPark(p, route.name, route.role)&&placeaccess::Valid(p.access)&&(p.access.entryRoute.empty()||p.access.entryRoute==route.name)) ok.push_back(&p);
 		if (ok.empty()) return pick;
 		const std::size_t first = std::size_t(g_nextPlace++);
-		for (std::size_t k = 0; k < ok.size(); ++k) {
+		// Skip an unusable taxi entrance before reserving a bay. A failed
+		// entry-lane check after TakePlace would abort the entire dispatch.
+		std::optional<trafficroute::Line> taxiLine;
+		// Taxi dispatch seeks a vacant compatible bay first. If all are
+		// occupied, replay the same rotation with the authored full policies.
+		const bool taxi = route.role == "taxi";
+		for (std::size_t k = 0; k < ok.size() * (taxi ? 2u : 1u); ++k) {
 			const auto* p = ok[(first + k) % ok.size()];
+			if (taxi) {
+				const auto* wire = InboundWire(*p, route.name);
+				const int lane = wire ? wire->lane : p->access.entryLane;
+				if (lane >= 0) {
+					if (!taxiLine) taxiLine = trafficroute::Build(route);
+					if (!trafficroute::HasLane(*taxiLine, route.lanes, lane)) continue;
+				}
+			}
 			const int space = FreeSpace(*p, me);
 			if (space >= 0) { pick.place = p; pick.space = space; pick.at = trafficdata::Spaces(*p)[std::size_t(space)]; return pick; }
+			if (taxi && k < ok.size()) continue;
 			if (p->full == "circle") return pick;  // another lap, then it looks again
 			if (p->full == "queue" && route.travel!=routepolicy::Travel::Drive && (!route.lanePlan.enabled||(laneplan::Resolve(route.lanePlan).rules.mode!=travelrules::Drive&&laneplan::Resolve(route.lanePlan).rules.mode!=travelrules::SurfaceFirst))) { pick.place = p; pick.queue = true; pick.at = p->at; return pick; }
 			// "on": the next area
@@ -1591,9 +1716,8 @@ namespace
 	// Landing wires (F7 spec 7b): arrive on this route's In wire (else the first one), leave on an Out wire chosen with the
 	// Cruise repeat damping so a landing with several departures spreads them.
 	placeaccess::Plan WirePlan(Slot& s,const trafficdata::Place& place){
-		const placeaccess::Wire* in=nullptr;const placeaccess::Wire* out=nullptr;
-		for(const auto& w:place.wires)if(w.socket==0&&w.route==s.route){in=&w;break;}
-		const bool own=in!=nullptr;if(!in)for(const auto& w:place.wires)if(w.socket==0){in=&w;break;}
+		const auto* in=InboundWire(place,s.route);const placeaccess::Wire* out=nullptr;
+		const bool own=in&&in->route==s.route;
 		std::vector<const placeaccess::Wire*> outs;for(const auto& w:place.wires)if(w.socket==1)outs.push_back(&w);
 		if(!outs.empty()){std::vector<int> picks;for(const auto* w:outs)picks.push_back(s.cruisePicks["out@"+place.name+"|"+w->route]);
 			out=outs[trafficlinks::CruisePick(trafficlinks::CruiseWeights(picks),trafficlinks::Roll(s.dice))];++s.cruisePicks["out@"+place.name+"|"+out->route];}
@@ -1621,7 +1745,7 @@ namespace
             const auto& goal=s.turn[std::min(s.turnAt+1,s.turn.size()-1)];
             out->x=goal.x;out->y=goal.y;out->z=goal.z;out->stop=1;out->passThrough=1;out->fly=1;out->speed=float(std::min(s.placePath?3.0:15.0,s.speed));ZoneLimits(s,x,y,out,true);return true;
         }
-        s.turn.clear();s.turnFrom.clear();s.turnFromLine={};s.trip.uKnown=false;s.placePath=false;return false;
+        s.turn.clear();s.turnAt=0;s.turnFrom.clear();s.turnFromLine={};s.trip.uKnown=false;s.placePath=false;return false;
 	}
     void StepFactoryRoute(Slot& s, double x, double y, double z, FvoTripGoal& out) {
         const auto hold = [&] { out = {x, y, z, 1.0, 0, 0, 0.0f}; };
@@ -1695,7 +1819,26 @@ namespace
         s->stepAt=tick;
 		s->x = x; s->y = y; s->z = z;
         if(s->factoryPhase!=FactoryRoutePhase::None) { StepFactoryRoute(*s,x,y,z,*out); return 0; }
-        if(s->pickupWait){const auto* place=PlaceNamed(s->place);const int space=place?FreeSpace(*place,s):-1;if(!place||space<0){s->holding=true;out->x=x;out->y=y;out->z=z;out->stop=1;out->speed=0;out->fly=1;return 0;}s->pickupWait=false;s->holding=false;s->space=space;s->trip.dest=trafficdata::Spaces(*place)[std::size_t(space)];}
+        if (s->pickupWait) {
+            const auto* place = PlaceNamed(s->place, s->world);
+            if (!place) {
+                // PlanRoute keeps the original custom marker in trip.dest while
+                // waiting. Release only the vanished stand, then finish that trip.
+                const bool lap = s->trip.lap;
+                ClearLandingPlanForDivert(*s, "pickup_removed");
+                s->trip.lap = lap;
+                s->dest = "your marker";
+            } else {
+                const int space = FreeSpace(*place, s);
+                if (space < 0) {
+                    s->holding = true;
+                    out->x=x; out->y=y; out->z=z; out->stop=1; out->speed=0; out->fly=1;
+                    return 0;
+                }
+                s->pickupWait=false; s->holding=false; s->space=space;
+                s->trip.dest=trafficdata::Spaces(*place)[std::size_t(space)];
+            }
+        }
         if(TurnGoal(*s,x,y,z,out))return 0;
         if(s->trip.leg==trafficroute::Leg::Follow&&!s->itinerary.routes.empty()&&s->itineraryAt+1<s->itinerary.routes.size()) {
             const auto at=s->itineraryAt;
@@ -1762,7 +1905,7 @@ namespace
 		}
 		if (s->trip.leg == trafficroute::Leg::Done && !s->trip.lap && s->queue) {
 			// Queue: it waits above the area until a space frees, then lands in it.
-			const auto* p = PlaceNamed(s->place);
+			const auto* p = PlaceNamed(s->place, s->world);
 			const int space = p ? FreeSpace(*p, s) : -1;
 			if (p && space < 0) {
 				out->x = p->at.x; out->y = p->at.y; out->z = p->at.z + 25.0; out->stop = 3.0; out->passThrough = 0; out->fly = 1; out->speed = 8.0f;
@@ -1835,18 +1978,19 @@ namespace
 				    int((lf & FVO_LIGHT_LANDING_GLOW) != 0), citypolish::PhaseName(tod.phase));
 			}
 		}
-		// Silent out-of-view / wedged self-heal watchdog: if an active moving car stays motionless >= 18 s,
-		// clear wedged turn/access state and let the unified arbiter smoothly rejoin its lane.
+		// Silent wedged self-heal watchdog: only triggers during active unpaused play when a non-rail,
+		// non-landing car that is actively commanded to move (not stopped by traffic spacing) is motionless
+		// (< 0.15 m/s) for >= 18 s.
 		{
-			const bool movingExpected = !s->holding && !s->scriptHolding && !s->queue && !s->pickupWait && s->trip.leg != trafficroute::Leg::Done;
+			const bool unpaused = (!g_trafficApi || !g_trafficApi->presentation || g_trafficApi->presentation() == 1);
+			// SH-1 (2026-12-17): out->stop is the goal's arrival radius (4-6 m, never 0), so "!out->stop" made this watchdog dead code.
+			// Whether the car is asked to move is the holds above and the speed it is given.
+			const bool movingExpected = unpaused && !s->onRail && !s->holding && !s->scriptHolding && !s->queue && !s->pickupWait &&
+			                            out->speed > 0.5 && s->place.empty() && s->trip.leg == trafficroute::Leg::Follow && s->measuredSpeed < 0.15;
 			const double stuckS = s->watchdog.Update(x, y, z, s->seen, movingExpected);
 			if (stuckS > 0.0) {
 				s->turn.clear(); s->turnAt = 0; s->turnFrom.clear();
-				s->placePath = false; s->placeApproach = false; s->connectionBlocked = false;
-				s->trip.uKnown = false;
-				if (s->trip.leg == trafficroute::Leg::Leave && !s->place.empty()) {
-					ClearLandingPlanForDivert(*s, "selfheal_wedged");
-				}
+				s->connectionBlocked = false;
 				Log("OBS system=traffic.selfheal car=%08X route=%s lane=%d stuck_s=%.1f heals=%u reason=wedged_auto_recover",
 				    s->vehicleId, s->route.c_str(), s->trip.lane, stuckS, s->watchdog.healCount);
 			}
@@ -2072,6 +2216,9 @@ namespace
 	}
 	// The generator's population trips: it asks for its vehicle's trip once the spawned driver sits, always with a claim to fill
 	// (population vehicles do not count against `max`).
+    // A pilot steps this journey now (its guidance is current). stepAt is in seconds of the same tick clock.
+    bool Piloted(const Slot& s,std::uint64_t nowMs){return s.stepAt>0&&nowMs*0.001-s.stepAt<2.0;}
+
 	int PoolTrip(int spot, unsigned vehicleId, double x, double y, double z, FvoTripClaim* out)
 	{
 		char world[201]{};
@@ -2081,6 +2228,12 @@ namespace
 		int active = 0;
 		Slot* free = VehicleSlot(vehicleId,active);
 		if (!free) { RefuseTrip(vehicleId, "no_free_trip_slot", active, kSlots); TraceTrip(spot, vehicleId, 0, active); return 0; }
+        // Rail-first: the journey is the car's. A car already driven along it (nobody stepping it) keeps it when its pilot takes over.
+        if(out&&free->used&&vehicleId&&free->vehicleId==vehicleId&&free->onRail&&free->trip.leg!=trafficroute::Leg::Done&&
+           !Piloted(*free,GetTickCount64())){
+            free->seen=GetTickCount64();free->stepAt=0;free->guidance={};
+            out->step=&Step;out->user=free;out->name="car journey";return 1;
+        }
         const bool initial=generator::InitialVehicle(spot)&&spot>=0&&spot<int(g_initialSlots.size());
         const int ok = Begin(RuleFor(world), world, free, x, y, z, vehicleId, out, true,
             initial?g_initialSlots[spot].route:std::string(),initial?g_initialSlots[spot].lane:-1);
@@ -2229,13 +2382,6 @@ namespace
         return 1;
     }
 
-	// Auto on routes (2026-10-28, the user: a destination "with a traffic route nearby adds as one of the vehicles and uses it to
-	// get to the nearest exit to the destination and then continue from there"). The player's vehicle takes a slot like traffic
-	// (the lane slot check keeps the gaps), joins at the route point nearest it and leaves at the exit nearest the marker; core
-	// flies on to the marker itself. Used whenever the vehicle can join a route (within that world's traffic `reach`, the same
-	// distance traffic joins from) and the route's leaving point is nearer the marker than the joining point (the user: "being in
-	// route is very important ... an arb dist is not helpful": no minimum trip length). Of those, the least flying off the route.
-	constexpr double kAutoGain = 30.0;  // m the route must bring the vehicle nearer the marker (a leaving point next to the joining point is no trip)
 	int PlanRoute(unsigned vehicleId,double x,double y,double z,double tx,double ty,double tz,FvoTripClaim* out) {
         Load();std::lock_guard journeyLock(g_journeyMutex);if(!out)return 0;BuildRoad();
         const trafficdata::Place* pickup=nullptr;trafficdata::Vec destination{tx,ty,tz},roadTarget=destination;int space=-1;
@@ -2392,7 +2538,10 @@ namespace
 	{
         std::lock_guard journeyLock(g_journeyMutex);
         if(out&&free&&vehicleId){const auto remembered=g_rememberedJourneys.find(vehicleId);if(remembered!=g_rememberedJourneys.end()&&(remembered->second.world.empty()||remembered->second.world==world)&&(!remembered->second.baseId||!g_baseOf||engineport::FunctionForward(g_baseOf,"baseOf","routes",0u,vehicleId)==remembered->second.baseId)){
-            *free=remembered->second;g_rememberedJourneys.erase(remembered);free->used=true;free->seen=GetTickCount64();free->stepAt=0;free->x=x;free->y=y;free->z=z;FindJunctions(*free);
+            *free=remembered->second;g_rememberedJourneys.erase(remembered);free->used=true;free->seen=GetTickCount64();free->stepAt=0;free->x=x;free->y=y;free->z=z;
+            if(free->turn.empty()&&!free->placePath&&trafficroute::RejoinIfDisplaced(free->line,free->trip,{x,y,z}))
+                Log("OBS system=traffic.journey event=rejoin vehicle=%08X route=%s lane=%d reason=restored_outside_lane",vehicleId,free->route.c_str(),free->trip.lane);
+            FindJunctions(*free);
             out->step=&Step;out->user=free;out->name="restored saved journey";return 1;
         }}
 
@@ -2453,8 +2602,7 @@ namespace
 			s.trip = trafficroute::StartLap(line, trafficroute::PickLane(line,route->lanes,unsigned(g_nextLane++)), home);
 		}
         if(useInitial){
-            s.trip=trafficroute::StartLap(line,initialLane,home);s.trip.leg=trafficroute::Leg::Follow;
-            s.trip.lastU=trafficroute::Nearest(line,initialLane,x,y);s.trip.uKnown=true;
+            s.trip=trafficroute::InitialLap(line,initialLane,home);
             s.dest.clear();s.place.clear();s.space=-1;s.queue=false;s.stay=0;
         }
         if(s.baseId&&trafficdata::LaneLeftOut(g_data.groups,*route,s.trip.lane,s.baseId)){
@@ -2491,7 +2639,6 @@ namespace
     // ---- Background flow (2026-11-21, user: "yes I needed the background flow"): every route position is a car moving along its lane at
     // the route speed all the time. Simulated, it is only a station; while a real car holds the position the station follows that car.
     // The generator makes the real car at the current station (InitialSite below) and the core moves it (autopilot near, rail / far model far).
-    constexpr bool kBackgroundFlow=true;
     struct FlowCar{double metres=0,speed=0;ULONGLONG at=0;bool seeded=false;};
     std::vector<FlowCar> g_flow;
     bool FlowPose(int slot,const FvoPoolSpot* car,FvoPoolSpot& out){
@@ -2525,14 +2672,13 @@ namespace
         double station=0;
         int lane=-1;
         if(!trafficinitial::ProjectRoadStation(*plan.route,plan.line,plan.stations,
-            {vehicle.x,vehicle.y,vehicle.z},station,&lane)||lane!=plan.lane)return false;
+            {vehicle.x,vehicle.y,vehicle.z},station,&lane,nullptr,true)||lane!=plan.lane)return false;
         const auto u=trafficinitial::AtStation(plan.stations,station);
         const auto a=trafficroute::At(plan.line,lane,u);
         const auto before=trafficroute::At(plan.line,lane,u-.001);
         const auto after=trafficroute::At(plan.line,lane,u+.001);
         const auto direction=trafficroute::Direction(plan.line,lane);
         const auto& seed=g_initialSlots[slot];
-        if(std::abs(a.z-vehicle.z)>std::clamp(vehicle.halfHeight,1.0,4.0))return false;
         const auto flow=std::size_t(slot)<g_flow.size()&&g_flow[slot].seeded
             ?g_flow[slot].metres:trafficinitial::StationAt(plan.stations,seed.u);
         gap=trafficinitial::StationGap(flow,station,plan.stations.back(),plan.line.closed);
@@ -2540,80 +2686,31 @@ namespace
         return std::isfinite(gap)&&std::isfinite(pose.heading);
     }
 
-    int InitialSite(int slot,int attempt,unsigned base,double radius,double halfHeight,FvoPoolSpot& at,bool occupied,bool spotRejected,generator::RoadSite& road,const char** why){
+    // Simple traffic step 1 (2026-12-19, notes/SIMPLE_TRAFFIC_STEP1_PLAN_20261219.md): the spot is the slot's flow station on its lane (the
+    // route's kilometre spacing, moved by the background flow), its height the route's own (the tile box floor plane there, else the lane
+    // point). Nothing else decides: spacing is the generator's Occupied check. Down-rays cannot answer in unloaded cells, so none is used.
+    int InitialSite(int slot,int,unsigned base,double radius,double halfHeight,FvoPoolSpot& at,bool,bool spotRejected,generator::RoadSite& road,const char** why){
         *why="no_admission_lane";
         if(slot<0||slot>=int(g_admissionLanes.size())||!g_admissionLanes[slot]||!g_admissionLanes[slot]->route)return 0;
         const auto& plan=*g_admissionLanes[slot];const auto& route=*plan.route;
         if(plan.line.error){*why="route_line_error";return 0;}
+        if(spotRejected){*why="health_rejected_spot";return 0;}
         const auto& seed=g_initialSlots[slot];
-        const bool isDriveRoute=route.road.enabled||route.travel==routepolicy::Travel::Drive;
-        double u=0;
-        if(kBackgroundFlow&&seed.interval>0&&std::size_t(slot)<g_flow.size()&&g_flow[std::size_t(slot)].seeded&&plan.stations.size()>=2){
-            // The flow car's current station; an alternative attempt is a little behind it on the same lane.
-            // Keep slots strictly on straight, unblocked, autopilot-drivable lane centerlines (never inside a hairpin/kink/hazard).
-            const double dir=trafficroute::Direction(plan.line,plan.lane),length=plan.stations.back();
-            double metres=g_flow[std::size_t(slot)].metres-dir*double(std::max(0,attempt))*15.0;
-            if(plan.line.closed){metres=std::fmod(metres,length);if(metres<0)metres+=length;}else metres=std::clamp(metres,0.0,length);
-            u=trafficinitial::AtStation(plan.stations,metres);
-            const auto candidate=trafficroute::At(plan.line,plan.lane,u);
-            const bool flowOk=trafficinitial::RoadLaneAvailable(plan.line,plan.lane,u)&&
-                trafficinitial::ClearOfHazards(route,candidate,radius+0.5,halfHeight+1.0)&&
-                (!isDriveRoute||trafficinitial::AutopilotDrivableSpan(route,plan.line,plan.lane,u,radius+0.5,halfHeight+1.0));
-            if(!flowOk){
-                if(seed.eligible&&attempt>=0&&std::size_t(attempt)<=seed.backups.size()){
-                    u=attempt?seed.backups[std::size_t(attempt-1)].u:seed.u;
-                    metres=trafficinitial::StationAt(plan.stations,u);
-                }else{*why="lane_centerline_blocked";return 0;}
-            }
-            road={metres,seed.interval};
-        }else if(seed.interval>0){
-            if(!seed.eligible||attempt<0||std::size_t(attempt)>seed.backups.size()){*why="kilometre_slot_no_field_room";return 0;}
-            u=attempt?seed.backups[std::size_t(attempt-1)].u:seed.u;
-            road={trafficinitial::StationAt(plan.stations,u),seed.interval};
-        }else u=trafficroute::Nearest(plan.line,plan.lane,at.x,at.y);
+        const double dir=trafficroute::Direction(plan.line,plan.lane);
+        double u=seed.u;
+        if(std::size_t(slot)<g_flow.size()&&g_flow[std::size_t(slot)].seeded&&plan.stations.size()>=2)
+            u=trafficinitial::AtStation(plan.stations,g_flow[std::size_t(slot)].metres);
         if(!trafficinitial::RoadLaneAvailable(plan.line,plan.lane,u)){*why="lane_centerline_unavailable";return 0;}
-        const auto a=trafficroute::At(plan.line,plan.lane,u),b=trafficroute::At(plan.line,plan.lane,u+trafficroute::Direction(plan.line,plan.lane)*.001);
-        if(!trafficinitial::ClearOfHazards(route,a,radius+0.5,halfHeight+1.0)){*why="hazard_box_on_lane_centerline";return 0;}
-        const char* runoutWhy="autopilot_runout_unsuitable";
-        if(isDriveRoute&&!trafficinitial::AutopilotDrivableSpan(route,plan.line,plan.lane,u,radius+0.5,halfHeight+1.0,&runoutWhy)){*why=runoutWhy;return 0;}
-        const int tiles=tilebox::TileCount(route);
-        const int tile=tiles>0?std::clamp(int(plan.line.ToSource(u)),0,tiles-1):-1;
-        FvoFieldBoxV1 box;const bool haveBox=tile>=0&&tilebox::TileBox(route,plan.line,tile,box);
-        if(haveBox&&box.isDefault&&!route.road.enabled&&route.lanes>1)
-            box.halfWidth=std::max(double(box.halfWidth),std::abs(route.width)*0.5+3.0);
+        road={plan.stations.size()>=2?trafficinitial::StationAt(plan.stations,u):0.0,seed.interval};
+        const auto a=trafficroute::At(plan.line,plan.lane,u),b=trafficroute::At(plan.line,plan.lane,u+dir*.001);
         FvoObservedModelV1 model;
         if(!(g_observedModel&&g_observedModel(base,&model)&&modeladmission::Valid(model))&&
            !(g_storedModel&&g_storedModel(base,&model)&&modeladmission::Valid(model)))HullShape(radius,halfHeight,model);
         model=modeladmission::Rested(model,fieldgate::kOriginAbove);
-        spawnflow::Shape shape;shape.halfWidth=model.halfWidth;shape.halfLength=model.halfLength;shape.height=model.height;shape.originAbove=model.originAbove;
-        // On authored multi-lane roads, verify the vehicle centered on this lane's centerline fits inside its own lane width.
-        if(!plan.line.road.empty()&&plan.lane>=0){
-            const int seg=std::clamp(int(std::floor(trafficroute::Wrap(plan.line,u))),0,int(plan.line.road.size())-1);
-            const auto& st=plan.line.road[std::size_t(seg)];
-            if(plan.lane+1<int(st.boundaries.size())){
-                const auto& lo=st.boundaries[std::size_t(plan.lane)];
-                const auto& hi=st.boundaries[std::size_t(plan.lane+1)];
-                const double rawW=std::hypot(hi.x-lo.x,hi.y-lo.y);
-                const int roadLanes=int(st.boundaries.size())-1;
-                const double padA=plan.lane>0?plan.line.median*0.5:plan.line.edgeRight;
-                const double padB=plan.lane+1<roadLanes?plan.line.median*0.5:plan.line.edgeLeft;
-                const double laneHalfW=std::max(0.0,rawW-std::min(rawW*0.45,padA)-std::min(rawW*0.45,padB))*0.5;
-                if(shape.halfWidth+spawnflow::rules::fitMargin>laneHalfW){*why="model_wider_than_lane";return 0;}
-            }
-        }
-        const spawnflow::Pose lanePoint{a.x,a.y,a.z,std::atan2(b.x-a.x,b.y-a.y)};
-        auto site=spawnflow::Place(haveBox,box,lanePoint,shape,occupied,spotRejected);
-        // LV-1: the tile is picked by line index, which a rounded corner stretches (the index is not metres). A lane point the picked tile's box does not
-        // hold may lie in the box of the tile before or after it: that tile's field is the one under the car.
-        if(!site.ok&&!std::strcmp(site.why,"lane_point_outside_its_tile")&&tile>=0)
-            for(const int other:{tile-1,tile+1}){
-                if(other<0||other>=tiles)continue;
-                FvoFieldBoxV1 next;if(!tilebox::TileBox(route,plan.line,other,next))continue;
-                if(next.isDefault&&!route.road.enabled&&route.lanes>1)
-                    next.halfWidth=std::max(double(next.halfWidth),std::abs(route.width)*0.5+3.0);
-                const auto retry=spawnflow::Place(true,next,lanePoint,shape,occupied,spotRejected);
-                if(retry.ok){site=retry;Log("OBS system=traffic.spawn event=site_tile_corrected slot=%d tile=%d used_tile=%d reason=lane_point_in_neighbour_tile",slot,tile,other);break;}
-            }
+        const int tiles=tilebox::TileCount(route);
+        const int tile=tiles>0?std::clamp(int(plan.line.ToSource(u)),0,tiles-1):-1;
+        FvoFieldBoxV1 box;const bool haveBox=tile>=0&&tilebox::TileBox(route,plan.line,tile,box);
+        const auto site=spawnflow::SimpleSite(haveBox,box,{a.x,a.y,a.z,std::atan2(b.x-a.x,b.y-a.y)},model.originAbove);
         *why=site.why;
         if(!site.ok)return 0;
         at={site.pose.x,site.pose.y,site.pose.z,site.pose.heading};
@@ -2625,11 +2722,8 @@ namespace
         double station=0;int otherLane=-1;
         if(!trafficinitial::ProjectRoadStation(*plan.route,plan.line,plan.stations,{other.x,other.y,other.z},station,&otherLane))return false;
         const double length=plan.stations.back();
-        const double dist=trafficinitial::StationGap(road.station,station,length,plan.line.closed);
-        // Full interval gap on the same lane; compact 15 m stagger across opposite/adjacent lanes so oncoming cars do not starve spawns.
-        const double required=otherLane==plan.lane?trafficinitial::MinimumGap(road.interval):std::min(15.0,trafficinitial::MinimumGap(road.interval));
-        if(dist+1e-6>=required)return false;
-        gap=dist;
+        if(trafficinitial::GapClear(road.station,station,length,plan.line.closed,road.interval,otherLane==plan.lane))return false;
+        gap=trafficinitial::StationGap(road.station,station,length,plan.line.closed);
         return true;
     }
     bool InitialModelFits(int slot,unsigned base,double radius,double halfHeight,bool hullKnown=true){
@@ -2675,12 +2769,6 @@ namespace
         if(!fits)Log("OBS system=traffic.admission vehicle=00000000 event=model_rejected route=%s lane=%d model=%08X reason=lane_envelope bounds=%s station=%d lane_width=%.2f need_width=%.2f lane_height=%.2f need_height=%.2f median=%.2f",plan.line.routeName.c_str(),plan.lane,base,observed?"published_model":stored?"stored_bounds":"conservative_hull",
             failAt,failWidth,2*shape.halfWidth+.3,failHeight,shape.height+.3,plan.line.median);
         if(observed)plan.verdicts[base]=fits;return fits;
-    }
-    void ReadRemovalRule(){
-        // Card CP-1: the removal rule switch (a gameplay rule, so read in release builds too; missing key = 0 = far and out of sight only).
-        static fvopaths::Watch removalWatch;
-        if(removalWatch.Changed(fvopaths::Settings()))
-            generator::SetRemovalPrediction(GetPrivateProfileIntW(L"traffic",L"removeByCameraPrediction",0,fvopaths::Settings().c_str())!=0);
     }
     void ConfigureFactoryRoute(const char* world) {
         std::lock_guard lock(g_journeyMutex);
@@ -2828,7 +2916,7 @@ namespace
         }
         generator::SetFactoryAnchors(std::move(factoryAnchors));
         {std::vector<std::string> keys;for(const auto& q:g_initialSlots)keys.push_back(spawnhealth::SpotKey(q.route,q.lane,q.at.x,q.at.y));generator::SetInitialSpotKeys(keys);}  // card HR1
-        std::vector<bool> roads;for(const auto& slot:g_initialSlots){bool road=false;for(const auto& route:g_data.routes)if(route.name==slot.route){road=route.road.enabled||routepolicy::Resolve(route.travel,route.sections,std::size_t(slot.u)).travel==routepolicy::Travel::Drive;break;}roads.push_back(road);}generator::SetInitialRoads(roads);
+
         // A schedule awaiting the game clock does not stop the arbiter from
         // using already-known routes. PreparePool rebuilds the roster once it resolves.
         generator::WaitForInitialClock(g_initialClockPending&&initial.empty());
@@ -2850,7 +2938,7 @@ namespace
         generator::SetModelGate(&InitialModelFits);
         generator::SetSiteGate(&InitialSite,&InitialRoadGap);
         generator::SetAdoptionSite(&InitialAdoptionSite);
-        generator::SetFlowPose(kBackgroundFlow?&FlowPose:nullptr);
+        generator::SetFlowPose(&FlowPose);
         Log("Traffic arrival: %zu active route positions prepared; ground origins are only for later departures",initial.size());
         Log("FVO traffic: %s: stable fleet capacity %d, %zu authored ground origins, %zu total registry slots; additions require validated concealed departure",world,target,origins.size(),spots.size());
     }
@@ -2862,7 +2950,6 @@ namespace
     void PreparePool(){
         Load();char world[201]{};if(!g_worldName||!engineport::FunctionForward(g_worldName,"worldName","routes",0u,world,sizeof world))return;
         int minute=0;
-        ReadRemovalRule();
         if(g_poolResend.exchange(false)||g_poolWorld!=world||g_poolStamp!=g_stamp||(g_initialClockPending&&LocalMinute(minute))){FindAnchors();SendPool(world);g_poolWorld=world;g_poolStamp=g_stamp;}
     }
     void ResetAll();
@@ -2877,6 +2964,11 @@ namespace
         if(it==std::end(g_slots)||!std::isfinite(pose.x)||!std::isfinite(pose.y)||!std::isfinite(pose.z))return false;
         auto& slot=*it;
         slot.onRail=true;
+        const std::uint64_t ownMs=GetTickCount64();
+        slot.seen=ownMs;  // the rail drives it: its journey is kept without a pilot
+        const bool piloted=Piloted(slot,ownMs);
+        // Nobody steps a car without a driver, so its last guidance is old: it follows its own lane at the route's speed.
+        if(!piloted){slot.guidance={};slot.scriptHolding=slot.queue=false;}
         const auto& line=slot.line;
         const int lane=slot.trip.lane;
         if(line.error||line.Count()<2||lane<0||std::size_t(lane)>=line.lane.size()||line.lane[lane].size()<2||
@@ -2884,6 +2976,11 @@ namespace
         constexpr int maxPoints=64;
         constexpr double sampledM=4.0;
         constexpr double maxJoinGapM=12.0;
+        // A turn or a place manoeuvre needs a pilot: without one the car follows its own lane once it is beside it.
+        if(!piloted&&(slot.trip.leg!=trafficroute::Leg::Follow||!slot.turn.empty()||slot.placePath)){
+            const auto beside=trafficroute::At(line,lane,trafficroute::NearestProgress(line,lane,pose.x,pose.y,pose.z,slot.trip.uKnown,slot.trip.lastU));
+            if(std::hypot(beside.x-pose.x,beside.y-pose.y)<=maxJoinGapM){slot.trip.leg=trafficroute::Leg::Follow;slot.turn.clear();slot.placePath=false;}
+        }
         points.push_back({pose.x,pose.y,pose.z});
         speed=(slot.guidance.speed>0&&std::isfinite(slot.guidance.speed))?slot.guidance.speed:slot.speed;
         if(!std::isfinite(speed))return false;
@@ -2908,16 +3005,22 @@ namespace
                 if(gap<distance){distance=gap;nearest=i;}
             }
             if(distance>=maxJoinGapM)return false;
+            // Turns, connectors and places are on the ground too unless this stretch is set to hover.
+            const bool airHere=SectionAt(slot,slot.trip.lastU).travel==routepolicy::Travel::Hover;
             for(int i=nearest;i<guidance.count;++i){
                 const auto& q=guidance.points[i];
-                append(q.x,q.y,q.z);
+                double road=0.0;
+                append(q.x,q.y,!airHere&&FloorUnderLine(q.x,q.y,q.z,road)?road+kRoadRideM:q.z);
             }
+            if(SectionAt(slot,slot.trip.lastU).travel==routepolicy::Travel::Drive)pathgrade::LimitRise(points);
             return points.size()>=2;
         }
 
         double u=trafficroute::NearestProgress(line,lane,pose.x,pose.y,pose.z,slot.trip.uKnown,slot.trip.lastU);
         const auto from=trafficroute::At(line,lane,u);
-        if(std::hypot(from.x-pose.x,from.y-pose.y,from.z-pose.z)>maxJoinGapM)return false;
+        // Check horizontal join gap (<= 12 m) plus a generous vertical deck band (<= 45 m) so skyway ramps
+        // and altitude transitions never lock out FleetPath and freeze a FleetRail car at its old path end.
+        if(std::hypot(from.x-pose.x,from.y-pose.y)>maxJoinGapM||std::fabs(from.z-pose.z)>45.0)return false;
         // Whole-city link events & director diverts for far FleetRail vehicles (tier=rail).
         if (slot.trip.uKnown && std::fabs(u - slot.trip.lastU) > 1e-5) {
             const std::uint64_t railNowMs = GetTickCount64();
@@ -2930,22 +3033,12 @@ namespace
                 const std::string linkName = j.link;
                 EmitNodeEvent(FVO_NODE_LINK, FVO_EVT_ENTER, &slot, linkName, slot.trip.lap ? "rail_lap_cross" : "rail_landing_cross", 0.0, FVO_TIER_RAIL);
                 const auto* ov = g_linkDirector.Find(linkName, railNowMs);
-                if (ov && ov->divertAll) {
+                if (ov && ov->divertAll && piloted) {  // a turn needs a pilot to steer it
                     const std::string why = ov->reason.empty() ? "director_divert" : ov->reason;
                     if (!slot.place.empty() || !slot.trip.lap) ClearLandingPlanForDivert(slot, why);
                     if (TakeJunction(slot, j, true)) {
                         EmitNodeEvent(FVO_NODE_LINK, FVO_EVT_DIVERT, &slot, linkName, why, 0.0, FVO_TIER_RAIL);
-                        return false;  // route/line/lane swapped; rebuild path on next tick
-                    }
-                }
-                if (slot.trip.lap && !(ov && ov->closed)) {
-                    const double effShare = (ov && ov->shareOverride >= 0.0) ? ov->shareOverride : j.share;
-                    if (trafficlinks::Roll(slot.dice) < effShare) {
-                        const std::string why = (ov && ov->shareOverride >= 0.0) ? (ov->reason.empty() ? "share_override" : ov->reason) : "rail_share_roll";
-                        if (TakeJunction(slot, j, false)) {
-                            EmitNodeEvent(FVO_NODE_LINK, FVO_EVT_DIVERT, &slot, linkName, why, 0.0, FVO_TIER_RAIL);
-                            return false;  // route/line/lane swapped; rebuild path on next tick
-                        }
+                        return false;  // explicit director divert; rebuild path on next tick
                     }
                 }
                 EmitNodeEvent(FVO_NODE_LINK, FVO_EVT_PASS, &slot, linkName, "rail_stay", 0.0, FVO_TIER_RAIL);
@@ -2966,17 +3059,39 @@ namespace
                other.trip.leg!=trafficroute::Leg::Follow||!other.trip.uKnown||now-other.seen>2000||
                std::hypot(other.x-pose.x,other.y-pose.y)>100.0)continue;
             const double gap=trafficroute::DistanceAlong(line,lane,u,other.trip.lastU);
-            if(std::isfinite(gap))speed=std::min(speed,std::max(0.0,(gap-minimumGapM)/targetHeadwayS));
+            if(std::isfinite(gap)){
+                // Break mutual deadlock when two cars overlap at nearly the same u: higher vehicleId leads and pulls away.
+                if(gap<=0.5 && slot.vehicleId>other.vehicleId)continue;
+                speed=std::min(speed,std::max(0.0,(gap-minimumGapM)/targetHeadwayS));
+            }
         }
-        const double offset=pose.z-from.z;
+        // Ground contact (2026-12-24): on a drive route the path is the road's height (the route line where the road is not
+        // measured); the car's present height only eases the first metres. Other routes keep the car's offset from the line.
+        const double offset = std::clamp(pose.z - from.z, -1.5, 4.0);  // air and mixed stretches keep the car's offset
+        if (SectionAt(slot, u).travel == routepolicy::Travel::Drive) {  // the car's own point too: a held car comes down
+            double road = 0.0;
+            if (FloorUnderLine(pose.x, pose.y, from.z, road)) slot.roadGap = std::max(0.0, from.z - road);
+            points.front().z = from.z - slot.roadGap + kRoadRideM;
+        }
+        double alongM = 0.0;
         for(int i=1;i<maxPoints;++i){
             const double next=trafficroute::LeadU(line,lane,u,sampledM,false,false);
             if(std::fabs(next-u)<1e-6||!trafficroute::Available(line,lane,next))break;
+            alongM += sampledM;
             const auto q=trafficroute::At(line,lane,next);
-            append(q.x,q.y,q.z+offset);
+            const bool ground = SectionAt(slot, next).travel != routepolicy::Travel::Hover;  // on the floor unless the route says air
+            double road = 0.0;
+            const bool haveRoad = ground && FloorUnderLine(q.x, q.y, q.z, road);
+            if (haveRoad) slot.roadGap = std::max(0.0, q.z - road);  // the line's height over the road, kept where nothing is measured
+            const double target = ground ? (haveRoad ? std::min(road, q.z) : q.z - slot.roadGap) + kRoadRideM : q.z + offset;
+            // A ground point is on the road from the first: easing from the car's present height never brought a held car down.
+            const double zOut = ground ? target : roadsurface::Profile::BlendedZ(pose.z, target, true, target, alongM, 12.0);
+            append(q.x, q.y, zOut);
             u=next;
         }
-        return points.size()>=2;
+        if(SectionAt(slot,u).travel==routepolicy::Travel::Drive)pathgrade::LimitRise(points);
+        if(!piloted&&alongM<8.0)slot.trip.leg=trafficroute::Leg::Done;  // the end of its line: the next journey ask starts a new one
+        return points.size()>=2&&alongM>=8.0;
     }
 
     std::wstring g_runningProfile;
@@ -2998,8 +3113,11 @@ namespace
         for(const auto& slot:g_initialSlots)g_navWant(slot.at.x,slot.at.y);
     }
     // C4 (coordinator -> Vehicle List): once a second, the pairs Health called broken are out of traffic for World (D1 steer round).
-    void CoordinateOutOfTraffic(){const double now=GetTickCount64()*0.001;if(!g_outOfTraffic||(g_outOfTrafficAt>=0&&now-g_outOfTrafficAt<1.0))return;g_outOfTrafficAt=now;
-        static unsigned ids[256];const int n=generator::OutOfTraffic(ids,256);g_outOfTraffic(ids,n);}
+    // R2 (2026-12-19): the broken list (generator::OutOfTraffic, the one rule) is kept here for FollowLane too, whether or not the core takes it.
+    void CoordinateOutOfTraffic(){const double now=GetTickCount64()*0.001;if(g_outOfTrafficAt>=0&&now-g_outOfTrafficAt<1.0)return;g_outOfTrafficAt=now;
+        static unsigned ids[256];const int n=generator::OutOfTraffic(ids,256);
+        {std::lock_guard lk(g_brokenLock);g_brokenIds.assign(ids,ids+n);g_brokenAt=now;}
+        if(g_outOfTraffic)g_outOfTraffic(ids,n);}
     void TrafficTick(){if(SyncProfile()){PreparePool();generator::Tick();CoordinateOutOfTraffic();WantSpotCells();}}
     void TrafficHousekeeping(){if(SyncProfile()){PreparePool();generator::Housekeeping();}}
 
@@ -3104,17 +3222,17 @@ namespace
         generator::SetHealthSources(core?reinterpret_cast<int(*)(unsigned,FvoPairHealthSampleV1*)>(GetProcAddress(core,"FVO_PairHealthSampleV1")):nullptr,
             core?reinterpret_cast<void(*)(unsigned)>(GetProcAddress(core,"FVO_SpotTestRequestV1")):nullptr);  // CH-1/CH-4, optional
         generator::SetPlayClock(core?reinterpret_cast<unsigned(*)()>(GetProcAddress(core,"FVO_PlayClockV1")):nullptr);  // W1, optional
-        generator::SetCameraAhead(core?reinterpret_cast<int(*)(double,double,double,double,double*)>(GetProcAddress(core,"FVO_CameraAheadV1")):nullptr);  // CP-1, optional
-        generator::SetCameraEnvelopeAhead(core?reinterpret_cast<int(*)(double,double,double,double,double)>(GetProcAddress(core,"FVO_CameraEnvelopeAheadV1")):nullptr);
+        generator::SetLodWindow(core?reinterpret_cast<double(*)(unsigned*)>(GetProcAddress(core,"FVO_TrafficLodWindowV1")):nullptr);
+        generator::SetDriverSeen(core?reinterpret_cast<int(*)(unsigned)>(GetProcAddress(core,"FVO_TrafficDriverSeenV1")):nullptr);  // simple traffic step 2 (E2), optional
         generator::SetPhysicalFleet(
             core?reinterpret_cast<FvoFleetRailAssignV1Fn>(GetProcAddress(core,"FVO_FleetRailAssignV1")):nullptr,
             core?reinterpret_cast<FvoFleetRailReleaseV1Fn>(GetProcAddress(core,"FVO_FleetRailReleaseV1")):nullptr,
             core?reinterpret_cast<FvoFleetRailStateV1Fn>(GetProcAddress(core,"FVO_FleetRailStateV1")):nullptr,
             &FleetPath);
         generator::SetBirthRefusal(core?reinterpret_cast<FvoBirthRefusalFnV1>(GetProcAddress(core,"FVO_TrafficBirthRefusalV1")):nullptr);
-        generator::SetFarDispatch(core?reinterpret_cast<int (*)(unsigned,unsigned,double,double,double)>(GetProcAddress(core,"FVO_TrafficDispatchFarV1")):nullptr);
-        generator::SetCameraEvidence(reinterpret_cast<cameravisibility::Reader>(GetProcAddress(core,"FVO_TrafficCameraEvidenceV1")),
-            reinterpret_cast<cameravisibility::ForecastReader>(GetProcAddress(core,"FVO_TrafficLookForecastV1")));
+        generator::SetBirthHidden(core?reinterpret_cast<int (*)(unsigned,double,double,double)>(GetProcAddress(core,"FVO_TrafficBirthHiddenV1")):nullptr);
+        {const auto spotCell=core?reinterpret_cast<int (*)()>(GetProcAddress(core,"FVO_TrafficBirthInSpotCellV1")):nullptr;  // simple traffic K6
+         generator::SetBirthInSpotCell(spotCell&&spotCell()==1);}
 		if (!core) return;
 #ifndef FVO_RELEASE  // release DLLs: g_log stays null, so Log and observations::Record stop at their null check
 		g_log = reinterpret_cast<FvoLog_t>(GetProcAddress(core, "FVO_Log"));
@@ -3134,7 +3252,7 @@ namespace
 		if (const auto api = reinterpret_cast<FvoTrafficApi_t>(GetProcAddress(core, "FVO_TrafficApi"))) {
 			static const FvoTrafficHooks hooks = { &TrafficTick, &TrafficHousekeeping, &ResetAll, &StartSwap, &generator::RushStatus, &everyday::Scan, &RequestReload };
 			g_trafficApi = api(kFvoTrafficApiVersion, &hooks);
-			if (g_trafficApi) { generator::Attach(g_trafficApi, g_log); generator::SetSavedFleetJourney(&SavedFleetJourney); everyday::Attach(g_trafficApi, g_log, &Offer); }
+			if (g_trafficApi) { generator::Attach(g_trafficApi, g_log); generator::SetSavedFleetJourney(&SavedFleetJourney); generator::SetSavedLane(&SavedLane); everyday::Attach(g_trafficApi, g_log, &Offer); }
 		}
 		if (!g_trafficApi) Log("FVO traffic: core offers no traffic API v%d (FlyingVehicleOverhaul.dll older or newer than FVO_Traffic.dll); no traffic", int(kFvoTrafficApiVersion));
 		if (!g_localTime) Log("FVO traffic: core has no FVO_LocalTime; scheduled routes wait (all-day routes run)");
@@ -3144,6 +3262,8 @@ namespace
         if(const auto policy=reinterpret_cast<FvoRegisterTrafficPolicyV1>(GetProcAddress(core,"FVO_RegisterTrafficPolicyV1")))g_coordinatorSupported=policy(&PolicyProvider)!=0;
         if(const auto field=reinterpret_cast<FvoRegisterFieldV1>(GetProcAddress(core,"FVO_RegisterFieldGateV1")))g_fieldSupported=field(&FieldProvider)!=0;
         if(const auto recovery=reinterpret_cast<FvoRegisterFieldRecoveryV1>(GetProcAddress(core,"FVO_RegisterFieldRecoveryV1")))recovery(&FieldRecovery);
+        g_coreRoadFloor=core?reinterpret_cast<RoadFloorFn>(GetProcAddress(core,"FVO_RoadFloorV1")):nullptr;  // optional
+        g_coreHeightMap=core?reinterpret_cast<HeightMapFn>(GetProcAddress(core,"FVO_HeightMapV1")):nullptr;
         if(const auto surface=reinterpret_cast<FvoRegisterRoadSurfaceV1>(GetProcAddress(core,"FVO_RegisterRoadSurfaceV1")))surface(&RoadSurface);
         if(const auto permits=reinterpret_cast<lanecoord::RegisterPermitV1>(GetProcAddress(core,"FVO_RegisterLanePermitV1"))){const int ok=permits(&LanePermit);
             Log("OBS system=traffic.lane_permit event=provider registered=%d planned_lane=%d corridor=%d reason=lane_coordination_exports_found_in_core",ok,int(g_ownerSnapshot2!=nullptr),int(g_corridorSnapshot!=nullptr));}
@@ -3153,7 +3273,8 @@ namespace
         generator::SetHandoffListeners(
             reinterpret_cast<handoff::ReadFacts>(GetProcAddress(core,"FVO_TrafficHandoffFactsV1")),
             reinterpret_cast<handoff::Release>(GetProcAddress(core,"FVO_TrafficHandoffReleaseV1")),
-            reinterpret_cast<handoff::RetireShow>(GetProcAddress(core,"FVO_TrafficRetirementShowV2")));
+            reinterpret_cast<handoff::RetireShow>(GetProcAddress(core,"FVO_TrafficRetirementShowV2")),
+            reinterpret_cast<handoff::ReadHold>(GetProcAddress(core,"FVO_TrafficBirthHeldV1")));
         generator::SetAdoptionSources(
             reinterpret_cast<FvoAdoptionFactsFnV1>(GetProcAddress(core,"FVO_TrafficAdoptionFactsV1")),
             reinterpret_cast<FvoAdoptionClaimFnV1>(GetProcAddress(core,"FVO_TrafficAdoptionClaimV1")));
@@ -3173,7 +3294,7 @@ namespace
 		if (const auto plan = reinterpret_cast<FvoRegisterCruisePlanner_t>(GetProcAddress(core, "FVO_RegisterCruisePlanner"))) plan(&PlanCruise);
 		if (const auto tick = reinterpret_cast<FvoRegisterTick_t>(GetProcAddress(core, "FVO_RegisterTick"))) tick(&Markers);
 		if (!g_worldName) { Log("FVO traffic: core has no FVO_WorldName (an older FlyingVehicleOverhaul.dll); traffic files off"); return; }
-		if (g_trafficApi) Log("FVO Traffic addon 0.4.2: route traffic attached (playthrough files loaded after the save)");
+		if (g_trafficApi) Log("FVO Traffic addon 0.4.3: route traffic attached (playthrough files loaded after the save)");
 	}
 
 	void SfseMessage(SFSEMessagingInterface::Message* msg)

@@ -27,11 +27,19 @@ int main(){int checks=0,fail=0;auto check=[&](bool yes,const char* name){++check
         const auto half=trafficinitial::Interleave({spread},4);
         check(half.size()==4&&std::fabs(half[0].at.x-62.5)<.01&&std::fabs(half[3].at.x-812.5)<.01,
             "a capped partial fleet retains alternate slots across the kilometre");
-        bool backupsClear=true;
-        for(std::size_t i=1;i<spread.size();++i)
-            for(const auto& a:spread[i-1].backups)for(const auto& b:spread[i].backups)
-                backupsClear=backupsClear&&trafficinitial::GapClear(a.at.x,b.at.x,1000,false,125);
-        check(backupsClear,"opposing fallback shifts preserve the 100 m minimum across lanes");
+        bool backupsClear=true;int adjacent=0,followers=0;
+        for(std::size_t i=1;i<spread.size();++i)for(std::size_t j=0;j<i;++j)
+            for(const auto& a:spread[j].backups)for(const auto& b:spread[i].backups){
+                const bool same=spread[j].lane==spread[i].lane;
+                if(same)++followers;else ++adjacent;
+                const double gap=std::fabs(a.at.x-b.at.x);
+                backupsClear=backupsClear&&gap+1e-6>=(same?100.0:15.0)&&
+                    trafficinitial::GapClear(a.at.x,b.at.x,1000,false,125,same);
+            }
+        check(backupsClear&&followers&&adjacent,"opposing backups preserve the stagger and followers retain the 100 m gap");
+        check(!trafficinitial::GapClear(0,99.99,1000,false,125,true)&&trafficinitial::GapClear(0,100,1000,false,125,true),"same-lane 100 m boundary");
+        check(!trafficinitial::GapClear(0,14.99,1000,false,125,false)&&trafficinitial::GapClear(0,15,1000,false,125,false),"opposing 15 m boundary");
+        check(trafficinitial::GapClear(0,8,1000,false,10,false)&&!trafficinitial::GapClear(0,7.99,1000,false,10,false),"a tighter interval retains its smaller minimum");
         const auto line=trafficroute::Build(kilometre);
         const auto axis=trafficinitial::RoadStations(line);
         double station=-1;

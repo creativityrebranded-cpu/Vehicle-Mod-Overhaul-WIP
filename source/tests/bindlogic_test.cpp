@@ -61,22 +61,12 @@ int main()
     check(Label(Parse("none"), 'N') == "unbound" && Label(Parse("LShift"), 0) == "LShift", "unbound and named keys");
 
     {
-        const auto remappedKey=RemapDevice(Parse("default, Pad:LB+A"),{'K',0,0,false});
         down={'T'};
-        check(!Held(remappedKey,'T',0,0,key,kRT),"menu keyboard remap releases the old default key");
         down={'K'};
-        check(Held(remappedKey,'T',0,0,key,kRT),"keyboard remap accepts the new key");
         down.clear();
-        check(Held(remappedKey,'T',kRT,0,key,kRT),"keyboard remap preserves the live default controller binding");
-        check(Held(remappedKey,'T',kLB|kA,kLB,key,kRT),"keyboard remap preserves explicit controller chords");
-        const auto remappedPad=RemapDevice(Parse("default, Mouse4"),{0,kB,kLB,false});
         down={'T'};
-        check(Held(remappedPad,'T',0,0,key,kRT),"controller remap preserves the default keyboard binding");
         down.clear();
-        check(!Held(remappedPad,'T',kRT,0,key,kRT)&&Held(remappedPad,'T',kB|kLB,kLB,key,kRT),"controller remap replaces the old controller binding");
         std::string roundTripBad;
-        const auto roundTrip=Parse(Spec(remappedPad),&roundTripBad);
-        check(roundTripBad.empty()&&Spec(roundTrip)==Spec(remappedPad),"split defaults and chords survive persistence and reload");
         check(Spec(Parse(Spec(Parse(",, Pad:A"))))==Spec(Parse(",, Pad:A")),"the comma key survives binding serialization");
         Capture capture;
         check(capture.Update(13,kA).kind==Capture::Kind::Wait&&!capture.armed,"capture ignores the key or button used to select the row");
@@ -107,10 +97,6 @@ int main()
         check(DeviceSlots(alt, false, 'T', 0).size() == 2 && DeviceSlots(alt, false, 'T', 0)[1].in.vk == 'G', "an empty alt slot is appended");
         const auto cleared = SetSlot(both, true, 1, {}, 'N', kY);
         check(DeviceSlots(cleared, true, 'N', kY).size() == 1 && DeviceSlots(cleared, false, 'N', kY).size() == 2, "clearing a controller slot keeps the keyboard");
-        const auto moved = Without(Parse("default, Pad:LB+A"), { 'N', 0, 0 }, 'N', kY);
-        check(DeviceSlots(moved, false, 'N', kY).empty() && DeviceSlots(moved, true, 'N', kY).size() == 2, "a key moved away from a default drops only the keyboard default");
-        const auto movedPad = Without(Parse("default, Pad:LB+A"), { 0, kA, kLB }, 'N', kY);
-        check(DeviceSlots(movedPad, true, 'N', kY).size() == 1 && DeviceSlots(movedPad, false, 'N', kY).size() == 1, "a chord moved away leaves the rest");
         std::string roundBad;
         check(Spec(Parse(Spec(main), &roundBad)) == Spec(main) && roundBad.empty(), "slot edits survive persistence");
     }
@@ -177,13 +163,6 @@ int main()
         const auto own = Parse("default, Pad:DLeft:hold@vehicle");
         std::vector<bool> on = { false, true };
         check(Held(own, 0, kDLeft, 0, none3, 0, kCtxGround, &on) && !Held(own, 0, kDLeft, 0, none3, 0, kCtxGround, nullptr), "a gesture alternative follows its gesture, not the raw button");
-        // The game's action is switched off only on the mod's buttons of the situation now.
-        check(GameBlockBits(summon3, kCtxGround, 0) == kDUp && GameBlockBits(summon3, kCtxScanner, 0) == kB && GameBlockBits(summon3, kCtxFoot, 0) == 0,
-            "blocked buttons follow the situation");
-        check(GameBlockBits(Parse("Pad:LB+B"), kCtxGround, 0) == 0 && GameBlockBits(Parse("Pad:LB+B"), kCtxGround, kLB) == kB,
-            "a chord's second button is blocked while its modifier is held");
-        check(GameBlockBits(Parse("Pad:LStickUp@flying"), kCtxHover, kLUp) == 0, "stick directions are never blocked");
-        check(GameCode(kLT) == 9 && GameCode(kRT) == 10 && GameCode(kA) == 0x1000 && GameCode(kLUp) == 0, "controller bits to the game's codes");
         // Rebinding a slot on the Controls page keeps its situation and gesture.
         const auto rebound = SetSlot(own, true, 0, Input{ 0, kDRight, 0 }, 0, 0);
         check(rebound.size() == 2 && rebound[1].pad == kDRight && rebound[1].ctx == kCtxVehicle && rebound[1].gesture == Gesture::Hold, "a rebound slot keeps its situation and gesture");

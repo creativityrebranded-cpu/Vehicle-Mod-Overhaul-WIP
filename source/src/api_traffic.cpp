@@ -3,7 +3,11 @@
 // the pool did it (the create / seat / persist / move steps confirmed in game 2026-10-25..29), and forwards core's own calls
 // (main_vehicle's tick, reset and paused frames; the map editor's Start / Swap) to the addon's hooks. Without the addon these
 // do nothing.
+#include "cartrack.h"
+#include "routesurvey_run.h"
+#include "worldroad.h"
 #include "trafficpool.h"
+#include "roadtrial.h"
 #include "relocation.h"
 #include "handoff.h"
 #include "trafficpair.h"
@@ -66,6 +70,7 @@
 #include <string>
 #include "costparts.h"
 #include "traffic/adoption_api.h"
+#include "pairlease.h"
 
 namespace
 {
@@ -82,8 +87,10 @@ namespace
     // 3 = the game's loading screen still hides the arrived world (core opens that window only after the save is read and
     // the world is ready); 2 = the local map covers it; 1 = gameplay; 0 = no world actions.
     std::atomic<int> g_arrivalRayChecked{0},g_arrivalMapOnly{0}; // arrival placements by kind of clearance check
+    std::atomic<unsigned long long> g_loadingSeenAt{0};
     int ApiPresentation(){
         const bool loading=trafficarrival::Covered(),ready=g_worldActions.load(),panel=trafficarrival::panel.load();
+        if(loading)g_loadingSeenAt.store(GetTickCount64());
         return spawnrule::Presentation(loading,ready,panel,!loading&&ready&&!panel&&routeedit::MapOpen(100)&&!inputgate::GameplayAllowed());
     }
     int ExposureAt(double,double,double);
@@ -91,17 +98,25 @@ namespace
     double ApiNoticeFar(unsigned base);
     int ApiInCameraView(double x,double y,double z);
     unsigned long long ProofLimitMs(int screen);
-    // May a vehicle be made here in play? Hidden by terrain, or OUT OF THE CAMERA VIEW (and the camera not about to look there) and at least
-    // spawnrule::kUnseenMinM from the player. Live creation (2026-11-20, the user: fill the road without frozen X, never a visible pop-in, never an empty
-    // stretch). The old "beyond the notice distance AND out of view" never held inside the ~250 m loaded area, so open road was never filled.
-    int BirthHidden(unsigned base,double x,double y,double z,double px,double py){
-        const int exposure=ExposureAt(x,y,z);
-        const bool distant=std::hypot(x-px,y-py)>=spawnrule::kUnseenMinM,inCamera=ApiInCameraView(x,y,z)!=0;
-        (void)base;
-        const int hidden=(exposure==2||(distant&&!inCamera))&&
-            !vehiclekeep::HoldBirthForLook(x,y,z,unsigned(ProofLimitMs(1)));
-        logger::Observe("traffic.fill",0,hidden?2u:distant?1u:0u,"event=hidden_check hidden=%d exposure=%d far=%d in_camera=%d",hidden,exposure,distant,inCamera);
-        return hidden;
+    // Simple traffic step 2 (2026-12-19, E2): is the pair's driver visible to the engine right now? The engine's actor update
+    // (FUN_141a850a0 -> FUN_141964570) writes the actor's visibility mask at +0x4D8: 1 outside the main camera's frustum, 2 occlusion
+    // graph not visible, 4 fully occluded, 8 faded, 0xF no 3D. The engine's own "visible" is mask&0xD==0 (it sets the 3D root's AI cull
+    // flag from it). id: the driver, or a vehicle whose made driver is looked up. 1 seen, 0 hidden, -1 unknown (no actor or no 3D).
+    // Used only to refuse a removal (a seen driver = a seen car) and, past the notice distance, to allow one.
+    constexpr std::size_t kVisibilityMask=0x4D8;
+    unsigned MadeDriverOf(unsigned vehicle);
+    uptr ActorRef(std::uint32_t id);
+    int DriverSeen(unsigned id,unsigned* maskOut=nullptr){
+        if(maskOut)*maskOut=0xFFu;
+        if(!id)return -1;
+        uptr actor=ActorRef(id);
+        if(!actor){const unsigned driver=MadeDriverOf(id);actor=driver?ActorRef(driver):0;}
+        if(!actor||(At<unsigned>(actor,kFormFlags)&kDeletedFlag))return -1;
+        const uptr loaded=At<uptr>(actor,off::kRefLoadedData);
+        if(!loaded||!At<uptr>(loaded,off::kLoadedData3D))return -1;
+        const unsigned mask=At<std::uint32_t>(actor,kVisibilityMask)&0xFu;
+        if(maskOut)*maskOut=mask;
+        return (mask&0xDu)==0?1:0;
     }
     // How far the player may have moved between a birth request and its service. At a standstill 2 m; in play the player can be driving or flying, so the
     // allowance grows with the time the request waited at up to 60 m/s (a bound, capped at 40 m). The camera look-ahead and the concealment
@@ -168,13 +183,14 @@ namespace
 		__except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
 		return ref;
 	}
-	bool PlayerCell(uptr& cell, uptr& ws)
+	bool PlayerCell(uptr& cell, uptr& ws, unsigned* id=nullptr)
 	{
 		__try {
 			const uptr player = Ptr(addr::kPlayerCharacterPtr);
 			cell = player ? At<uptr>(player, off::kRefParentCell) : 0;
 			ws = cell ? At<uptr>(cell, off::kCellWorldspace) : 0;
-			return ws != 0;
+            if(id)*id=ws?At<unsigned>(ws,off::kFormId):0;
+            return ws != 0;
 		}
 		__except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 	}
@@ -661,6 +677,7 @@ namespace
 		case FvoBirthWindow::Panel:return screen==2&&trafficarrival::panel.load();
 		// Live mid-game fleet spawning disabled (2026-11-23, user: "completely turned off"): births run only behind cover (loading screen or X panel).
 		case FvoBirthWindow::Diagnostic:return false;
+        case FvoBirthWindow::EmptyCar:return screen==1&&playclock::Running()&&request.source==FvoBirthSource::DriverRepair&&request.vehicle;
         case FvoBirthWindow::FleetShortfall:return false;
 #ifndef FVO_RELEASE
         case FvoBirthWindow::FactoryConcealed:
@@ -750,19 +767,17 @@ namespace
 				proofAge>limit?"proof_expired":
 				(std::fabs(x-proof.x)>0.01||std::fabs(y-proof.y)>0.01||std::fabs(z-proof.z)>0.01||std::fabs(heading-proof.yaw)>0.01)?"proof_other_position":
 				(road&&!PlayerCell(requestCell,requestWorld))?"no_player_cell":
-				(screen<2&&!factory&&!BirthHidden(baseId,x,y,z,pl.x,pl.y))?"exposed":nullptr;
+				(screen<2&&!factory)?"in_play":nullptr;  // live creation is off (2026-11-23); simple traffic step 2 deleted the forecast cover proof
 			if(why){logger::Write("OBS system=create.vehicle vehicle=00000000 event=refused stage=request reason=%s base=%08X proof_base=%08X proof_age_ms=%llu screen=%d",why,baseId,proof.base,proofAge,screen);NoteBirthRefusal(request,"request",why);return {};}
 			if(source==FvoBirthSource::Legacy)g_birthProof.base=0;
 			const unsigned long long askedAt=GetTickCount64();
-			return [=]()->std::uint64_t {
+			return [=,waitingSince=0ull,waitingWorld=0u]() mutable ->std::uint64_t {
 				FvoTrafficPlayer current{};uptr cell=0,ws=0;
 				const unsigned long long age=GetTickCount64()-proof.at;
                 const auto liveLimit=factory&&ApiPresentation()!=1?factorybirth::rules::coveredProofMs:ProofLimitMs(ApiPresentation());
 				const char* late=!lifecycle::InService()?"out_of_service":!BirthWindowOpen(request,ApiPresentation())?"window_closed":!ApiPresentation()?"no_presentation":!ApiPlayer(&current)?"no_player":proof.world!=current.world?"world_changed":
 					(ApiPresentation()<2&&(screen>=2||std::hypot(current.x-pl.x,current.y-pl.y)>PlayerMoveLimit(askedAt)))?"player_moved_or_cover_gone":
 					age>liveLimit?"proof_expired":!PlayerCell(cell,ws)?"no_player_cell":
-					(!factory&&ApiPresentation()==1&&
-                     vehiclekeep::HoldBirthForLook(x,y,z,unsigned(ProofLimitMs(1))))?"camera_lookahead":
 					!road?nullptr:cell!=requestCell||ws!=requestWorld?"road_cell_changed":RoadRefusal(*road,request,ApiPresentation(),cell,ws);
                 #ifndef FVO_RELEASE
                 if(!late&&factory){
@@ -770,11 +785,57 @@ namespace
                     late=FactorySiteRefusal(*factory,player,ApiPresentation()==1);
                 }
                 #endif
+                // E4. Each retry enters through the original service checks above.
+                loadedarea::CellAtHow cellHow{};
+                const bool covered=lifecycle::InCover();
+                const auto now=GetTickCount64();
+                if(waitingSince&&(!lifecycle::CoverOpen()||ApiPresentation()!=3))late="cover_lost";
+                if(!late&&!factory&&covered){
+                    unsigned world=0;uptr freshCell=0,freshWorld=0;
+                    if(!PlayerCell(freshCell,freshWorld,&world)||freshCell!=cell||freshWorld!=ws)late="world_changed";
+                    else if(!lifecycle::CoverOpen()||ApiPresentation()!=3)late="cover_lost";
+                    else if(waitingSince&&waitingWorld!=world)late="world_changed";
+                    else {
+                        const auto gate=lifecycle::ScheduleCell(world,float(x),float(y));
+                        if(gate==lifecycle::CellGate::Refuse)late="no_cell_at_spot";
+                        else if(gate==lifecycle::CellGate::Deferred){
+                            if(!waitingSince){
+                                waitingSince=now;waitingWorld=world;
+                                logger::Write("OBS system=world.cell event=deferred world=%08X slot=%d",world,slot);
+                            }
+                            return 0;
+                        }
+                    }
+                }
+                // A positive scheduler hint never authorizes Create. Resolve again in service.
+                const uptr spotCell=late?0:factory?cell:loadedarea::CellAt(float(x),float(y),ws,&cellHow);
+                if(!late&&!factory&&covered){
+                    if(!lifecycle::CoverOpen()||ApiPresentation()!=3)late="cover_lost";
+                    else if(waitingSince&&waitingWorld!=cellHow.world)late="world_changed";
+                    else if(GetTickCount64()-proof.at>liveLimit)late="proof_expired";
+                    else if(cellHow.how==loadedarea::CellHow::Missing &&
+                            lifecycle::ScheduleCell(cellHow.world,float(x),float(y),true)==lifecycle::CellGate::Deferred){
+                        if(!waitingSince){waitingSince=now;waitingWorld=cellHow.world;}
+                        return 0;
+                    }
+                }
+                const auto waited=waitingSince?GetTickCount64()-waitingSince:0;
+                if(!late&&!spotCell){
+                    late="no_cell_at_spot";
+                    logger::Write("OBS system=create.vehicle vehicle=00000000 event=cell_refused base=%08X load=%s grid=%d,%d ms=%llu",baseId,
+                        cellHow.how==loadedarea::CellHow::Failed?"lookup_fault":waitingSince?"expired":"missing",cellHow.gx,cellHow.gy,waited);
+                }
 				if(late){logger::Write("OBS system=create.vehicle vehicle=00000000 event=refused stage=service reason=%s base=%08X proof_age_ms=%llu screen=%d key=%s",late,baseId,age,ApiPresentation(),key.c_str());NoteBirthRefusal(request,"service",late);return 0;}
-				const unsigned id=Create(factory?"traffic_factory_stock":"traffic_vehicle",runtimeforms::Lookup(baseId),cell,ws,x,y,z,heading,proof.air?kStagedCreation:nullptr);
+				const unsigned id=Create(factory?"traffic_factory_stock":"traffic_vehicle",runtimeforms::Lookup(baseId),spotCell,ws,x,y,z,heading,proof.air?kStagedCreation:nullptr);
+				if(!factory)logger::Write("OBS system=traffic.simple step=make vehicle=%08X base=%08X cell=%s dist=%.0f at=%.1f,%.1f,%.1f load_ms=%.1f grid=%d,%d",
+					id,baseId,spotCell==cell?"player_cell":waitingSince?"streamed_cell":"spot_cell",std::hypot(x-current.x,y-current.y),x,y,z,
+					double(waited),cellHow.gx,cellHow.gy);
                 if(id){std::lock_guard lock(g_uncollectedChassisLock);g_uncollectedChassis.insert(id);}
                 #ifndef FVO_RELEASE
                 if(id&&factory)RememberFactoryStock(id,*factory);
+#ifndef FVO_RELEASE
+                if(id&&!factory&&covered&&request.source==FvoBirthSource::Fleet)roadtrial::Prepare(cellHow.world,id,float(x),float(y),heading);
+#endif
                 #endif
 				if(!id){logger::Write("OBS system=create.vehicle vehicle=00000000 event=refused stage=engine reason=create_returned_nothing base=%08X",baseId);NoteBirthRefusal(request,"engine","create_returned_nothing");}
 				return id;
@@ -807,7 +868,7 @@ namespace
 			const char* why=!owned?"no_vehicle":!ApiPresentation()?"no_presentation":!ApiPlayer(&pl)?"no_player":nullptr;
 			if(!why){
 				const bool birth=g_birthProof.vehicle==vehicleId&&GetTickCount64()-g_birthProof.at<=ProofLimitMs(ApiPresentation());
-				if(!birth&&window!=FvoBirthWindow::FactoryConcealed&&
+				if(!birth&&window!=FvoBirthWindow::FactoryConcealed&&window!=FvoBirthWindow::EmptyCar&&
                    ApiPresentation()<2&&ApiExposure(x,y,z)!=2)why="exposed";
 			}
 			if(why){logger::Write("OBS system=create.driver vehicle=%08X event=refused stage=request reason=%s base=%08X",vehicleId,why,baseId);NoteBirthRefusal(request,"driver_request",why);return {};}
@@ -842,12 +903,21 @@ namespace
                     return 0;
                 }
                 const auto live=At<game::Vec3>(vehicle,off::kRefPosition);
+                // Rail-first (2026-12-24): a driver for a car already on the road is made where the car is now; the car keeps moving.
+                const bool follows=window==FvoBirthWindow::EmptyCar;
+                const double sx=follows?live.x:x,sy=follows?live.y:y,sz=follows?live.z:z;
                 if(!std::isfinite(live.x)||!std::isfinite(live.y)||!std::isfinite(live.z)||
-                    std::hypot(live.x-x,live.y-y)>2.0||std::abs(live.z-z)>8.0){
+                    std::hypot(live.x-sx,live.y-sy)>2.0||std::abs(live.z-sz)>8.0){
                     logger::Write("OBS system=create.driver vehicle=%08X event=refused stage=service reason=chassis_left_requested_seat_position",vehicleId);
                     return 0;
                 }
-                return CreateSeatedActor("traffic_driver",baseId,vehicle,cell,ws,x,y,z,heading,!adoption);
+                // Simple traffic E4: the driver is made in the vehicle spot's cell, as the vehicle was.
+                const uptr spotCell=loadedarea::CellAt(float(sx),float(sy),ws);
+                if(!spotCell){
+                    logger::Write("OBS system=create.driver vehicle=%08X event=refused stage=service reason=no_cell_at_spot",vehicleId);
+                    NoteBirthRefusal(request,"driver_service","no_cell_at_spot");return 0;
+                }
+                return CreateSeatedActor("traffic_driver",baseId,vehicle,spotCell,ws,sx,sy,sz,heading,!adoption);
 			};
 		},state);
 		if(!result)return 0;
@@ -872,11 +942,16 @@ namespace
 	std::map<unsigned, unsigned> g_guardOthers;  // seat-linked run-time drivers no registry knows (driver -> vehicle), refreshed by the guard
 	std::map<unsigned, float> g_guardHidden;     // drivers the guard has shrunk, with the scale to give back
 	std::map<unsigned, unsigned> g_madeDrivers;  // driver -> vehicle, for every pair the addon made or reused since the load
-    void RememberFactoryDriver(unsigned driver,unsigned vehicle){g_madeDrivers[driver]=vehicle;}
+    void RememberFactoryDriver(unsigned driver,unsigned vehicle){g_madeDrivers[driver]=vehicle; loadedarea::PreCullDriver(driver);}
+    unsigned MadeDriverOf(unsigned vehicle){for(const auto& [driver,v]:g_madeDrivers)if(v==vehicle)return driver;return 0;}  // E2: a car is seen through its driver
 	unsigned g_lastMadeVehicle = 0;
 	std::set<unsigned> g_madeVehicles;  // every vehicle the addon made or reused since the load
     std::set<unsigned> g_adoptionDrivers; // transient drivers live only for the runtime claim
-	void RememberDriver(unsigned id) { g_madeDrivers[id] = g_lastMadeVehicle; }
+	void RememberDriver(unsigned id) { g_madeDrivers[id] = g_lastMadeVehicle; loadedarea::PreCullDriver(id); }
+	// Ghost shield coverage (2026-11-25): every run-time (0xFF) driver seen seat-linked to a run-time traffic vehicle, whether or not a
+	// registry made it (legacy save drivers, scripted/supply/patrol pilots). Sticky until the actor stops resolving or the player takes
+	// the vehicle, so a driver the game unseats stays covered. loadedarea::Tick runs the shield on these every frame.
+	std::map<unsigned, unsigned> g_linkedTraffic;  // driver -> vehicle
 	std::map<unsigned,int> g_unpersisted; // id -> actor; as desired visibility, survives a full table or a job's cancel: a reference that never turns persistent can never be deleted
 	void QueuePersist(unsigned id,int actor)
 	{
@@ -909,14 +984,21 @@ namespace
 	}
 	std::map<unsigned,int> g_visibility; // desired state survives a full service queue
 	std::map<unsigned,TrafficAuthority> g_retireAuthority;
-	std::map<unsigned,bool> g_retireCamera; // retire-only queued visibility checks; value identifies the driver half
+	// C4 (2026-12-19): the other half of a retiring pair (vehicle <-> driver). Both halves are hidden in one job, or neither.
+	std::map<unsigned,unsigned> g_retirePartner;
+	void ForgetPartner(unsigned id){
+		const auto it=g_retirePartner.find(id);if(it==g_retirePartner.end())return;
+		const unsigned other=it->second;g_retirePartner.erase(it);
+		const auto back=g_retirePartner.find(other);if(back!=g_retirePartner.end()&&back->second==id)g_retirePartner.erase(back);
+	}
+	std::set<unsigned> g_retireSight; // retiring ids whose hide waits while the engine sees the driver (E2); the add-on leaves deep_below_terrain out
 	// Behind the loading screen kDisableReference only lists the reference (FUN_140C10660); the list is applied by
 	// FUN_140C109C0, called only from the full step's job FUN_1417CA1E0, so the hide lands as the screen closes. Applying
 	// it behind the screen (vt+0x7E8) hung the game in both save loads of 2026-10-31 19:28 and 19:37: main spun in
 	// FUN_142404230 under FUN_1418C1AD0 while the background jobs were still loading. g_coverHides times each landing.
 	std::mutex g_coverHideLock;
 	std::map<unsigned,ULONGLONG> g_coverHides;
-	void QueueVisibility(unsigned id,int on)
+	void QueueVisibility(unsigned id,int on,int checkedScreen,ULONGLONG checkedAt)
 	{
 		const auto retiring=g_retireAuthority.find(id);
         const bool retirePair=retiring!=g_retireAuthority.end();
@@ -936,6 +1018,17 @@ namespace
                         logger::Write("OBS system=traffic.visibility vehicle=%08X event=refused reason=traffic_authority_revoked",id);
                         return 0;
                     }
+                    if(retirePair){
+                        // The worker consumes only atomic mod state. If cover has gone or a
+                        // live forecast expired, leave the desired state for ServiceVisibility.
+                        const bool panel=trafficarrival::panel.load();
+                        const int current=spawnrule::Presentation(trafficarrival::Covered(),g_worldActions.load(),panel,false);
+                        const auto age=GetTickCount64()-checkedAt;
+                        if(!spawnrule::RetirementCurrent(checkedScreen,current,panel,playclock::Running(),age)){
+                            logger::Observe("traffic.visibility",id,8,"event=hide_deferred from=%d screen=%d age_ms=%llu",checkedScreen,current,age);
+                            return 0;
+                        }
+                    }
                     EngineFn<void(*)(uptr,char)>(addr::kDisableReference)(r,0);
 					if(lifecycle::InCover()){
 						std::lock_guard lock(g_coverHideLock);
@@ -946,13 +1039,56 @@ namespace
 			};
 		});
 	}
+	// C4: hide both halves of a retiring pair in one service call after one currency check. If the cover or the forecast no longer
+	// holds, neither is hidden (left for ServiceVisibility). A half already gone or hidden is simply skipped.
+	void QueueVisibilityPair(unsigned a,unsigned b,int checkedScreen,ULONGLONG checkedAt)
+	{
+		const auto ia=g_retireAuthority.find(a),ib=g_retireAuthority.find(b);
+		if(ia==g_retireAuthority.end()||ib==g_retireAuthority.end())return;
+		const auto authA=ia->second,authB=ib->second;
+		if(!TrafficAuthorityCurrent(authA)||!TrafficAuthorityCurrent(authB))return;
+		const uptr ra=TrafficRef(a),rb=TrafficRef(b);
+		if(!ra)return;
+		lifecycle::Post(MutationKey("disable",a),a,[=]()->lifecycle::Work {
+			const auto ownedA=lifecycle::Keep(ra,a);if(!ownedA)return {};
+			const auto ownedB=rb?lifecycle::Keep(rb,b):decltype(ownedA){};
+			return [=]()->std::uint64_t {
+				if(!lifecycle::InService())return 0;
+				if(!TrafficAuthorityCurrent(authA)||!TrafficAuthorityCurrent(authB)){
+					logger::Write("OBS system=traffic.visibility vehicle=%08X event=refused reason=traffic_authority_revoked pair=%08X",a,b);
+					return 0;
+				}
+				const bool panel=trafficarrival::panel.load();
+				const int current=spawnrule::Presentation(trafficarrival::Covered(),g_worldActions.load(),panel,false);
+				const auto age=GetTickCount64()-checkedAt;
+				if(!spawnrule::RetirementCurrent(checkedScreen,current,panel,playclock::Running(),age)){
+					logger::Observe("traffic.visibility",a,8,"event=hide_deferred pair=%08X from=%d screen=%d age_ms=%llu",b,checkedScreen,current,age);
+					return 0;
+				}
+				int hidden=0;
+				for(const uptr r:{reinterpret_cast<uptr>(ownedA.get()),ownedB?reinterpret_cast<uptr>(ownedB.get()):uptr(0)}){
+					if(!r)continue;
+					const unsigned flags=At<unsigned>(r,kFormFlags);
+					if((flags&kDeletedFlag)||(flags&kDisabledFlag))continue;
+					EngineFn<void(*)(uptr,char)>(addr::kDisableReference)(r,0);++hidden;
+				}
+				if(lifecycle::InCover()){
+					std::lock_guard lock(g_coverHideLock);
+					for(const unsigned id:{a,b})if(id&&g_coverHides.emplace(id,GetTickCount64()).second)
+						logger::Write("OBS system=traffic.visibility vehicle=%08X event=listed_under_cover",id);
+				}
+				logger::Write("OBS system=traffic.visibility vehicle=%08X event=pair_hidden pair=%08X hidden=%d",a,b,hidden);
+				return 1;
+			};
+		});
+	}
 	// Records the wanted state only; ServiceVisibility sends it, paced (15:32 run: the old-save sweep sent 110 hides at once
 	// and filled the 64-entry table, leaving no room for a single birth).
 	void ApiShow(unsigned id,int on){if(id){if(!on){
             const auto retiring=g_retireAuthority.find(id);
             if(!TrafficAuthorityCurrent(retiring==g_retireAuthority.end()?CaptureTrafficAuthority(id):retiring->second))return;
             if(retiring==g_retireAuthority.end())vehiclediag::DropBirthHold(id);
-        }else {g_retireCamera.erase(id);g_retireAuthority.erase(id);}g_visibility[id]=on?1:0;}}
+        }else {g_retireSight.erase(id);g_retireAuthority.erase(id);ForgetPartner(id);}g_visibility[id]=on?1:0;}}
 	constexpr std::size_t kStateInFlight=24; // visibility + persistence requests outstanding at once; the rest of the table stays free for births
 	// A pair marked persistent can lose the flag later (2026-10-31 19:38 run: FF014928 was persistent at 19:39:44, flags 0x80A at its delete; its driver's lookup had
 	// failed by 19:39:52 and that id came back as another actor). Without it the game frees the reference. Checked once a second, put back by the same request.
@@ -979,7 +1115,12 @@ namespace
 		const int room=busy>=kStateInFlight?0:int(std::min<std::size_t>(16,kStateInFlight-busy));
 		for(auto it=g_visibility.begin();it!=g_visibility.end();){
 			const unsigned id=it->first;const auto ref=TrafficRef(id);
-			if(!ref||(At<unsigned>(ref,kFormFlags)&kDeletedFlag)){g_retireCamera.erase(id);it=g_visibility.erase(it);continue;}
+			if(!ref||(At<unsigned>(ref,kFormFlags)&kDeletedFlag)){
+                // A temporarily unloaded half may return. The identity-checked
+                // retirement retry still needs its sight check.
+                if(ref||!g_retireAuthority.count(id))g_retireSight.erase(id);
+                it=g_visibility.erase(it);continue;
+            }
 			const bool pending=lifecycle::Pending(id,"enable")||lifecycle::Pending(id,"disable");
 			const bool enabled=(At<unsigned>(ref,kFormFlags)&kDisabledFlag)==0;
 			const int screen=ApiPresentation();
@@ -996,11 +1137,12 @@ namespace
 			}
             const auto retiring=g_retireAuthority.find(id);
             if(!it->second&&retiring!=g_retireAuthority.end()&&!TrafficAuthorityCurrent(retiring->second)){
-                g_retireCamera.erase(id);it=g_visibility.erase(it);continue;
+                g_retireSight.erase(id);it=g_visibility.erase(it);continue;
             }
 			if(!pending&&enabled==bool(it->second)){
                 if(!enabled&&retiring!=g_retireAuthority.end())vehiclediag::DropBirthHold(id);
-                g_retireCamera.erase(id);it=g_visibility.erase(it);continue;
+                if(retiring==g_retireAuthority.end())g_retireSight.erase(id);
+                it=g_visibility.erase(it);continue;
             }
 			if(!pending&&submitted<room){
 				bool send=true;
@@ -1012,30 +1154,49 @@ namespace
 					if(asked&&askedNow-asked<2000){++it;continue;}
 				}
 				if(hideAskedAt.size()>512)hideAskedAt.clear();
+				unsigned partner=0;
 				if(!it->second&&enabled){
+					// C4: a retiring pair goes together. Wait while the other half's pair job runs, while it is not wanted hidden yet,
+					// or while the camera holds it; a half already gone or hidden (a half-retired pair from an older build) is not waited for.
+					if(const auto pi=g_retirePartner.find(id);pi!=g_retirePartner.end()){
+						partner=pi->second;
+						const uptr pr=TrafficRef(partner);
+						const unsigned pf=pr?At<unsigned>(pr,kFormFlags):0u;
+						const bool done=!pr||(pf&kDeletedFlag)||(pf&kDisabledFlag)||!g_retireAuthority.count(partner)||!g_retireAuthority.count(id);
+						const auto want=g_visibility.find(partner);
+						const bool wanted=want!=g_visibility.end()&&want->second==0;
+						const bool inFlight=lifecycle::Pending(partner,"disable")||lifecycle::Pending(partner,"enable");
+						const auto decision=pairlease::DecidePairHide(true,done,wanted,inFlight);
+						if(decision==pairlease::PairHide::Wait){
+							logger::Observe("traffic.visibility",id,9,"event=pair_wait pair=%08X wanted=%d in_flight=%d",partner,int(wanted),int(inFlight));
+							++it;continue;
+						}
+						if(decision==pairlease::PairHide::Single)partner=0;
+					}
 					const uptr loaded=At<uptr>(ref,off::kRefLoadedData);
 					const bool hasModel=loaded&&At<uptr>(loaded,off::kLoadedData3D);
-					if(hasModel&&screen==1){
-						const auto retire=g_retireCamera.find(id);
-						if(retire!=g_retireCamera.end()){
-							FvoTrafficRef pose{};
-							const auto evidence=ApiRef(id,&pose)?vehiclekeep::TrafficCameraEvidence(id,pose.baseId,pose.x,pose.y,pose.z,retire->second):
-								cameravisibility::Evidence::Unknown;
-							if(const char* why=cameravisibility::HoldReason(evidence)){
-								logger::Observe("traffic.lookahead",id,unsigned(evidence),"event=hide_queue_held reason=%s",why);
-								++it;continue;
-							}
-						}
-					}
+                    if(retiring!=g_retireAuthority.end()&&screen!=1&&!spawnrule::ProvenCover(screen,trafficarrival::panel.load())){
+                        ++it;continue;
+                    }
+                    // Simple traffic step 2 (E2): a retiring pair is never hidden while the engine sees its driver (a seen driver = a seen car).
+                    // One check covers both halves (a vehicle id reads its made driver). Under cover the mask is not consulted.
+                    unsigned mask=0xFFu;
+                    const int driverSeen=retiring!=g_retireAuthority.end()&&screen==1&&g_retireSight.count(id)?DriverSeen(id,&mask):-1;
+                    if(driverSeen==1){
+                        logger::Observe("traffic.visibility",id,10,"event=hide_queue_held reason=driver_seen mask=%X pair=%08X",mask,partner);
+                        ++it;continue;
+                    }
 					FvoTrafficPlayer pl{};
 					const auto at=At<game::Vec3>(ref,off::kRefPosition);
 					const double distance=ApiPlayer(&pl)?std::hypot(at.x-pl.x,at.y-pl.y):0.0;  // player unknown: as near, never held back
 					send=trafficpair::MayHide(hasModel,distance,screen,hidePace,GetTickCount64());
 					if(!send)++paced;
 					// Could the player see it go? 1 in sight, 2 out of sight, 0 not known yet. Only worth the rays for a model close enough to make out.
-					else logger::Write("OBS system=traffic.visibility vehicle=%08X event=hide_sent model=%d distance=%.0f seen=%d screen=%d",id,hasModel,distance,hasModel&&distance<600?ApiExposure(at.x,at.y,at.z):2,screen);
+					else logger::Write("OBS system=traffic.visibility vehicle=%08X event=hide_sent model=%d distance=%.0f seen=%d screen=%d driver_seen=%d mask=%X retirement=%d",id,hasModel,distance,hasModel&&distance<600?ApiExposure(at.x,at.y,at.z):2,screen,driverSeen,mask,int(retiring!=g_retireAuthority.end()));
 				}
-				if(send){++submitted;if(!it->second&&enabled)hideAskedAt[id]=askedNow;QueueVisibility(id,it->second);}
+				if(send){++submitted;if(!it->second&&enabled)hideAskedAt[id]=askedNow;
+					if(partner&&!it->second&&enabled){hideAskedAt[partner]=askedNow;QueueVisibilityPair(id,partner,screen,askedNow);}  // C4: one job, one token
+					else QueueVisibility(id,it->second,screen,askedNow);}
 			}
 			++it;
 		}
@@ -1052,6 +1213,7 @@ namespace
 	}
     int QueueTrafficMove(unsigned id,double x,double y,double z,double heading,std::uint64_t birthHold)
     {
+		cartrack::Trace(id, __func__);
         // Poll BEFORE fresh preconditions: after a move the original position,
         // visibility and cell may have changed. Its acknowledgement still must
         // be consumed rather than mistaken for another new command.
@@ -1098,12 +1260,15 @@ namespace
                 float pos[]={float(x),float(y),float(z)},rot[]={0.0f,0.0f,float(heading)};
                 std::uint64_t handle=*reinterpret_cast<unsigned*>(game::Base()+addr::kInvalidHandle);
                 EngineFn<void(*)(uptr,std::uint64_t*,uptr,uptr,float*,float*)>(addr::kMoveReference)(ref,&handle,cell,world,pos,rot);
+                cartrack::Moved(id,"traffic_move");
+                logger::Write("OBS system=move.watch event=traffic_move reference=%08X to=%.1f,%.1f,%.1f",id,x,y,z);
                 return 1;
             };
         });
         return result?int(*result):0;
     }
     int ApiMoveTo(unsigned id,double x,double y,double z,double heading){
+		cartrack::Trace(id, __func__);
         return QueueTrafficMove(id,x,y,z,heading,0);
     }
 
@@ -1229,7 +1394,7 @@ namespace
         const int screen=ApiPresentation();
         if(!vehiclediag::BirthStageAvailable()||!screen||!ApiPlayer(&pl)||!std::isfinite(x)||!std::isfinite(y)||!std::isfinite(z)||!std::isfinite(heading))return 0;
         if(!trafficadmission::ValidOrigin(x,y))return 0;
-        if(screen<2&&!BirthHidden(base,x,y,z,pl.x,pl.y))return 0; // in play only where the player cannot see; covered spots wait
+        if(screen<2)return 0; // live creation is off: in play never (simple traffic step 2); covered spots wait
         if(screen==3&&!trafficarrival::seeded)return 0; // behind the loading screen: wait for the nav map's first pass
         environment::g_raysAnswered=screen<2;
         const auto site=environment::AirSite(base,x,y,z,heading);
@@ -1255,7 +1420,7 @@ namespace
         FvoTrafficPlayer pl{};const int screen=ApiPresentation();
         const char* no=!vehiclediag::BirthStageAvailable()?"staged_birth_unavailable":!screen?"no_presentation":!ApiPlayer(&pl)?"no_player":
             (!std::isfinite(x)||!std::isfinite(y)||!std::isfinite(z)||!std::isfinite(heading))?"invalid_pose":!trafficadmission::ValidOrigin(x,y)?"invalid_origin":
-            (requireConcealment&&screen<2&&!BirthHidden(base,x,y,z,pl.x,pl.y))?"exposed":nullptr;
+            (requireConcealment&&screen<2)?"in_play":nullptr;
         if(why)*why=no?no:"sited_by_spawn_flow";
         if(no){logger::Write("OBS system=create.vehicle vehicle=00000000 event=sited_proof ok=0 base=%08X pos=%.2f,%.2f,%.2f screen=%d reason=%s",base,x,y,z,screen,no);return 0;}
         *out={base,0,x,y,z,heading,GetTickCount64(),pl.world,true};
@@ -1276,7 +1441,7 @@ namespace
 	RetirementReport g_retirementReport=nullptr;
 	struct Watched { trafficpair::Seen seen = trafficpair::Seen::Seated; ULONGLONG since = 0; bool told = false, requested = false; };
 	std::map<unsigned, Watched> g_watched;
-	struct PairRecord { trafficpair::PairHealth health = trafficpair::PairHealth::Unproven; ULONGLONG notSeatedSince = 0; };
+	struct PairRecord { trafficpair::PairHealth health = trafficpair::PairHealth::Unproven; ULONGLONG notSeatedSince = 0, lastObservation = 0; unsigned driver = 0; };
 	std::map<unsigned, PairRecord> g_pairHealth;  // by vehicle id
 	bool g_healthLaunch = true;  // the first look after a load or a cover: the whole list is reported
 	std::vector<ULONGLONG> g_recoverTimes;  // the last repairs that worked, this session
@@ -1289,6 +1454,10 @@ namespace
 	void NotePairHealth(unsigned vehicle, unsigned driver, trafficpair::Seen seen, ULONGLONG now)
 	{
 		auto& r = g_pairHealth[vehicle];
+        if(r.driver!=driver){r={};r.driver=driver;}
+        // WatchDrivers normally samples every 2 s. An unobserved interval cannot prove a fault.
+        if(!r.lastObservation||now<r.lastObservation||now-r.lastObservation>3500)r.notSeatedSince=0;
+        r.lastObservation=now;
 		const bool seated = seen == trafficpair::Seen::Seated || seen == trafficpair::Seen::Out;
 		if (seated && r.notSeatedSince) {
 			if (g_recoverTimes.size() >= 32) g_recoverTimes.erase(g_recoverTimes.begin());
@@ -1317,6 +1486,7 @@ namespace
         unsigned base, driver;
         FvoAdoptionOwner owner;
         std::uint64_t serial;
+        bool cruise=false, wasPlayers=false;  // your car, taken while on Cruise: the claim ends with Cruise
     };
     std::map<unsigned,Adoption> g_adoptions;
     std::uint64_t g_adoptionSerial=0;
@@ -1324,10 +1494,20 @@ namespace
     bool LivePlayerUses(unsigned vehicle) {
         return vehicleflight::PlayerDriving(vehicle)||ApiVehicleOf(0x14)==vehicle;
     }
+    // Your car is the one exception to traffic taking a car, except while it is on Cruise (double T).
+    bool PlayerHolds(unsigned vehicle) {
+        return LivePlayerUses(vehicle)&&!(vehicleflight::Cruising()&&vehicleflight::PlayerDriving(vehicle));
+    }
     bool ReadAdoption(unsigned vehicle,Adoption& lease) {
         std::lock_guard lock(g_tookLock);
         const auto it=g_adoptions.find(vehicle);
         if(it==g_adoptions.end())return false;
+        if(it->second.cruise&&!vehicleflight::Cruising()) {  // Cruise is off: the car is yours again
+            if(it->second.wasPlayers)g_playerTook.insert(vehicle);
+            g_adoptions.erase(it);
+            ++handoff::wheelGeneration;
+            return false;
+        }
         lease=it->second;
         return true;
     }
@@ -1351,6 +1531,7 @@ namespace
         if(const auto it=g_adoptions.find(vehicle);it!=g_adoptions.end()&&it->second.serial==serial)it->second.driver=driver;
         g_madeDrivers[driver]=vehicle;
         g_adoptionDrivers.insert(driver);
+        loadedarea::PreCullDriver(driver);
     }
     TrafficAuthority CaptureTrafficAuthority(unsigned chassis){
         std::lock_guard lk(g_tookLock);return {chassis,g_trafficEpoch};
@@ -1504,8 +1685,8 @@ namespace
 	}
 	void ForgetTrafficId(unsigned id){
         {std::lock_guard lock(g_uncollectedChassisLock);g_uncollectedChassis.erase(id);}
-        g_retireAuthority.erase(id);
-		g_madeDrivers.erase(id);g_madeVehicles.erase(id);g_pairHealth.erase(id);g_watched.erase(id);g_guardOthers.erase(id);g_guardHidden.erase(id);
+        g_retireAuthority.erase(id);g_retireSight.erase(id);
+		g_madeDrivers.erase(id);g_madeVehicles.erase(id);g_pairHealth.erase(id);g_watched.erase(id);g_guardOthers.erase(id);g_guardHidden.erase(id);g_linkedTraffic.erase(id);
         g_adoptionDrivers.erase(id);
 		if(g_lastMadeVehicle==id)g_lastMadeVehicle=0;
 	}
@@ -1514,7 +1695,6 @@ namespace
         const auto retiring=g_retireAuthority.find(id);
         const auto authority=retiring==g_retireAuthority.end()?CaptureTrafficAuthority(id):retiring->second;
         if(!TrafficAuthorityCurrent(authority))return 0;
-		constexpr bool on = true;  // deleting retired pairs: always (2026-11-05 settings strip; was [traffic] deletePairs)
 		const uptr r = TrafficRef(id);
 		if(!r){lifecycle::Forget(MutationKey("delete",id));ForgetTrafficId(id);return 1;}
 		if(At<unsigned>(r,kFormFlags)&kDeletedFlag){
@@ -1522,7 +1702,7 @@ namespace
 			if(loaded&&At<uptr>(loaded,off::kLoadedData3D))return 0;
 			lifecycle::Forget(MutationKey("delete",id));ForgetTrafficId(id);return 1;
 		}
-		if(!on||(id>>24)!=0xFF)return 0;
+		if((id>>24)!=0xFF)return 0;  // deleting retired pairs: always (2026-11-05 settings strip; was [traffic] deletePairs)
 		// Only the persistent branch of the game's Delete is done here (NativeDelete). A hidden reference that lost the flag gets it back; the next try deletes it.
 		if((At<unsigned>(r,kFormFlags)&kDisabledFlag)&&!(At<unsigned>(r,kFormFlags)&kPersistentFlag)&&!lifecycle::Pending(id,"delete")){
 			logger::Write("OBS system=traffic.delete vehicle=%08X event=persist_first flags=%08X",id,At<unsigned>(r,kFormFlags));
@@ -1613,8 +1793,24 @@ namespace
 			const int sit = ApiSitState(id);
 			if (!linked && sit == 0) vehiclelifecycle::OnDriverUnseated(id);
 			const auto seen = trafficpair::JudgeShown(linked != 0, vehicle3D, distance, sit, std::isfinite(above) && above > 4);
+			// Immediately pre-cull any linked/saved traffic driver that is not cleanly seated in a loaded vehicle
+			// (catches legacy/orphaned save drivers even before they are adopted into g_madeDrivers).
+			if (seen != trafficpair::Seen::Seated) {
+				loadedarea::PreCullDriver(id);
+				if (made == g_madeDrivers.end() && (id >> 24) == 0xFF) g_madeDrivers[id] = vehicle;
+			}
 			++counts[int(seen)];
-			if (made != g_madeDrivers.end() && vehicle) NotePairHealth(vehicle, id, seen, now);
+			if (made != g_madeDrivers.end() && vehicle) {
+                // Past the reach where the game loads models, a car without one (ALONE) or a driver not sitting proves nothing.
+                const double fromPlayer=std::hypot(v.x-pl.x,v.y-pl.y);
+                if ((seen==trafficpair::Seen::Seating && made->second==linked &&
+                     !trafficpair::SeatObservable(linked!=0,distance,fromPlayer)) ||
+                    (fromPlayer>180.0 && (seen==trafficpair::Seen::Alone || seen==trafficpair::Seen::Seating))) {
+                    auto& watch=g_pairHealth[vehicle];
+                    watch.notSeatedSince=watch.lastObservation=0;
+                    if(watch.health==trafficpair::PairHealth::Recovering)watch.health=trafficpair::PairHealth::Unproven;
+                } else NotePairHealth(vehicle,id,seen,now);
+            }
 			auto& w = g_watched[id];
 			if (!w.since || w.seen != seen) { w = Watched{ seen, now, false }; }
 			const ULONGLONG lasted = now - w.since, reportAfter = trafficpair::SeenReportMs(seen);
@@ -1671,6 +1867,7 @@ namespace
 // Core's own calls, forwarded to the addon (trafficpool.h keeps its interface for main_vehicle and the map editor).
 namespace trafficpool
 {
+    void RefreshLinkedTraffic();  // ghost shield coverage scan, defined after MadeDrivers
     void WorldActionsAllowed(bool allowed){g_worldActions.store(allowed);}
     void ArrivalChecks(int& rayChecked,int& mapOnly,bool reset){
         rayChecked=g_arrivalRayChecked.load();mapOnly=g_arrivalMapOnly.load();
@@ -1679,18 +1876,89 @@ namespace trafficpool
 	void Tick() {
 		if (const unsigned own = vehicleflight::OwnRoverId()) { std::lock_guard lk(g_tookLock); g_playerTook.insert(own); }
 		// KO-1: the player in the driver's seat of a vehicle traffic made (not riding as a passenger) has taken it.
-		if (const unsigned in = ApiVehicleOf(0x14); in && (g_madeVehicles.count(in)||FactoryStockId(in)||HasAdoption(in)) && passenger::RidingVehicle() != in) NoteTaken(in, "player_in_the_driver_seat");
+		// PT-1 (2026-12-17, run 26460 16:22:09): right after a load the passenger state is not restored yet, so a player riding as a passenger
+		// was taken for the driver and traffic let go of the car (parked 18 min). Its own traffic driver sitting in it means the player is not
+		// in the driver's seat: one seat, one occupant.
+		if (const unsigned in = ApiVehicleOf(0x14); in && (g_madeVehicles.count(in)||FactoryStockId(in)||HasAdoption(in)) && passenger::RidingVehicle() != in) {
+			unsigned seated = 0;
+			for (const auto& [driver, vehicle] : g_madeDrivers)
+				if (vehicle == in && driver != 0x14 && ApiVehicleOf(driver) == in && ApiSitState(driver) == 3) { seated = driver; break; }
+			if (!seated) NoteTaken(in, "player_in_the_driver_seat");
+			else { static unsigned told = 0; if (told != in) { told = in; logger::Write("OBS system=traffic.taken vehicle=%08X event=passenger_kept driver=%08X reason=traffic_driver_sits_in_it", in, seated); } }
+		}
 		if (g_attached.load() && g_hooks.tick) {
 #ifndef FVO_RELEASE
             if(ApiPresentation()==1){FactoryCamera camera;RememberFactoryCamera(camera);}
 #endif
-            {costparts::Scope c(costparts::PoolLook);vehiclekeep::UpdateTrafficLook();}
             {costparts::Scope c(costparts::PoolAddon);g_hooks.tick();}
             {costparts::Scope c(costparts::PoolWatch);WatchDrivers();}
         }
+        {costparts::Scope c(costparts::PoolWatch);RefreshLinkedTraffic();}
 		{costparts::Scope c(costparts::PoolVisibility);ServiceVisibility();}
 	}
 	bool MadeVehicle(std::uint32_t id) { return g_madeVehicles.count(id) != 0; }
+	bool IsMadeDriver(std::uint32_t driverId) { return driverId && g_madeDrivers.count(driverId) != 0; }
+	int MadeDrivers(std::uint32_t* vehicles, std::uint32_t* drivers, int max)
+	{
+		if (!vehicles || !drivers || max <= 0) return 0;
+		int n = 0;
+		for (const auto& kv : g_madeDrivers) {
+			if (n >= max) break;
+			if (!kv.first || !kv.second) continue;
+			drivers[n] = kv.first;
+			vehicles[n] = kv.second;
+			++n;
+		}
+		return n;
+	}
+	bool TrafficVehicle(std::uint32_t vehicleId)
+	{
+		if (!vehicleId || (vehicleId >> 24) != 0xFF) return false;
+		if (vehicleId == vehicleflight::OwnRoverId() || ApiPlayerTook(vehicleId) || realvehicles::PlayersOrOwn(vehicleId)) return false;
+		return true;
+	}
+	bool IsLinkedTrafficDriver(std::uint32_t driverId) { return driverId && g_linkedTraffic.count(driverId) != 0; }
+	void NoteLinkedTrafficDriver(std::uint32_t driverId, std::uint32_t vehicleId)
+	{
+		if (!driverId || driverId == 0x14u || (driverId >> 24) != 0xFF || !TrafficVehicle(vehicleId)) return;
+		if (g_linkedTraffic.insert_or_assign(driverId, vehicleId).second) loadedarea::PreCullDriver(driverId);  // first seen: hidden before a frame can show it
+	}
+	int LinkedTrafficDrivers(std::uint32_t* vehicles, std::uint32_t* drivers, int max)
+	{
+		if (!vehicles || !drivers || max <= 0) return 0;
+		int n = 0;
+		for (const auto& kv : g_linkedTraffic) {
+			if (n >= max) break;
+			drivers[n] = kv.first; vehicles[n] = kv.second; ++n;
+		}
+		return n;
+	}
+	// 4 Hz cell scan (WatchDrivers' own scan is 0.5 Hz and stops under a cover): adds newly seat-linked drivers, keeps the
+	// vehicle each one was last seen in, and drops drivers that no longer resolve or whose vehicle the player took (those get
+	// their culled nodes back so a pulled-out NPC is not left invisible).
+	void RefreshLinkedTraffic()
+	{
+		static ULONGLONG at = 0;
+		const ULONGLONG now = GetTickCount64();
+		if (now - at < 250) return;
+		at = now;
+		if (!g_worldActions.load()) return;
+		unsigned found[fvolimits::kVehicles]{};
+		const int n = LinkedActorsInCells(found, fvolimits::kVehicles);
+		for (int i = 0; i < n; ++i) NoteLinkedTrafficDriver(found[i], ApiVehicleOf(found[i]));
+		for (auto it = g_linkedTraffic.begin(); it != g_linkedTraffic.end();) {
+			const unsigned id = it->first;
+			const unsigned seatedIn = ApiVehicleOf(id);
+			if (seatedIn && seatedIn != it->second && TrafficVehicle(seatedIn)) it->second = seatedIn;
+			FvoTrafficRef d{};
+			const bool gone = !ApiRef(id, &d) || !d.isActor || (!d.usable && !d.disabled);  // deleted
+			const bool taken = ApiPlayerTook(it->second) || realvehicles::PlayersOrOwn(it->second) || (seatedIn && !TrafficVehicle(seatedIn));
+			if (gone || taken) {
+				if (taken && !gone && !g_madeDrivers.count(id)) loadedarea::ReleaseCulledDriver(id);
+				it = g_linkedTraffic.erase(it);
+			} else ++it;
+		}
+	}
 #ifndef FVO_RELEASE
     std::optional<std::uint64_t> FastSeatBirth(unsigned vehicle, std::uint64_t trial,
         const trafficpair::SeatPose& offset, std::uint64_t requestedAt)
@@ -1738,7 +2006,7 @@ namespace trafficpool
 #ifndef FVO_RELEASE
         {std::lock_guard lock(g_factoryBirthLock);g_factorySite={};g_factoryCamera={};g_dynamicStock.clear();}
 #endif
-        {std::lock_guard lock(g_uncollectedChassisLock);g_uncollectedChassis.clear();}g_coverScanned=false;g_coverActorCount=0;realvehicles::ResetRoadInventory();g_visibility.clear();g_retireCamera.clear();g_retireAuthority.clear();{std::lock_guard lock(g_coverHideLock);g_coverHides.clear();}g_unpersisted.clear();g_birthProof={};g_guardOthers.clear();g_guardHidden.clear();trafficarrival::Reset();g_madeVehicles.clear();g_madeDrivers.clear();g_watched.clear();g_pairHealth.clear();g_recoverTimes.clear();{std::lock_guard lk(g_tookLock);g_adoptions.clear();++g_trafficEpoch;++handoff::wheelGeneration;}g_healthLaunch=true;g_lastMadeVehicle=0;g_watchLines=0;if (g_attached.load() && g_hooks.reset) g_hooks.reset();
+        {std::lock_guard lock(g_uncollectedChassisLock);g_uncollectedChassis.clear();}g_coverScanned=false;g_coverActorCount=0;realvehicles::ResetRoadInventory();g_visibility.clear();g_retireSight.clear();g_retireAuthority.clear();g_retirePartner.clear();{std::lock_guard lock(g_coverHideLock);g_coverHides.clear();}g_unpersisted.clear();g_birthProof={};g_guardOthers.clear();g_guardHidden.clear();g_linkedTraffic.clear();trafficarrival::Reset();g_madeVehicles.clear();g_madeDrivers.clear();g_watched.clear();g_pairHealth.clear();g_recoverTimes.clear();{std::lock_guard lk(g_tookLock);g_adoptions.clear();++g_trafficEpoch;++handoff::wheelGeneration;}g_healthLaunch=true;g_lastMadeVehicle=0;g_watchLines=0;if (g_attached.load() && g_hooks.reset) g_hooks.reset();
     }
 	void RushTick() { if (g_attached.load() && g_hooks.housekeeping) g_hooks.housekeeping();ServiceVisibility(); }
 	void Rush(const RushPlace* places, int count)
@@ -1748,9 +2016,11 @@ namespace trafficpool
 		g_hooks.rush(reinterpret_cast<const FvoRushPlace*>(places), count);
 	}
 	int PairHealth(unsigned vehicleId) { return ApiPairHealth(vehicleId); }
+	bool MoveVehicle(unsigned id, double x, double y, double z, double heading) { return ApiMoveTo(id, x, y, z, heading) != 0; }
 	bool WellHiddenFar(unsigned vehicleId, double distance) { FvoTrafficRef v{}; return ApiRef(vehicleId, &v) && distance >= ApiNoticeFar(v.baseId); }
 	bool PutBack(unsigned id, double x, double y, double z, std::uint64_t generation)
 	{
+		cartrack::Trace(id, __func__);
 		const uptr ref = Ref(id);
 		return generation&&ref&&QueueTrafficMove(id,x,y,z,At<game::Vec3>(ref,off::kRefRotation).z,generation)!=0;
 	}
@@ -1792,7 +2062,7 @@ namespace trafficpool
     }
     bool AdoptionPilotAllowed(unsigned vehicle,unsigned driver) {
         Adoption lease{};
-        if(!driver||!ReadAdoption(vehicle,lease)||lease.driver!=driver||LivePlayerUses(vehicle))return false;
+        if(!ReadAdoption(vehicle,lease)||PlayerHolds(vehicle)||(!lease.cruise&&driver&&lease.driver!=driver))return false;  // driver 0: the car runs on the rail with nobody in it
         const auto ref=VehicleRef(vehicle);
         return ref&&BaseIdOf(ref)==lease.base;
     }
@@ -1808,6 +2078,21 @@ namespace trafficpool
 		st.skipped = f.skipped; st.placed = f.placed; st.seated = f.seated; st.driving = f.driving;
 		return st;
 	}
+}
+
+// The measured road (the route survey's down rays) for the Traffic Addon's far cars: 1 and *z when a floor level lies within
+// `window` of zRef at (x, y). Optional export; an older addon never asks.
+extern "C" __declspec(dllexport) int FVO_RoadFloorV1(double x, double y, double zRef, double window, double* z)
+{
+    worldroad::Road road;
+    if (!z || !worldroad::At(x, y, zRef, window, road)) return 0;
+    *z = road.z; return 1;
+}
+
+// The game's height map at (x, y): the last floor source for the Traffic Addon. Optional export.
+extern "C" __declspec(dllexport) int FVO_HeightMapV1(double x, double y, double* z)
+{
+    return z && cellbake::Ground(x, y, *z) ? 1 : 0;
 }
 
 extern "C" __declspec(dllexport) const FvoTrafficApi* FVO_TrafficApi(int version, const FvoTrafficHooks* hooks)
@@ -1869,13 +2154,40 @@ extern "C" __declspec(dllexport) int FVO_TrafficAdoptionClaimV1(unsigned vehicle
     const int screen=ApiPresentation();
     FvoAdoptionOwner owner{};
     if(!FVO_TrafficAdoptionFactsV1(vehicle,base,&owner)||
-       !trafficadoption::MayClaim(owner,screen==3,screen==3||(screen==2&&trafficarrival::panel.load()),
+       !trafficadoption::MayClaim(owner,screen==3,screen==3||(screen==2&&trafficarrival::panel.load())||(screen==1&&playclock::Running()),
                                   npcvehicles::VehicleDriverId(vehicle)!=0))return 0;
     std::lock_guard lock(g_tookLock);
     if(const auto it=g_adoptions.find(vehicle);it!=g_adoptions.end())return it->second.base==base;
     if(g_playerTook.count(vehicle)&&owner!=FvoAdoptionOwner::PlayerSavedAuto)return 0;
     g_adoptions.emplace(vehicle,Adoption{base,0,owner,++g_adoptionSerial});
     return 1;
+}
+// Traffic takes control of any vehicle it asks for (2026-12-24, the user: any vehicle it desires): parked or driven, in view or
+// not, FVO's or not, the player's saved ones too. The one refusal is your car, unless it is on Cruise (double T). Give it back with
+// FVO_TrafficAdoptionClaimV1(vehicle, base, 0). The automatic claim above is unchanged.
+namespace trafficpool { unsigned long long LastLoadingAt(){ return g_loadingSeenAt.load(); } }
+extern "C" __declspec(dllexport) int FVO_TrafficTakeV1(unsigned vehicle,unsigned base) {
+    FvoAdoptionOwner owner{};
+    if(!FVO_TrafficAdoptionFactsV1(vehicle,base,&owner)||PlayerHolds(vehicle))return 0;
+    const bool cruise=LivePlayerUses(vehicle);  // past PlayerHolds: it is on Cruise
+    const unsigned driver=cruise?0x14u:npcvehicles::VehicleDriverId(vehicle);
+    {
+        std::lock_guard lock(g_tookLock);
+        const bool wasPlayers=g_playerTook.erase(vehicle)!=0;
+        if(!cruise&&g_savedPlayerControl.vehicle==vehicle)g_savedPlayerControl={};
+        const auto it=g_adoptions.find(vehicle);
+        if(it!=g_adoptions.end()&&it->second.base==base){if(driver)it->second.driver=driver;}
+        else g_adoptions[vehicle]=Adoption{base,driver,owner,++g_adoptionSerial};
+        g_adoptions[vehicle].cruise=cruise;
+        g_adoptions[vehicle].wasPlayers=cruise&&wasPlayers;
+        ++handoff::wheelGeneration;
+    }
+    logger::Write("OBS system=traffic.adoption vehicle=%08X event=taken owner_before=%u driver=%08X",vehicle,unsigned(owner),driver);
+    return 1;
+}
+// Optional read-only mod state. No game lookup and no lifecycle mutation.
+extern "C" __declspec(dllexport) int FVO_TrafficBirthHeldV1(unsigned vehicle){
+    return vehicle ? int(vehiclediag::BirthHeld(vehicle)) : -1;
 }
 extern "C" __declspec(dllexport) int FVO_TrafficHandoffReleaseV1(unsigned vehicle,bool player){
     if(!vehicle)return 0;
@@ -1920,8 +2232,8 @@ extern "C" __declspec(dllexport) int FVO_TrafficFactoryLeaseV1(
 extern "C" __declspec(dllexport) void FVO_TrafficHandoffFactsV1(unsigned vehicle,unsigned driver,handoff::Facts* out){
     if(!out)return;
     *out={};
-    if(!vehicle||!driver||(ApiPlayerTook(vehicle)&&!trafficpool::AdoptionPilotAllowed(vehicle,driver)))return;
-    out->package=npcvehicles::TrafficPackageReady(vehicle,driver);
+    if(!vehicle||(ApiPlayerTook(vehicle)&&!trafficpool::AdoptionPilotAllowed(vehicle,driver)))return;
+    out->package=!driver||npcvehicles::TrafficPackageReady(vehicle,driver);  // no driver: no package to wait for
     if(!out->package)return;
     const auto physics=vehicleflight::HandoffPhysics(vehicle);
     out->bound=physics.bound;out->sampled=physics.bound;
@@ -1932,7 +2244,8 @@ extern "C" __declspec(dllexport) void FVO_TrafficRetirementShowV2(unsigned id,un
     const auto authority=CaptureTrafficAuthority(chassis?chassis:id);
     if(!TrafficAuthorityCurrent(authority))return;
     g_retireAuthority[id]=authority;
-    if(camera)g_retireCamera[id]=driver;else g_retireCamera.erase(id);
+    if(chassis&&chassis!=id){g_retirePartner[id]=chassis;g_retirePartner[chassis]=id;}  // C4: the driver's call names its vehicle
+    (void)driver;if(camera)g_retireSight.insert(id);else g_retireSight.erase(id);
     ApiShow(id,0);
 }
 #ifndef FVO_RELEASE
@@ -1963,13 +2276,26 @@ extern "C" __declspec(dllexport) int FVO_TrafficFactoryStockV1(FvoFactoryStockV1
     return count;
 }
 #endif
-// DW-2: would the core's own concealment test refuse a birth at this pose right now (the same BirthHidden the sited proof runs: blocked line of sight, or outside the camera's
-// 3-D cone and not about to look there, and at least kUnseenMinM from the player)? 1 = hidden (a birth is allowed), 0 = exposed (it would be refused as 'exposed'), -1 = cannot
-// say (no player, covered: the covered windows have their own rules). The add-on asks at the moment of a grant so it never grants what the core refuses. Read only; additive.
+// DW-2 (simple traffic step 2): births in play are closed, so this answers 0 in play and -1 under cover (the covered windows have their own rules).
+// Pair lifecycle B2 (2026-12-19): is a staging spot enclosed? Five rays DOWN from 60 m above (roof centre and the hull's four axis
+// corners): each must hit at least 1 m above the hull's roof, so solid ground or a deck covers the whole hull. Down-rays because a
+// ray cast up from inside the ground may pass through a one-sided surface. 1 enclosed, 0 not known yet (a ray pending), -1 open.
+// Pair lifecycle C1 (2026-12-19): how many times a car under its birth hold was found moved (pin + movement check in vehicleflight).
+extern "C" __declspec(dllexport) int FVO_TrafficHeldMovesV1(unsigned){ return 0; }  // adapter: the held-move watch is gone (simple traffic step 1)
+// Simple traffic step 1 (2026-12-19): far staging is gone. Adapter for older add-ons: -1 (open) = no staging spot here.
+extern "C" __declspec(dllexport) int FVO_TrafficStageSiteV1(unsigned,double,double,double){ return -1; }
+// K6: this core creates each traffic car in the cell at its own spot, so the add-on may fill slots past the loaded cells.
+extern "C" __declspec(dllexport) int FVO_TrafficBirthInSpotCellV1(){ return 1; }
+// Simple traffic step 2 (E2): is the pair's driver visible to the engine? id = the driver or its vehicle. 1 seen, 0 hidden, -1 unknown.
+extern "C" __declspec(dllexport) int FVO_TrafficDriverSeenV1(unsigned id){ return DriverSeen(id); }
+// Adapter for older add-ons (their camera veto before a removal): the E2 answer. Seen -> Visible (hold), otherwise Outside (no veto).
+extern "C" __declspec(dllexport) cameravisibility::Evidence FVO_TrafficCameraEvidenceV1(unsigned id,unsigned,double,double,double,bool){
+    return DriverSeen(id)==1?cameravisibility::Evidence::Visible:cameravisibility::Evidence::Outside;
+}
 extern "C" __declspec(dllexport) int FVO_TrafficBirthHiddenV1(unsigned base,double x,double y,double z){
     FvoTrafficPlayer pl{};
     if(!std::isfinite(x)||!std::isfinite(y)||!std::isfinite(z)||!ApiPlayer(&pl)||ApiPresentation()>=2)return -1;
-    return BirthHidden(base,x,y,z,pl.x,pl.y)?1:0;
+    (void)base;return 0;  // simple traffic step 2: no birth in play (live creation off), so never "hidden"
 }
 // DW-2: the core's reason for the last refusal of one birth ticket (grant + slot of the FvoTrafficBirthV1). 1 and *out filled, or 0 (none recorded: not refused, or an older ticket
 // pushed out of the 32-row ring). Read only; additive (an older add-on never calls it, an older core lacks it and the add-on says so).
@@ -2142,15 +2468,9 @@ extern "C" __declspec(dllexport) unsigned FVO_TrafficBirthRequestV2(const FvoTra
        (request->start&&(!proof||!roadclearance::Matches(*proof,*request))))return 0;
     return RequestVehicle(*request,state,proof?std::optional{*proof}:std::nullopt);
 }
-// Covered near-stage -> far-slot dispatch (2026-11-23): re-anchor BirthHold, arm StepDetour physics-thread COM+body shift,
-// grant Full LOD (persistent cell), and update ref + 3D + seated driver (no Bethesda MoveTo).
-extern "C" __declspec(dllexport) int FVO_TrafficDispatchFarV1(unsigned vehicle,unsigned driver,double x,double y,double z){
-    if(!vehicle||!std::isfinite(x)||!std::isfinite(y)||!std::isfinite(z))return 0;
-    vehiclediag::ReanchorBirth(vehicle,float(x),float(y),float(z));
-    vehicleflight::ArmFarDispatch(vehicle,driver,x,y,z);
-    vehiclekeep::HoldFullLodNow(vehicle);
-    return loadedarea::DispatchFar(vehicle,driver,float(x),float(y),float(z))?1:0;
-}
+// Simple traffic step 1 (2026-12-19): far dispatch is gone (cars are created at their own spot). Adapters for older add-ons: refused.
+extern "C" __declspec(dllexport) int FVO_TrafficDispatchFarV1(unsigned,unsigned,double,double,double){ return 0; }
+extern "C" __declspec(dllexport) int FVO_TrafficDispatchFarV2(unsigned,unsigned,double,double,double,unsigned){ return 0; }
 #ifndef FVO_RELEASE
 extern "C" __declspec(dllexport) FvoFactorySiteStatusV1 FVO_TrafficFactorySiteV1(
     unsigned base,const FvoRoadSiteV1* draft,FvoFactorySiteProofV1* out)

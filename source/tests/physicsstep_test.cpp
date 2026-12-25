@@ -20,6 +20,9 @@ int main() {
     double batched = 0;
     for (int i = 0; i < 4; ++i) batched += 12.0 * physicsstep::ModelSeconds(1.0f / 60.0f);
     check(std::fabs(batched - 0.8) < 1e-6, "four batched physics callbacks advance four simulation steps");
+    // Step result fix: the action manager drops an instance when the low 32 bits of the step result are 1 (its body is gone).
+    check(physicsstep::ActionRemoved(1) && !physicsstep::ActionRemoved(0) && !physicsstep::ActionRemoved(2), "result 1 marks the instance removed; 0 and 2 do not");
+    check(physicsstep::ActionRemoved(0x100000001ull) && !physicsstep::ActionRemoved(0x100000000ull), "only the low 32 bits count, as in FUN_1430879E0");
     std::printf("physicsstep: %d checks, %d failures\n", checks, failed);
     return failed ? 1 : 0;
 }

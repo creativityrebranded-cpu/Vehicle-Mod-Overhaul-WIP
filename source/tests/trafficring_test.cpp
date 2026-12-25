@@ -32,7 +32,6 @@ int main() {
         mono = true; prev = -1;
         for (int ms = 0; ms <= 8000; ms += 250) { const double t = ReachOf(25, ms).totalM; if (t < prev - 1e-9) mono = false; prev = t; }
         Check(mono, "reach: a longer unseen time never has a smaller reach (monotone in T_unseen)");
-        Check(std::fabs(ReachOf(0).RadiusOf(3) - ReachOf(0).totalM) < 1e-9 && ReachOf(0).RadiusOf(0) == 0 && ReachOf(0).RadiusOf(9) == ReachOf(0).totalM, "reach: ring k has radius k * x; ring 0 is the viewer's own position");
     }
     std::printf("%d checks, %d failed\n", checks, failed);
     return failed ? 1 : 0;

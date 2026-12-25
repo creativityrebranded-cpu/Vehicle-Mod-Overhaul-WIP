@@ -43,10 +43,10 @@ namespace features
 			id == Id::Witnesses || id == Id::NativeGround;
 	}
 	// Shown in the settings menu: Physical flight (it also drives AI pilots: PhysicalAi follows PhysicalVtol), Flight assist,
-	// Free roll, NPCs use vehicles, Everyday traffic, Show traffic routes. The detailed log stays a settings.ini line.
+	// Free roll, NPCs use vehicles, Everyday traffic. RouteMarkers stays off-menu so players never bake persistent lights into saves.
 	inline constexpr bool InMenu(Id id)
 	{
-		return Available(id) && !AlwaysOn(id) && id != Id::PhysicalAi && id != Id::DebugLog && id != Id::WallPass && id != Id::Radar && id != Id::ScriptMode;
+		return Available(id) && !AlwaysOn(id) && id != Id::PhysicalAi && id != Id::DebugLog && id != Id::WallPass && id != Id::Radar && id != Id::ScriptMode && id != Id::RouteMarkers;
 	}
 
 	struct Info

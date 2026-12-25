@@ -22,7 +22,6 @@ inline constexpr StandinBase kStandinBases[] = {
 // The exterior cells of the spots' worldspaces with their grid in the file: a loaded cell's own grid minus this one is how far
 // its worldspace was moved onto its planet (whole 100 m cells; cell_grids in the script).
 struct Cell { std::uint8_t file; std::uint32_t local; std::uint8_t worldFile; std::uint32_t worldLocal; std::int16_t gx, gy; };
-inline constexpr unsigned kCellCount = 7671;
 inline constexpr Cell kCells[] = {
     { 0, 0x000FC8, 0, 0x27E3BA, -3, 1 },
     { 0, 0x000FC9, 0, 0x27E3BA, -3, 2 },

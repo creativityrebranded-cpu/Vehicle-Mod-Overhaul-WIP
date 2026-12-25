@@ -14,6 +14,79 @@ int main(){
     }
     pads[std::size_t(Action::Boost)]=kLS;pads[std::size_t(Action::VerticalBoost)]=kY;
     pads[std::size_t(Action::DriverExit)]=kB;pads[std::size_t(Action::BoardPassenger)]=kA;pads[std::size_t(Action::PullDriver)]=kA;
+    {
+        check(keys[std::size_t(Action::NpcProfile)]==0x6F,"NPC profile default uses Numpad Divide");
+        for(int key:keys)check(key!=0x78,"no command takes quickload by default");
+        const auto custom=Parse("F9@foot");
+        check(custom.size()==1&&custom.front().vk==0x78,"explicit F9 remains available");
+        commandinput::PadRelease gate;
+        commandinput::Sample s;s.context=kCtxGround;s.driving=true;
+        s.pad=kLUp|kLS|kRT;s.axes.ly=1;s.axes.rt=1;
+        gate.Filter(s,true);
+        check(!s.pad&&!s.axes.ly&&!s.axes.rt,"reload suppresses prior analog and button input");
+        commandinput::Frame frame;frame.Update(map,keys,pads,s,0);
+        s.pad=kLUp|kLS|kRT;s.axes.ly=1;s.axes.rt=1;s.keys['V']=true;
+        gate.Filter(s,false);frame.Update(map,keys,pads,s,20);
+        check(frame.triggered[std::size_t(Action::HoverToggle)]&&!s.pad&&!s.axes.ly&&!s.axes.rt,"V works with held pad controls");
+        s.pad=kLDown|kB;s.axes.ly=-1;s.keys['V']=false;gate.Filter(s,false);
+        check(s.pad==(kLDown|kB)&&s.axes.ly==-1,"fresh pad input and reversed axis accepted");
+        s.pad=kLS;gate.Filter(s,false);
+        check(s.pad==kLS,"released toggle can be pressed again");
+        for(std::size_t i=0;i<commandinput::Count;++i){
+            std::string bad;
+            const auto lite=Parse(LiteSpec(Action(i)),&bad);
+            check(bad.empty(),"Lite binding syntax");
+            if(i==std::size_t(Action::HoverToggle))check(lite.size()==1&&lite.front().defaultKeyboard&&InCtx(lite.front(),kCtxGround)&&!InCtx(lite.front(),kCtxFoot),"Lite toggle only in vehicle");
+            if(i==std::size_t(Action::Gear))check(lite.size()==1&&!InCtx(lite.front(),kCtxGround)&&InCtx(lite.front(),kCtxHover),"Lite gear only while flying");
+            if(i==std::size_t(Action::Summon)||i==std::size_t(Action::NpcProfile)||i==std::size_t(Action::Cruise)||i==std::size_t(Action::HudEdit))check(lite.empty(),"Lite excludes auxiliary controls");
+        }
+    }
+    {
+        constexpr auto swap=std::size_t(Action::PassengerExit),gear=std::size_t(Action::Gear);
+        auto local=map;
+        for(auto context:{kCtxGround,kCtxHover,kCtxVtol}){
+            commandinput::Sample s;s.context=context;s.driving=true;s.passengerDriver=true;
+            commandinput::Frame f;
+            f.Update(local,keys,pads,s,0);
+            s.pad=kA;f.Update(local,keys,pads,s,50);s.pad=0;f.Update(local,keys,pads,s,120);
+            check(f.triggered[swap]&&!f.triggered[gear],"passenger pad tap returns control without a gear change");
+            s.pad=kA;f.Update(local,keys,pads,s,200);f.Update(local,keys,pads,s,800);
+            if(context!=kCtxGround)check(f.triggered[std::size_t(Action::LiftDown)],"passenger retains pad hold descent");
+            s.pad=0;f.Update(local,keys,pads,s,900);
+            check(!f.triggered[swap],"holding descent never returns control");
+            s.passengerDriver=false;f.Update(local,keys,pads,s,1000);
+            s.pad=kA;f.Update(local,keys,pads,s,1100);s.pad=0;f.Update(local,keys,pads,s,1180);
+            check(!f.triggered[swap]&&f.triggered[gear],"ordinary driver keeps pad gear");
+        }
+        local[swap]=Parse("P:tap@passenger, Pad:RB:tap@passenger");
+        for(auto context:{kCtxPassenger,kCtxGround,kCtxHover}){
+            commandinput::Sample s;s.context=context;s.driving=s.passengerDriver=context!=kCtxPassenger;
+            commandinput::Frame f;f.Update(local,keys,pads,s,0);
+            s.keys['G']=true;f.Update(local,keys,pads,s,50);s.keys['G']=false;f.Update(local,keys,pads,s,100);
+            check(!f.triggered[swap],"old G is inactive after a rebind");
+            s.keys['P']=true;f.Update(local,keys,pads,s,150);s.keys['P']=false;f.Update(local,keys,pads,s,200);
+            check(f.triggered[swap],"rebound keyboard toggles both ways");
+            s.pad=kRB;f.Update(local,keys,pads,s,300);
+            check(!f.triggered[std::size_t(Action::Boost)],"handback takes precedence over same-button boost");
+            s.pad=0;f.Update(local,keys,pads,s,380);const bool immediate=f.triggered[swap];
+            f.Update(local,keys,pads,s,700);
+            check(immediate||f.triggered[swap],"rebound controller toggles both ways");
+            s.keys['P']=true;f.Update(local,keys,pads,s,800);
+            s.allowed=false;s.keys['P']=false;f.Update(local,keys,pads,s,850);
+            s.allowed=true;f.Update(local,keys,pads,s,900);
+            check(!f.triggered[swap],"menu transition cancels a pending passenger tap");
+        }
+        commandinput::ExitWatch watch;
+        watch.Refused(1,'E',true,true,10);watch.Refused(1,'E',true,false,20);
+        check(!watch.Refused(1,'E',true,false,1519)&&watch.Refused(1,'E',true,false,1520)&&!watch.Refused(1,'E',true,false,4000),"native exit retry fires once after 1500 ms");
+        watch.Refused(1,'E',true,true,4010);watch.Refused(1,'E',true,false,4020);
+        check(!watch.Refused(2,'E',true,false,6000),"no exit retry across seats");
+        watch.Refused(2,'E',true,true,6010);watch.Refused(2,'E',true,false,6020);
+        check(!watch.Refused(2,'P',true,false,8000),"exit rebind cancels pending retry");
+        watch.Refused(2,'P',true,true,8010);watch.Refused(2,'P',true,false,8020);
+        watch.Refused(2,'P',false,false,8100);
+        check(!watch.Refused(2,'P',true,false,10000),"no exit retry after menu or focus loss");
+    }
     bool clean=true;
     for(std::size_t i=0;i<commandinput::Count;++i)for(std::size_t j=i+1;j<commandinput::Count;++j){
         if(!LayersOverlap(kDefs[i].layer,kDefs[j].layer))continue;

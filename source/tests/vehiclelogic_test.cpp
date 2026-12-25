@@ -161,7 +161,6 @@ int main(){
  targetAction=targeting.Update(true,true,10400);
  check(targetAction.tap&&targetAction.capture&&!targetAction.doubleTap,"a late second press after a frame gap delivers the first tap and starts a new one");
  using overrides::Mode;
- check(overrides::OnSummon(Mode::Cover)==Mode::Recall&&overrides::OnSummon(Mode::Guard)==Mode::Recall&&overrides::OnSummon(Mode::Recall)==Mode::Recall,"N always recalls and never toggles off");
  {const auto r=overrides::For(Mode::Recall);check(!r.pickFoe&&!r.fire&&!r.chase&&r.followPlayer,"recall drops the fight and holds fire");}
  {const auto r=overrides::For(Mode::Cover);check(r.pickFoe&&r.fire&&!r.chase&&r.followPlayer,"cover defends the player without chasing");}
  {const auto r=overrides::For(Mode::Guard);check(r.holdPoint&&!r.chase&&r.fire,"guard holds its point and defends from it");}

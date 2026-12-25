@@ -131,7 +131,7 @@ def verify(path, schema=None):
                     check(dict(ini['feature'])=={'section':feature['section'],'key':feature['key'],'value':str(int(enabled))},'Every on/off fragment identifies the exact runtime setting')
         check(counts==[3,2],'Gameplay choices grouped 3/2 (route beacons on the traffic pages)')
         beacon=next(f for f in features if f['id']=='RouteMarkers')
-        check(beacon['default'] and beacon['configurable'],'Route beacons on by default (the author\'s setting), chosen in the installer')
+        check((not beacon['default']) and beacon['configurable'],'Route beacons off by default (Hide recommended in installer)')
         routes_step,options_step,beacon_step=steps[3:]
         for step in (routes_step,options_step):
             check(step.find('visible/flagDependency').attrib=={'flag':'city_traffic','value':'Yes'},'Traffic pages need City Traffic')
@@ -151,7 +151,7 @@ def verify(path, schema=None):
             check(file.get('destination')==PROFILE+beacon['section']+'.'+beacon['key']+'.ini','Beacon choice writes the RouteMarkers switch')
             ini=configparser.ConfigParser();ini.read_string(archive.read(file.get('source')).decode('ascii'))
             check(ini['feature']['value']==str(int(enabled)),'Beacon show/hide values')
-            check(plugin.find('typeDescriptor/type').get('name')==('Recommended' if enabled else 'Optional'),'Show beacons recommended')
+            check(plugin.find('typeDescriptor/type').get('name')==('Recommended' if enabled==beacon['default'] else 'Optional'),'Hide beacons recommended by default')
         patterns=root.findall('conditionalFileInstalls/patterns/pattern')
         check(len(patterns)==2*len(ROUTES),'One conditional install per route and cold-start state')
         for key,label,_,files in ROUTES:

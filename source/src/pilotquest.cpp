@@ -262,28 +262,6 @@ namespace pilotquest
 		return ok;
 	}
 
-	bool AssignActivate(int slot, uptr npc, uptr vehicle)
-	{
-		if (slot < 0 || slot >= kSlots || !npc || !vehicle) return false;
-		if (!g_actQuest || !(At<std::uint8_t>(g_actQuest, 0x114) & 1)) {
-			logger::Write("Pilot quest: the Activate quest %s", g_actQuest ? "is not running" : "is not in the plugin (regenerate FVO_NPCPilots.esm)");
-			return false;
-		}
-		ClearIn(g_actQuest, PilotAlias(slot));
-		ClearIn(g_actQuest, VehicleAlias(slot));
-		const bool v = ForceIn(g_actQuest, VehicleAlias(slot), vehicle);
-		const bool p = ForceIn(g_actQuest, PilotAlias(slot), npc);
-		logger::Write("Pilot quest: ACTIVATE slot %d: vehicle alias %d <- %08X (%s), pilot alias %d <- %08X (%s)", slot, VehicleAlias(slot), At<std::uint32_t>(vehicle, off::kFormId), v ? "ok" : "FAULT",
-			PilotAlias(slot), At<std::uint32_t>(npc, off::kFormId), p ? "ok" : "FAULT");
-		if (!v || !p) return false;
-		__try {
-			Evaluate(npc);
-		}
-		__except (EXCEPTION_EXECUTE_HANDLER) {
-		}
-		return true;
-	}
-
 	void Release(int slot)
 	{
 		if (slot < 0 || slot >= kSlots || !g_quest) return;

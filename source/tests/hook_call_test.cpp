@@ -45,6 +45,31 @@ int main() {
     check(nativeCalls==3&&detourCalls==2&&std::fabs(out[2]+1)<1e-6&&out[5]==1,"active mode inserts roll after native matrix");
     check(out[3]==99&&out[7]==98&&out[11]==97,"patch preserves native output padding");
     check(!hook::RedirectCall(reinterpret_cast<std::uintptr_t>(code+4),code+32,reinterpret_cast<void*>(&Detour)),"already redirected site refuses a second install");
+
+    // Verify InstallOrChain chains cleanly over an existing FF 25 absolute jump (simulating another SFSE plugin).
+    {
+        using AddFn = int(*)(int);
+        static AddFn prevChain = nullptr;
+        static int firstModHits = 0, secondModHits = 0;
+        auto firstMod = [](int v) -> int { ++firstModHits; return v + 10; };
+        auto secondMod = [](int v) -> int { ++secondModHits; return prevChain(v) + 1; };
+        AddFn firstPtr = firstMod;
+        AddFn secondPtr = secondMod;
+        auto* stub = static_cast<unsigned char*>(VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+        const unsigned char dummyExpected[15] = { 0x90,0x90,0x90,0x90,0x90,0x90,0x90,0x90,0x90,0x90,0x90,0x90,0x90,0x90,0x90 };
+        const unsigned char absJmp[6] = { 0xFF,0x25,0,0,0,0 };
+        std::memcpy(stub, absJmp, 6);
+        const auto fp = reinterpret_cast<std::uintptr_t>(firstPtr);
+        std::memcpy(stub + 6, &fp, 8);
+        FlushInstructionCache(GetCurrentProcess(), stub, 14);
+        void* orig = nullptr;
+        check(hook::InstallOrChain(reinterpret_cast<std::uintptr_t>(stub), dummyExpected, sizeof dummyExpected, reinterpret_cast<void*>(secondPtr), &orig), "InstallOrChain chains over FF 25 jump");
+        prevChain = reinterpret_cast<AddFn>(orig);
+        const int res = reinterpret_cast<AddFn>(stub)(5);
+        check(res == 16 && firstModHits == 1 && secondModHits == 1, "chained FF 25 hook runs both detours in order");
+        VirtualFree(stub, 0, MEM_RELEASE);
+    }
+
     VirtualFree(code,0,MEM_RELEASE);
     std::printf("hook_call: %d checks, %d failures\n",checks,failed);return failed?1:0;
 }

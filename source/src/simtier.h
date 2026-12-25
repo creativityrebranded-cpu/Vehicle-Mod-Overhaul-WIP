@@ -125,8 +125,8 @@ struct FrameContext {
 
 	void Add(std::uint32_t id, std::uintptr_t ref, const float pos[3], const float vel[3], bool has3D, bool playerOwned) {
 		if (!id || count >= kMaxEntries) return;
-		// 3D distance so high-altitude flight above the city keeps distant cars below on zero-pop-in FarRail instead of full physics.
-		const double d = havePlayer ? std::hypot(double(pos[0]) - playerPos[0], double(pos[1]) - playerPos[1], double(pos[2]) - playerPos[2]) : 0.0;
+		// 2D horizontal distance so flying above New Atlantis keeps visible city cars below on continuous NearPhysical (no mid-air Rail flips).
+		const double d = havePlayer ? std::hypot(double(pos[0]) - playerPos[0], double(pos[1]) - playerPos[1]) : 0.0;
 		const auto prevIt = prevTier.find(id);
 		const Tier prev = prevIt != prevTier.end() ? prevIt->second : Tier::Unloaded;
 		const Tier next = playerOwned ? (has3D ? Tier::NearPhysical : Tier::Unloaded)
@@ -213,17 +213,9 @@ struct Governor {
 		gameplayReserveMs = clamped > gameplayReserveMs ? clamped : (gameplayReserveMs * 0.85 + clamped * 0.15);
 	}
 
-	void UpdateElapsed(double ms) {
-		elapsedMs = ms;
-	}
-
 	void EndFrame(double ms) {
 		elapsedMs = ms;
 		if (ms > totalBudgetMs) ++framesOverBudget;
-	}
-
-	double RemainingMs() const {
-		return std::max(0.0, totalBudgetMs - elapsedMs - gameplayReserveMs);
 	}
 
 	// Returns true if the background task may run this frame.
@@ -354,6 +346,10 @@ inline Result Enforce60Hz(const Barrier& b, double x, double y, double vx, doubl
 	const double tLen = std::hypot(b.tx, b.ty);
 	if (!(tLen > 0.1)) return out;
 	const double ux = b.tx / tLen, uy = b.ty / tLen;
+	// Guard against stale straight-tangent barriers on curved roads: once the car has moved > 4 m
+	// longitudinally past the tangent anchor, curvature invalidates the straight-line wall approximation.
+	const double along = (x - b.refX) * ux + (y - b.refY) * uy;
+	if (std::fabs(along) > 4.0) return out;
 	const double rx = uy, ry = -ux;  // + = right of travel
 	const double lat = (x - b.refX) * rx + (y - b.refY) * ry;
 	out.lat = lat;

@@ -233,11 +233,4 @@ inline bool MouseAt(const Camera& c, double z, Vec3& out)
     out = { o.x + t * d.x, o.y + t * d.y, z };
     return Finite(out);
 }
-// The cursor in the marker space (for the panel's hit tests).
-inline bool MouseStage(const Camera& c, Vec2& out)
-{
-    if (!(c.width > 0) || !(c.height > 0)) return false;
-    out = { (c.stage[2] - c.stage[0]) * (c.mouseX / c.width) + c.stage[0], (c.stage[3] - c.stage[1]) * (c.mouseY / c.height) + c.stage[1] };
-    return true;
-}
 }

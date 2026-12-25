@@ -24,7 +24,6 @@
 #include "wheelguard.h"
 #include <algorithm>
 #include <array>
-#include <bit>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -71,7 +70,7 @@ struct Weights {
 // mode (step 3): 0 on the wheels (input = steering), 1 hovering (input = turn rate share, strafe = travel angle off the nose).
 struct Segment { double input = 0, speed = 0, seconds = 0; int mode = 0; double strafe = 0;
                  double travel = std::numeric_limits<double>::quiet_NaN();
-                 bool follow = false; double offset = 0; bool retrace = false; };  // LF-1: wheels; steer each step along the route `offset` m right of it (lane following)  // LK-1: hover only; finite = hold this world travel direction (the strafe follows the nose)
+                 bool follow = false; double offset = 0; };  // LF-1: wheels; steer each step along the route `offset` m right of it (lane following)  // LK-1: hover only; finite = hold this world travel direction (the strafe follows the nose)
 struct Candidate { std::array<Segment, kMaxSegments> seg{}; int count = 0; const char* kind = ""; };
 
 struct GradeFit { double grade = 0, raw = 0; int points = 0, setAside = 0; bool ok = false; };  // GR-2
@@ -123,73 +122,12 @@ struct Result {
     // RV-1: the mode that chose (follow / avoid / recover / stand), the routine's step, whether either changed this tick, and why
     const char* layer = ""; const char* layerWhy = ""; const char* step = ""; bool layerChanged = false;
 };
-struct Trail {
-    struct Point { double x = 0, y = 0, z = 0; unsigned options = 0; bool swept = false; };
-    static constexpr int capacity = 64;
-    std::array<Point, capacity> points{};
-    int count = 0, target = -1;
-    double seen = -1;
-
-    void Note(const bicycle::State& car, unsigned options, bool swept, double now) {
-        if (seen >= 0 && (now < seen || now - seen > 2 ||
-            (count && (std::fabs(car.z - points[count - 1].z) > 3 ||
-             std::hypot(car.x - points[count - 1].x, car.y - points[count - 1].y) > 6)))) {
-            count = 0; target = -1;
-        }
-        seen = now;
-        if (car.mode) { count = 0; target = -1; return; }
-        if (target >= 0) {
-            const auto& goal = points[target];
-            if (std::hypot(car.x - goal.x, car.y - goal.y) <= .55) { count = target + 1; target = -1; }
-            return;
-        }
-        if (count && std::hypot(car.x - points[count - 1].x, car.y - points[count - 1].y) < .45) {
-            auto& last = points[count - 1];
-            if (std::popcount(options) > std::popcount(last.options)) last.options = options;
-            last.swept |= swept;
-            return;
-        }
-        if (count == capacity) {
-            std::move(points.begin() + 1, points.end(), points.begin());
-            --count;
-        }
-        points[count++] = {car.x, car.y, car.z, options, swept};
-    }
-
-    int FindTarget(const bicycle::State& car) const {
-        int alternative = -1;
-        double distance = 0, x = car.x, y = car.y;
-        for (int i = count - 1; i >= 0; --i) {
-            const auto& p = points[i];
-            distance += std::hypot(x - p.x, y - p.y); x = p.x; y = p.y;
-            if (distance < 2) continue;
-            if (distance > 18) break;
-            if (std::popcount(p.options) < 3) continue;
-            if (p.swept) return i;
-            if (alternative < 0) alternative = i;
-        }
-        return alternative;
-    }
-
-    const Point& LookBack(const bicycle::State& car) const {
-        int nearest = target;
-        double best = kInf;
-        for (int i = target; i < count; ++i) {
-            const auto& p = points[i];
-            const double d = std::hypot(car.x - p.x, car.y - p.y);
-            if (d < best) { best = d; nearest = i; }
-        }
-        while (nearest > target && std::hypot(car.x - points[nearest].x, car.y - points[nearest].y) < 1.2) --nearest;
-        return points[nearest];
-    }
-};
 
 struct Memory { bool have = false; Candidate best; bicycle::State traj[kSteps + 1] = {}; double at = 0;
                 double challengeSince = -1, switchedAt = -1e9;  // O1: since when a challenger has been winning by the margin; the last switch
                 double keptGap = std::numeric_limits<double>::quiet_NaN();  // HC-1: the smallest gap (kept minus best) since the plan was chosen
                 int relWorse = 0, relClose = 0, relSolid = 0, relYield = 0, relTimer = 0, keptN = 0; double relSince = -1;
                 // RV-1: the mode state machine, when the plan last ran (2 s apart: a fresh start), where the car stood then (progress)
-                Trail trail;
                 recovery::State rec; double recSeen = -1, progX = 0, progY = 0;
                 double queuedSince = -1; };   // AP-1: since when the lane centre is blocked by a road user (queued in traffic)  // HC-3: switches per rule, per second
 
@@ -214,6 +152,17 @@ inline double FollowInput(const W& w, const bicycle::State& s, const Segment& g,
     if (want <= carmodel::WheelAngle(k.car, -1, speed)) return -1;
     for (int i = 0; i < 14; ++i) { const double mid = .5 * (lo + hi); (carmodel::WheelAngle(k.car, mid, speed) < want ? lo : hi) = mid; }
     return .5 * (lo + hi);
+}
+// HF-1 (2026-12-17 run 26460, notes/HOVER_FOLLOW_20261217.md): LF-1 for the hover. A hovering car following its lane turns its nose toward the
+// route point `look` m ahead at the segment's offset, each step, at the hover turn this speed allows (the input that closes the angle within one
+// plan step, clamped to full input). The fixed-input hover arcs alone cannot follow a bending lane, so on a flight-only stretch only a turn on the
+// spot stayed cheap and the car spun for 8 min (FF1001B3, 16:41:47-16:50:16); the wheels had the same failure before LF-1.
+template <class W>
+inline double HoverFollowInput(const W& w, const bicycle::State& s, const Segment& g, const bicycle::Spec& k, double station) {
+    const double v = std::fabs(s.speed > .1 ? s.speed : g.speed), look = std::clamp(2.0 + .9 * v, 4.0, 18.0);
+    double tx, ty; if (!w.RouteAt(station + look, g.offset, tx, ty)) return 0;
+    const double alpha = std::remainder(std::atan2(tx - s.x, ty - s.y) - s.heading, 2 * 3.14159265358979323846);
+    return std::clamp(alpha / std::max(1e-6, k.HoverYawAt(s.speed) * kDt), -1.0, 1.0);
 }
 
 // The World the planner reads. W must provide:
@@ -271,35 +220,18 @@ inline GradeFit FitGrade(const W& w, const bicycle::State& s, const bicycle::Spe
 template <class W>
 inline double Grade(const W& w, const bicycle::State& s, const bicycle::Spec& k) { return FitGrade(w, s, k).grade; }
 
-inline bicycle::Control RetraceControl(const Trail& trail, const bicycle::State& car,
-                                      const bicycle::Spec& spec, const Weights& weights, Segment segment) {
-    const auto& waypoint = trail.LookBack(car);
-    const auto& end = trail.points[trail.target];
-    const double distance = std::hypot(car.x - end.x, car.y - end.y);
-    const double dx = waypoint.x - car.x, dy = waypoint.y - car.y;
-    const double error = std::remainder(std::atan2(dx, dy) - car.heading - 3.14159265358979323846,
-                                       2 * 3.14159265358979323846);
-    // Reverse pure pursuit: the wheel angle has the opposite sign from yaw.
-    const double wheel = -std::atan2(2 * spec.car.wheelbase * std::sin(error),
-                                     std::max(.5, std::hypot(dx, dy)));
-    double lo = -1, hi = 1;
-    for (int i = 0; i < 14; ++i) {
-        const double mid = (lo + hi) / 2;
-        if (carmodel::WheelAngle(spec.car, mid, std::fabs(car.speed)) < wheel) lo = mid;
-        else hi = mid;
-    }
-    segment.input = (lo + hi) / 2;
-    segment.speed = distance < .35 ? 0.0 : -std::min(1.2, std::sqrt(std::max(0.0, distance - .30)));
-    return Command(segment, spec, weights);
-}
-
 template <class W>
 inline bicycle::Control FirstControl(const Candidate& candidate, const bicycle::State& car, const bicycle::Spec& spec,
                                      const W& world, const Weights& weights, const Memory* memory, double hint) {
     auto segment = candidate.seg[0];
-    if (segment.mode == 1) return {segment.input, segment.speed};
-    if (segment.retrace && memory && memory->trail.target >= 0)
-        return RetraceControl(memory->trail, car, spec, weights, segment);
+    if (segment.mode == 1) {
+        if (segment.follow && world.lanes) {  // HF-1: the hover's lane following steers from where the car is now
+            double station, lateral, half;
+            world.Route(car.x, car.y, station, lateral, half, hint);
+            segment.input = HoverFollowInput(world, car, segment, spec, station);
+        }
+        return {segment.input, segment.speed};
+    }
     if (segment.follow && world.lanes) {
         double station, lateral, half;
         world.Route(car.x, car.y, station, lateral, half, hint);
@@ -373,14 +305,13 @@ inline double Score(const Candidate& c, const bicycle::State& start, const bicyc
             if (w.travel == 1) { terms.reject = "hover_on_a_drive_only_stretch"; return kInf; }  // NH-1 (user 2026-11-15): drive only = never hover; a car in the air only comes down
             double fc; const bool hf = w.Floor(s.x, s.y, fc);
             const double strafe = std::isfinite(g.travel) ? std::remainder(g.travel - s.heading, 2 * 3.14159265358979323846) : g.strafe;  // LK-1
-            s = bicycle::HoverStep(s, g.input, g.speed, strafe, w.HoverTarget(s.x, s.y, fc, hf, k, rseg), k, kDt);
+            double input = g.input;
+            if (g.follow && w.lanes) { double st, la, ha; routeAt(s.x, s.y, st, la, ha); input = HoverFollowInput(w, s, g, k, st); }  // HF-1
+            s = bicycle::HoverStep(s, input, g.speed, strafe, w.HoverTarget(s.x, s.y, fc, hf, k, rseg), k, kDt);
         } else if (s.mode == 1) {
             double fc; const bool hf = w.Floor(s.x, s.y, fc); const double fl = hf ? fc : s.z;
             if (s.z > fl + .3) s = bicycle::HoverStep(s, 0, g.speed, 0, fl, k, kDt);  // still coming down
             else { s.mode = 0; s.z = fl; s = bicycle::Step(s, Command(g, k, wt), k, kDt, lastGrade); }
-        } else if (g.retrace) {
-            if (!mem || mem->trail.target < 0) { terms.reject = "retrace_checkpoint_unavailable"; return kInf; }
-            s = bicycle::Step(s, RetraceControl(mem->trail, s, k, wt, g), k, kDt, lastGrade);
         } else if (g.follow && w.lanes) {  // LF-1: lane following, steered each step
             double st, la, ha; routeAt(s.x, s.y, st, la, ha);
             Segment f = g; f.input = FollowInput(w, s, g, k, st); s = bicycle::Step(s, Command(f, k, wt), k, kDt, lastGrade);
@@ -626,6 +557,18 @@ inline void AddFollow(Candidate* out, int& n, double want, bool stopAhead) {
     for (double v : { w, w * .75, w * .5, 6.0, 3.0 }) for (double off : { 0.0, -1.0, 1.0 }) add({ follow(v, H, off) }, "follow lane");
     if (stopAhead) for (double v : { w, w * .5, 3.0 }) for (double t : { 2.0, 4.0 }) add({ follow(v, t, 0), follow(0, H - t, 0) }, "follow then stop");
 }
+// HF-1: the hover's lane following, at every generated hover rung on the lane line, and the top and half rungs 1 m either side; with a stop
+// ahead, follow then stop. Offered wherever the car may hover on a lane (both, and flight-only stretches); the energy still prefers wheels.
+inline void AddHoverFollow(Candidate* out, int& n, const bicycle::Spec& k, double want, bool stopAhead) {
+    const double H = kSteps * kDt, w = std::max(1.0, want);
+    auto add = [&](std::initializer_list<Segment> segs, const char* kind) {
+        if (n >= kMaxCandidates) return; Candidate c; c.kind = kind; for (const auto& g : segs) if (c.count < kMaxSegments) c.seg[c.count++] = g; out[n++] = c; };
+    auto follow = [](double v, double t, double off) { Segment g{ 0, v, t, 1 }; g.follow = true; g.offset = off; return g; };
+    const Rungs hv = HoverRungs(want, k);
+    for (int q = 0; q < hv.n; ++q) if (hv.v[q] > 0) add({ follow(hv.v[q], H, 0) }, "hover follow lane");
+    for (double v : { hv.v[0], .5 * hv.v[0] }) for (double off : { -1.0, 1.0 }) if (v > 0) add({ follow(v, H, off) }, "hover follow lane");
+    if (stopAhead) for (double v : { w, w * .5, 3.0 }) for (double t : { 2.0, 4.0 }) add({ follow(v, t, 0), follow(0, H - t, 0) }, "hover follow then stop");
+}
 // The candidate set (step 2): coarse spread over every manoeuvre family, then Plan refines around the best few (Refine).
 // Predict the held command only to the leg's own end, then score its stopping path.
 inline Candidate KTurnLeg(const bicycle::State& start, const bicycle::Spec& spec, const Weights& weights,
@@ -699,6 +642,7 @@ inline int Candidates(const bicycle::State& s, const bicycle::Spec& k, double wa
     for (double turn : { -1.0, 1.0 }) for (double m : { .25, .5, 1.0, 1.5 }) for (double v : { mv.vCreep, mv.vRev }) add({ { -turn, -v, mv.Time(m, v) }, { turn, v, H - mv.Time(m, v) } }, "reverse into turn");
     if (hoverOK) AddHover(out, n, k, want, facing, s.heading);  // step 3 (LK-1: travel-held strafes from the present heading)
     if (lane) AddFollow(out, n, want, stopAhead);  // LF-1
+    if (lane && hoverOK) AddHoverFollow(out, n, k, want, stopAhead);  // HF-1
     if (mem && mem->have && mem->best.count) {
         Candidate c = mem->best; double gone = std::max(0.0, now - mem->at);
         for (int i = 0; i < c.count && gone > 0; ++i) { const double d = std::min(gone, c.seg[i].seconds - kDt * .5); c.seg[i].seconds -= std::max(0.0, d); gone -= std::max(0.0, d); }
@@ -739,6 +683,7 @@ inline int CandidatesFull(const bicycle::State& s, const bicycle::Spec& k, doubl
             add({ { -turn, -v, mv.Time(m, v) }, { turn, v, H - mv.Time(m, v) } }, "reverse into turn");
     if (hoverOK) AddHover(out, n, k, want, facing, s.heading);  // step 3 (LK-1: travel-held strafes from the present heading)
     if (lane) AddFollow(out, n, want, stopAhead);  // LF-1
+    if (lane && hoverOK) AddHoverFollow(out, n, k, want, stopAhead);  // HF-1
     if (mem && mem->have && mem->best.count) {
         Candidate c = mem->best; double gone = std::max(0.0, now - mem->at);
         for (int i = 0; i < c.count && gone > 0; ++i) { const double d = std::min(gone, c.seg[i].seconds - kDt * .5); c.seg[i].seconds -= std::max(0.0, d); gone -= std::max(0.0, d); }
@@ -807,38 +752,19 @@ inline Result Plan(const bicycle::State& s, const bicycle::Spec& k, double want,
         weighted = w.continuousRecovery && !w.managerHeld;
     }
     int n = wt.fullSet ? CandidatesFull(s, k, want, &mem, now, cands, std::isfinite(w.stopStation), hoverOK, facing, lane) : Candidates(s, k, want, &mem, now, cands, std::isfinite(w.stopStation), hoverOK, facing, lane); r.candidates = n;
-    auto addPrimitive = [&](const char* name, double steering, double speed, bool retrace, int mode = 0) {
+    auto addPrimitive = [&](const char* name, double steering, double speed, int mode = 0) {
         if (n >= kMaxCandidates) return;
         Candidate c; c.count = 1; c.kind = name;
         c.seg[0] = {steering, speed, kSteps * kDt, mode};
-        c.seg[0].retrace = retrace;
         cands[n++] = c;
     };
     if (weighted) {
         if (w.travel != 2) for (double steer : {-1., 0., 1.}) {
-            addPrimitive("primitive: crawl forward", steer, .6, false);
-            addPrimitive("primitive: crawl reverse", steer, -.6, false);
+            addPrimitive("primitive: crawl forward", steer, .6);
+            addPrimitive("primitive: crawl reverse", steer, -.6);
         }
         if (hoverOK) for (double steer : {-1., 0., 1.})
-            addPrimitive("primitive: hover crawl", steer, .6, false, 1);
-        const auto& last = mem.trail.points[std::max(0, mem.trail.count - 1)];
-        if (s.mode == 0 && w.travel != 2 && mem.trail.count && mem.trail.seen >= 0 &&
-            now >= mem.trail.seen && now - mem.trail.seen <= 2.0 &&
-            std::fabs(s.z - last.z) <= 3.0 && std::hypot(s.x - last.x, s.y - last.y) <= 6.0) {
-            if (mem.trail.target >= 0) {
-                const auto& target = mem.trail.points[mem.trail.target];
-                if (std::hypot(s.x - target.x, s.y - target.y) <= .55)
-                    mem.trail.Note(s, 0, false, now);
-            }
-            if (mem.trail.target < 0) mem.trail.target = mem.trail.FindTarget(s);
-            // AP-1 (2026-11-21): retrace is off. It backed straight down the way the car came, so the car pointed at the same
-            // obstacle again (17:36 run: ~430 retrace picks, cars rocking a metre back and forth). The held routine reverses instead.
-            constexpr bool kRetrace = false;
-            if (kRetrace && mem.trail.target >= 0)
-                addPrimitive("recover: retrace travelled path", 0., -1.2, true);
-        } else {
-            mem.trail.target = -1;
-        }
+            addPrimitive("primitive: hover crawl", steer, .6, 1);
         r.candidates = n;
     }
     int best = -1; Terms terms; double clear;
@@ -849,13 +775,8 @@ inline Result Plan(const bicycle::State& s, const bicycle::Spec& k, double want,
         return c.count && c.seg[0].follow && std::fabs(c.seg[0].offset) <= 1e-6;
     };
     bool preferRecovery = false;
-    bool trailSwept = false;
-    unsigned trailOptions = 0;
     auto rank = [&](const Candidate& c, int tier, double raw) {
         if (!weighted || !std::isfinite(raw)) return raw;
-        const auto& first = c.seg[0];
-        if (preferRecovery && first.retrace) raw -= 120.;
-        if (!preferRecovery && first.retrace) raw += 50.;
         if (!preferRecovery && centre(c)) raw -= 4.;
         return WeightedEnergy(tier, raw);
     };
@@ -874,22 +795,12 @@ inline Result Plan(const bicycle::State& s, const bicycle::Spec& k, double want,
     recovery::Command cmd;
     bool heldStepChosen = false;  // PF-2: the routine's held step is this tick's plan
     {
-        bool anyCentre = false, anyFeasible = false, anyMoving = false, reverseFeasible = false, anyForwardClear = false; int full = -1; unsigned options = 0;
+        bool anyCentre = false, anyFeasible = false, anyMoving = false, reverseFeasible = false, anyForwardClear = false; int full = -1;
         for (int i = 0; i < n; ++i) {
-            if (!weighted && cands[i].count && cands[i].seg[0].retrace) {
-                energies[i] = kInf; rejects[i] = "retrace_rebuild";
-                continue;
-            }
             const bool ok = std::isfinite(energies[i]) && (!weighted || clearanceTiers[i] == 0);
             if (ok) anyFeasible = true; if (ok && cands[i].count && cands[i].seg[0].speed < -.05) reverseFeasible = true;
             if (ok && cands[i].count && cands[i].seg[0].speed > .1) anyForwardClear = true;
-            if (ok && cands[i].count && std::fabs(cands[i].seg[0].speed) > .1) {
-                anyMoving = true;
-                const auto& g = cands[i].seg[0];
-                const double lateral = g.follow ? g.offset : g.input;
-                const int side = lateral < -.08 ? 0 : lateral > .08 ? 2 : 1;
-                options |= 1u << (g.mode == 1 ? 6 : (g.speed < 0 ? 3 : 0) + side);
-            }
+            if (ok && cands[i].count && std::fabs(cands[i].seg[0].speed) > .1) anyMoving = true;
             if (!centre(cands[i]) || std::strcmp(cands[i].kind, "follow lane") != 0) continue;
             if (ok) anyCentre = true;
             if (full < 0 || cands[i].seg[0].speed > cands[full].seg[0].speed) full = i; }
@@ -922,23 +833,13 @@ inline Result Plan(const bicycle::State& s, const bicycle::Spec& k, double want,
             if (w.Floor(s.x, s.y, gz0) && w.Floor(s.x + std::sin(s.heading) * ahead, s.y + std::cos(s.heading) * ahead, gz1)) in.roadGrade = (gz1 - gz0) / ahead; }
         in.speed = s.speed; in.headingErrToLane = std::remainder(s.heading - laneHeading, 2 * 3.14159265358979323846); in.hoverAllowed = hoverOK;
         in.meantToStand = want < .5 || (std::isfinite(w.stopStation) && std::isfinite(st) && w.stopStation - st < 10.0) || waitingForUser;
-        bool managed = false, trafficHold = false, swept = false, queuedWait = false;
-        if constexpr (requires { w.continuousRecovery; w.managerHeld; w.checkedPath; }) {
+        bool managed = false, trafficHold = false, queuedWait = false;
+        if constexpr (requires { w.continuousRecovery; w.managerHeld; }) {
             managed = w.continuousRecovery;
             trafficHold = w.managerHeld || (std::isfinite(w.stopStation) && std::isfinite(st) &&
                 w.stopStation - st <= std::max(0.0, k.halfLength + .8));
-            for (const auto& span : w.checkedPath) {
-                if (now < span.at || now - span.at > 12 || std::fabs(s.z - span.z1) > 2) continue;
-                const double dx = span.x1 - span.x0, dy = span.y1 - span.y0;
-                const double t = std::clamp(((s.x-span.x0)*dx + (s.y-span.y0)*dy) /
-                                           std::max(.001, dx*dx + dy*dy), 0.0, 1.0);
-                if (std::hypot(s.x-span.x0-t*dx, s.y-span.y0-t*dy) <= .75) { swept = true; break; }
-            }
         }
         if (managed) {
-            if (weighted) { trailOptions = options; trailSwept = swept; }
-            else mem.trail.Note(s, options, swept, now);
-            if (trafficHold) mem.trail.target = -1;
             in.continuous = true;
             // AP-1: queued behind a road user is waiting, not stuck (17:36 run: followers of a stuck car started recovering and
             // made the jam worse). After kQueuePatience s the queue counts as stuck, so a car behind a dead one can still get round.
@@ -1169,12 +1070,6 @@ inline Result Plan(const bicycle::State& s, const bicycle::Spec& k, double want,
     r.ok = true; r.best = cands[best]; r.why = r.best.kind;
     Score(r.best, s, k, want, w, wt, &mem, now, r.terms, r.traj, r.minClearance, hint, field, nullptr, weighted, true);
     r.first = FirstControl(r.best, s, k, w, wt, &mem, hint);
-    if (weighted && r.best.seg[0].retrace) {
-        r.layer = "recover"; r.step = "retrace"; r.layerWhy = "weighted_travelled_path";
-    } else if (weighted) {
-        mem.trail.target = -1;
-    }
-    if (weighted) mem.trail.Note(s, trailOptions, trailSwept, now);
     // firstMode is the SEGMENT's mode: a wheels segment while still in the air means "come down" (reporting the state's mode made a landing
     // look like "hover" and the follower climbed back up: step 3 probe).
     r.firstMode = r.best.seg[0].mode; r.firstStrafe = r.best.seg[0].mode == 1 ? (std::isfinite(r.best.seg[0].travel) ? std::remainder(r.best.seg[0].travel - s.heading, 2 * 3.14159265358979323846) : r.best.seg[0].strafe) : 0.0; r.firstHeight = r.traj[std::min(kSteps, 5)].z;  // step 3

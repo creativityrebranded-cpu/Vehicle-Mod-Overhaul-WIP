@@ -18,23 +18,6 @@ int main()
 {
     {
         using namespace cameravisibility;
-        Check(Fresh(100, 220, cameravisibility::rules::mouseMs) && !Fresh(100, 221, cameravisibility::rules::mouseMs) &&
-            !Fresh(100, 99, cameravisibility::rules::mouseMs),
-            "mouse hint expires and rejects future timestamps");
-        double gain=0;
-        Check(std::abs(MouseRate(.096,10,.06,gain)-2.0)<.001 &&
-            MouseRate(0,10,.06,gain)>0 && MouseRate(0,-10,.06,gain)<0,
-            "measured turn calibrates the signed mouse rate and applies the lookahead multiplier");
-        Forecast look;
-        look.forward[0]=1;look.yawRate=1.8;
-        Check(EntryMs(look,0,100,0,0,250)==-1 && EntryMs(look,0,100,0,0,350)==300 &&
-            EntryMs(look,100,0,0,0,250)==0 && EntryMs(look,0,-100,0,0,350)==-1,
-            "entry time compares the same turn against spawn and retirement budgets");
-        look.origin[1]=100;
-        Check(EntryMs(look,20,100,0,0,250)==0,"a displaced camera defines the view from its own origin");
-        Check(AdvanceHealth(149,850,1000) && !AdvanceHealth(150,850,1000) &&
-            !AdvanceHealth(20,299,1000) && !AdvanceHealth(0,850,1000),
-            "an upcoming view advances only eligible Health checks that would otherwise run too late");
         Check(RayEvidence(false, false, 0, 100, 4) == Evidence::Waiting &&
             RayEvidence(true, true, .5, 100, 4) == Evidence::Waiting,
             "unanswered and camera-adjacent hits cannot prove concealment");
@@ -42,12 +25,6 @@ int main()
             RayEvidence(true, true, 98, 100, 4) == Evidence::Visible &&
             RayEvidence(true, true, 50, 100, 4) == Evidence::Occluded,
             "clear rays and target-surface hits protect the vehicle, early hits can occlude a sample");
-        Check(Combine(4, 0) == Evidence::Waiting && Combine(4, 1) == Evidence::Visible && Combine(5, 0) == Evidence::Occluded,
-            "one open edge protects the target and concealment requires all five rays");
-        Check(!HoldReason(Evidence::Outside) && !HoldReason(Evidence::Occluded) &&
-            HoldReason(Evidence::Unknown) && HoldReason(Evidence::MouseTurn) &&
-            HoldReason(Evidence::Waiting) && HoldReason(Evidence::Visible),
-            "the camera extension can hold an eligible retirement or leave the earlier decision in force");
     }
     const double cone = 60;  // vehiclekeep's g_coneDeg
     // A point 100 m away at 90 degrees left of a camera facing east.

@@ -126,6 +126,7 @@ struct Watchdog {
 	std::uint64_t anchorMs = 0;
 	std::uint64_t lastHealMs = 0;
 	std::uint32_t healCount = 0;
+	bool hasMovedOnce = false;  // don't arm during initial birth-handoff settle
 
 	void Reset(double x, double y, double z, std::uint64_t nowMs) {
 		anchorX = x; anchorY = y; anchorZ = z;
@@ -138,10 +139,16 @@ struct Watchdog {
 			Reset(x, y, z, nowMs);
 			return 0.0;
 		}
-		if (anchorMs == 0 || std::hypot(std::hypot(x - anchorX, y - anchorY), z - anchorZ) >= kStuckMoveEpsM) {
+		if (anchorMs == 0) {
 			Reset(x, y, z, nowMs);
 			return 0.0;
 		}
+		if (std::hypot(std::hypot(x - anchorX, y - anchorY), z - anchorZ) >= kStuckMoveEpsM) {
+			hasMovedOnce = true;
+			Reset(x, y, z, nowMs);
+			return 0.0;
+		}
+		if (!hasMovedOnce) return 0.0;
 		const double stuckS = double(nowMs - anchorMs) * 0.001;
 		if (stuckS < kStuckHealSeconds) return 0.0;
 		if (lastHealMs != 0 && double(nowMs - lastHealMs) * 0.001 < kSelfHealCooldownS) return 0.0;

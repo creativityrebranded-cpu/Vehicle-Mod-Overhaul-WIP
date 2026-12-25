@@ -45,6 +45,14 @@ public:
         for(const auto& [id,entry]:entries_) result.push_back(entry);
         return result;
     }
+    // Pair lifecycle C1 (2026-12-19): ids and build counts of the holds not being released, no physics objects copied.
+    std::vector<std::pair<std::uint32_t, std::uint64_t>> HeldIds() const {
+        std::vector<std::pair<std::uint32_t, std::uint64_t>> result;
+        std::lock_guard lock(mutex_);
+        result.reserve(entries_.size());
+        for(const auto& [id,entry]:entries_) if(!entry.releasing) result.emplace_back(id, entry.dirty);
+        return result;
+    }
     bool Holds(const void* object) const {
         if(!object) return false;
         std::lock_guard lock(mutex_);

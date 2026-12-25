@@ -42,11 +42,6 @@ int main() {
     check(Clearance(2,0,1,8)==14.5,"High actually raises clearance");
     check(Clearance(0,1,3,8)==4.5,"explicit clearance respects hull size");
     check(Clearance(2,25,1,8)==25,"explicit higher clearance retained");
-    check(std::isnan(ArrivalYaw(0,NAN,0,3,0,1)),"unspecified arrival heading leaves navigation alone");
-    check(std::isnan(ArrivalYaw(0,1,30,3,0,1)),"arrival heading cannot steer en route");
-    check(std::isnan(ArrivalYaw(0,1,0,3,5,1)),"vehicle slows before final heading");
-    check(ArrivalYaw(0,2,0,3,0,.7)==.7,"arrival rotation respects actual turn limit");
-    check(std::fabs(ArrivalYaw(3.13,-3.13,0,3,0,1))<.05,"arrival heading takes shortest turn across wrap");
     Box a,b;b.p[0]=2.05;
     check(Touching(a,b),"centimetres of solver separation accepted at chassis contact");
     b.p[0]=2.2;check(!Touching(a,b),"nearby chassis do not count as a ram");

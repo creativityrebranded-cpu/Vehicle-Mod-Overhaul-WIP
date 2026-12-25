@@ -31,7 +31,9 @@ inline V3 TyreAssist(V3 v, V3 target, V3 normal, double dt) {
     const V3 dir = Unit(Sub(target, Mul(n, Dot(target, n))));
     const double measured = Dot(v, dir);
     if (!std::isfinite(measured) || measured < -.15) return {};
-    const double added = std::clamp(std::min(.65, want) - measured, 0.0, .65*dt);
+    // Low-speed breakaway assist (up to 3.5 m/s at 4.5 m/s^2) overcomes static wheel friction / curbs /
+    // sleeping Havok bodies on ramps; above 3.5 m/s returns zero and hands 100% back to native tyre physics.
+    const double added = std::clamp(std::min(3.5, want) - measured, 0.0, 4.5 * dt);
     return Mul(dir, added);
 }
 

@@ -61,7 +61,6 @@ namespace prefetch
 		kRaySlots=kRayGap0+kRayPilots };
 	constexpr int CorridorRay(int pilot, int c) { return pilot < 7 ? pilot * 3 + c : kRayExtra0 + (pilot - 7) * kRayExtraEach + c; }
 	constexpr int CeilingRay(int pilot, int k) { return pilot < 7 ? 48 + pilot * 2 + k : kRayExtra0 + (pilot - 7) * kRayExtraEach + 3 + k; }
-	constexpr int GapRay(int pilot) { return kRayGap0 + pilot; }
 	constexpr int SweepRay(int pilot, int k) { return pilot < 7 ? 24 + pilot * 3 + k : kRayExtra0 + (pilot - 7) * kRayExtraEach + 5 + k; }
 	static_assert(CorridorRay(6, 2) == 20 && SweepRay(6, 2) == 44 && CeilingRay(6, 1) == 61 && SweepRay(kRayPilots - 1, 2) == kRayEnvironment0 - 1);
 	struct RayHit

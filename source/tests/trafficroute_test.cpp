@@ -27,6 +27,18 @@ int main()
     ring.shape = ringlogic::Clean({ 0, 0, 300, 600, 1, 0, 40 });
     const Line rl = Build(ring);
     {
+        placeaccess::Plan stand;
+        stand.entryLane = 0;
+        placeaccess::Wire entrance;
+        entrance.lane = 1;
+        const auto access = placeaccess::Compose(stand, &entrance, nullptr);
+        Check(!HasLane(rl, 1, access.entryLane) && HasLane(rl, 1, stand.entryLane), "taxi stand admission must check its wire lane even when the default lane fits");
+        Check(HasLane(rl, 2, access.entryLane), "a two-lane route can use the same taxi entrance");
+        Vec origin{50, 40, 0}, marker{250, 240, 0};
+        auto waiting = StartTo(rl, 2, origin, marker, 0);
+        Check(!waiting.lap && waiting.dest.x == marker.x && waiting.dest.y == marker.y && waiting.dest.z == marker.z, "a waiting pickup retains the marker for fallback when the stand disappears");
+    }
+    {
         trafficcycle::Dwell dwell;
         Check(!dwell.Step(1000,false) && !dwell.Step(60000,false), "descent never consumes landed dwell");
         Check(!dwell.Step(61000,true) && !dwell.Step(70999,true), "landed pause lasts ten seconds");
@@ -60,6 +72,25 @@ int main()
     {
         // The user's case: parked 300 m under the lane. The climb must reach the lane, then a full lap, then home.
         Vec p{ 50, 40, 0 };
+        const auto anchor = At(rl,0,0);
+        Check(InitialLap(rl,0,anchor).leg == Leg::Follow, "initial slot already on lane retains immediate following");
+        auto displaced = InitialLap(rl,0,{0,0,anchor.z});
+        Check(displaced.leg == Leg::Join && !displaced.uKnown, "distant initial slot cannot claim lane progress");
+        Step(rl,displaced,anchor.x,anchor.y,anchor.z);
+        Check(displaced.leg == Leg::Follow && displaced.uKnown, "initial slot joins once on lane");
+        displaced.travelled=rl.Span()*0.4;
+        const double credit=displaced.travelled, target=displaced.targetU;
+        double xy=0,dz=0;
+        Check(RestoredLaneOffset(rl,displaced,{anchor.x,anchor.y,anchor.z-60},xy,dz)&&dz<-40&&xy<8&&displaced.leg==Leg::Follow,"read-only signed lane evidence");
+        Check(!RestoredLaneOffset(rl,displaced,{anchor.x,anchor.y,NAN},xy,dz),"ignore invalid restore pose");
+        Check(!RejoinIfDisplaced(rl,displaced,anchor),"restored in-lane trip keeps following");
+        Check(RejoinIfDisplaced(rl,displaced,{anchor.x,anchor.y,anchor.z+40}) && displaced.leg==Leg::Join,
+              "a car on another deck must join the saved lane");
+        Step(rl,displaced,anchor.x,anchor.y,anchor.z);
+        Check(displaced.leg==Leg::Follow && displaced.travelled==credit && displaced.targetU==target,
+              "restored rejoin retains original target and accumulated lap progress");
+        displaced.leg=Leg::Done;
+        Check(!RejoinIfDisplaced(rl,displaced,p)&&displaced.leg==Leg::Done,"do not restart completed journeys");
         Trip t = StartLap(rl, 0, p);
         const int n = Fly(rl, t, p, 10.0, 5000);
         Check(n > 0, "a lap from 300 m below finishes");

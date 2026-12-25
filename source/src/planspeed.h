@@ -178,17 +178,4 @@ inline double GradeCap(double top, double grade, double distance, double brake, 
     const double b = std::max(.5, brake - down);
     return std::sqrt(v * v + 2 * b * std::max(0.0, distance));
 }
-// Crest: the wheels keep their grip while the road's downward bend takes less than the share of their load the planner's safety margin
-// can spare: friction goes with wheel load and the planner counts on `safety` of it (carcap Car::safety), so the share is 1 - safety
-// (was a hand .5). The record has no suspension travel, so travel is NOT part of this share (a longer-travel car would be allowed more).
-inline double CrestShare(const carcap::Car& car) { return 1.0 - car.safety; }
-inline double CrestLimit(double curvature, double share) { return curvature > 1e-3 ? std::sqrt(std::max(0.0, share) * kGravity / curvature) : 1e9; }
-// Sideways: D3. 1.2 m/s at speed; slowly, half a metre across per metre along (pathgrid.h, lanedriver.h kPassRate). (kept, see the report: no physical derivation was found for these three; they are chosen resolutions).
-constexpr double kSideRate = 1.2, kSlowAcross = .5, kSlowSpeed = 6;
-inline double SideLimit(double acrossPerMetre) {
-    const double s = std::fabs(acrossPerMetre);
-    if (s < 1e-4) return 1e9;
-    if (s <= kSlowAcross) return std::max(kSlowSpeed, kSideRate / s);
-    return 3.0;
-}
 }

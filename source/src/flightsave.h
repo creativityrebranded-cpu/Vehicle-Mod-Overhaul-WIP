@@ -15,4 +15,13 @@ void OnLoad(const char* saveName);
 // vehicleflight::PlayerTick, main thread, while hover is off: true once = turn the hover on now with this gear.
 // driven: the vehicle the player drives (form id, 0 none); z its height.
 bool TakeRestore(std::uint32_t driven, double z, int& gear);
+// Traffic speeds (2026-12-24): kept in the same per-save record, so a car loads moving. Track: main thread, any traffic car;
+// SavedSpeed: true once per car per load.
+void Track(std::uint32_t vehicle, double x, double y);
+bool SavedSpeed(std::uint32_t vehicle, double& speed);
+// Where empty vehicles belong: x, y, z, heading. Written into and read from the same per-save record.
+void SetPlace(std::uint32_t vehicle, double x, double y, double z, double heading);
+bool Place(std::uint32_t vehicle, double (&out)[4]);
+// True when this vehicle appeared in the loaded save's FlightStates record (moving or parked) or had a place recorded.
+bool KnownVehicle(std::uint32_t vehicle);
 }

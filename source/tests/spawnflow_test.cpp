@@ -1,6 +1,7 @@
 // Spawn flow v3 (src/traffic/spawnflow.h): each step alone, then the flow cases from notes/SPAWN_FLOW_20261106.html.
 // Offline logic only: never proof of behaviour in game.
 #include "traffic/spawnflow.h"
+#include "traffic/leaderrule.h"
 #include "traffic/retiringrecord.h"
 #include "handoff.h"
 #include <thread>
@@ -8,6 +9,8 @@
 #include "tilebox.h"
 #include "spawnrule.h"
 #include <cstdio>
+#include <cmath>
+#include <string>
 #include <cstring>
 static int failed = 0, checks = 0;
 static void Check(bool ok, const char* what) { ++checks; std::printf("%s %s\n", ok ? "PASS" : "FAIL", what); if (!ok) ++failed; }
@@ -19,6 +22,40 @@ static FvoFieldBoxV1 FlatBox(double cz, double w = 10, double h = 5, std::uint32
 }
 
 int main() {
+    // R2: leaders
+    Check(leaderrule::Decide(false,false)==leaderrule::Skip::None, "R2 healthy released car leads");
+    Check(leaderrule::Decide(true,true)==leaderrule::Skip::NotReleased, "R2 held wins over broken");
+    Check(leaderrule::Decide(false,true)==leaderrule::Skip::Broken, "R2 broken car is not a leader");
+    // Placement (simple traffic step 1): the stored state is the hold alone, changed by one transition function
+    { using namespace spawnflow; PlaceState s;
+      Check(Apply(s,PlaceEvent::BornDirect)&&s.hold==Hold::Birth, "P2 birth: held");
+      Check(Apply(s,PlaceEvent::Released)&&s.hold==Hold::Free, "P2 release frees it");
+      Check(!Apply(s,PlaceEvent::Released), "P2 releasing a free pair is refused");
+      Check(Apply(s,PlaceEvent::ReHold)&&s.hold==Hold::Birth&&!Apply(s,PlaceEvent::ReHold), "P2 restored-in-air re-hold only from free");
+      Check(Apply(s,PlaceEvent::RestoredFree)&&s.hold==Hold::Free, "P2 restore free");
+      Check(Apply(s,PlaceEvent::BornDirect)&&s.hold==Hold::Birth, "P2 a new birth overwrites everything");
+      int refusedChanged=0;
+      for(int h=0;h<2;++h)for(int e=0;e<5;++e){PlaceState x{Hold(h)};const PlaceState y=x;
+          if(!Apply(x,PlaceEvent(e))&&x.hold!=y.hold)++refusedChanged;}
+      Check(refusedChanged==0, "P2 every refused transition leaves the state unchanged (10 cases)"); }
+    BuriedRestore restore{};
+    const auto sample=[&](unsigned ms,bool covered=true,int flags=3,double z=-60,double xy=2,double lane=-60){
+        return restore.Observe(covered,ms,1,2,z,xy,lane,flags,0,2);
+    };
+    Check(!sample(100)&&!sample(120)&&!sample(420,false)&&!sample(500),"cover loss cancels burial proof");
+    Check(!sample(800,true,1)&&!sample(1100,true,2),"single floor cannot prove burial");
+    Check(!sample(1400,true,3,-60,12)&&!sample(1800,true,3,-60,1,0),"unrelated road and lower lane protected");
+    Check(!sample(2100)&&!sample(2400,true,3,-70)&&!sample(5000)&&sample(5300),"stationary buried restore needs two recent samples");
+    Check(!sample(5700,true,3,NAN)&&!sample(6100,true,3,-2),"invalid and normal positions protected");
+    {
+        using spawnrule::RetirementCurrent;
+        Check(!spawnrule::ProvenCover(2,false)&&!spawnrule::ProvenCover(1,true)&&!spawnrule::ProvenCover(0,true),"plain map, play and unready world are not covered");
+        Check(!RetirementCurrent(2,1,false,true,1)&&!RetirementCurrent(3,1,false,true,1),"cover-to-play needs a fresh play check");
+        Check(!RetirementCurrent(1,2,false,false,25)&&!RetirementCurrent(1,0,false,false,25),"menu transition cannot hide models");
+        Check(RetirementCurrent(1,1,false,true,20)&&!RetirementCurrent(1,1,false,true,350),"play grant only while fresh");
+        Check(!RetirementCurrent(1,1,false,false,10),"photo mode holds live removal");
+        Check(RetirementCurrent(1,2,true,false,800)&&RetirementCurrent(3,3,false,false,700),"real cover still permits retirement");
+    }
     using Preparation=spawnrule::Preparation;
     constexpr auto limit=spawnrule::kResetLimitMs;
     Check(spawnrule::DecidePreparation(true,true,false,50000)==Preparation::Filling,
@@ -100,10 +137,6 @@ int main() {
     Check(spawnrule::Presentation(false,true,false,false)==1 && !spawnrule::Open(1,true) &&
         spawnrule::Presentation(false,false,true,false)==0 && spawnrule::Presentation(true,false,true,false)==3,
         "ordinary play stays closed and the native loading cover has precedence");
-    Check(ObserveSeatProof(false,true,true,true,false) && ObserveSeatProof(true,false,true,true,false) &&
-        !ObserveSeatProof(false,false,true,true,false) && !ObserveSeatProof(false,true,true,false,false) &&
-        !ObserveSeatProof(false,true,true,true,true),
-        "restored pairs can time out only after a seat request with models and body still live");
     using RoadResult = FvoRoadClearance;
     const FvoRoadSiteV1 roadSite{-1, 0, 5, 0, 8, 6};
     roadclearance::Range roadCells{};
@@ -161,10 +194,7 @@ int main() {
     Check(DeepFallCandidate(true, 500, 350) && !DeepFallCandidate(false, 500, 350) &&
           !DeepFallCandidate(true, 20, 350) && !DeepFallCandidate(true, -500, 350) &&
           !DeepFallCandidate(true, 500, 0), "FF-3: only a confirmed fall currently deep below the player is eligible");
-    Check(DeepFallUnseen(0).yes && !DeepFallUnseen(1).yes && !DeepFallUnseen(2).yes &&
-          !DeepFallUnseen(3).yes, "FF-3: depth alone never allows retirement");
-    Check(!MayRemove(false, false, DeepFallUnseen(0).yes && DeepFallUnseen(2).yes).now &&
-          MayRemove(false, true, false).now && !MayRemove(true, true, true).now,
+    Check(MayRemove(false, true, false).now && !MayRemove(true, true, true).now,
           "FF-3: both loaded halves must be unseen unless covered and the pair is traffic-owned");
     Check(BelowBakedTerrain(true, 12, -188) && !BelowBakedTerrain(true, 12, -187) &&
           !BelowBakedTerrain(false, 12, -1000) && !BelowBakedTerrain(true, NAN, -1000),
@@ -196,33 +226,27 @@ int main() {
           "RF-1: a fall can release the job while removal still waits for visibility");
     // 1 Window
     Check(WindowNow(3, false, false).open, "window: loading screen is open");
-    Check(WindowNow(2, true, false).open && WindowNow(2, true, false).cover, "window: X panel is open and covered");
+    Check(WindowNow(2, true, true).open && WindowNow(2, true, true).cover, "window: X panel is open and covered");
     Check(!WindowNow(2, false, false).open, "window: the plain local map is closed");
     Check(!WindowNow(1, true, false).open && !std::strcmp(WindowNow(1, true, false).why, "in_play"), "window: never in play");
-    Check(!WindowNow(3, false, true).open && !std::strcmp(WindowNow(3, false, true).why, "clock_pending"), "window: waits for the route clock");
-    Check(WindowNow(1, false, false, true).open && !WindowNow(1, false, false, true).cover && !std::strcmp(WindowNow(1, false, false, true).why, "live_road"), "window (LV-3): the live rule opens it in play, uncovered");
-    Check(!WindowNow(1, false, true, true).open && !WindowNow(2, false, false, true).open, "window (LV-3): the live rule still waits for the clock; the plain map stays closed");
-    {   const auto road = WindowNow(1, false, false, true), plain = WindowNow(1, false, false);
-        Check(road.live && road.open && !road.cover && !plain.live && !plain.open, "window (LV-3): only the live rule makes the play window live");
-        Check(!WindowNow(3, false, false).live && !WindowNow(2, true, false).live, "window (LV-3): covered windows are not live");
-        const Window built = { true, false, "live_road" };
-        Check(built.open && !built.cover && !built.live, "window (LV-3): the generator's aggregate Windows keep working");
+    for (bool preparing : {false,true}) for (bool panel : {false,true}) {
+        Check(!WindowNow(1, preparing, panel).open, "play never admits road births");
+        Check(WindowNow(2, preparing, panel).open==(preparing && panel), "panel requires both preparation and cover");
+        Check(WindowNow(3, preparing, panel).open, "loading cover is independent of panel");
     }
-    Check(MayCreate(WindowNow(1, false, false, true), 0, rules::maxWaitingPlay - 1) && !MayCreate(WindowNow(1, false, false, true), 0, rules::maxWaitingPlay), "arbiter (LV-3): smaller waiting cap in play");
-    Check(!spawnrule::LiveOpen(1, false, spawnrule::kLiveSettleMs - 1) && spawnrule::LiveOpen(1, false, spawnrule::kLiveSettleMs) && !spawnrule::LiveOpen(1, true, 99999) &&
-          !spawnrule::LiveOpen(2, false, 99999) && !spawnrule::LiveOpen(3, false, 99999) && !spawnrule::LiveOpen(0, false, 99999), "live rule: play only, after the settle time, never while the clock waits");
-    {   const auto w = WindowNow(1, false, false, true);   // DW-2: the global live pause is gone; the arbiter's per-tick limit is a parameter, the in-flight cap is the rule
+    Check(MayCreate(Window{true, false, "diagnostic"}, 0, rules::maxWaitingPlay - 1) && !MayCreate(Window{true, false, "diagnostic"}, 0, rules::maxWaitingPlay), "arbiter (uncovered): smaller waiting cap in play");
+    {   const auto w = Window{true, false, "diagnostic"};   // DW-2: the global live pause is gone; the arbiter's per-tick limit is a parameter, the in-flight cap is the rule
         Check(MayCreate(w, 0, 0) && !MayCreate(w, 1, 0) && MayCreate(w, 3, 0, 4) && !MayCreate(w, 4, 0, 4) && !MayCreate(w, 0, rules::maxWaitingPlay, 4), "arbiter: in play one create per tick by default, more only when the caller raises the limit; the in-flight cap stays rules::maxWaitingPlay");
         BirthBudget b; b.limit = 3; Check(b.Admit(w, false) && b.Admit(w, false) && b.Admit(w, false) && !b.Admit(w, false), "arbiter: the birth budget follows its per-tick limit"); }
     const auto loading = WindowNow(3, false, false);
-    const auto panel = WindowNow(2, true, false);
+    const auto panel = WindowNow(2, true, true);
     BirthBudget repairFirst, fleetFirst, play;
     Check(repairFirst.Admit(loading, true) && !repairFirst.Admit(loading, false), "birth arbiter: repair and fleet share the loading tick's grant");
     Check(fleetFirst.Admit(panel, false) && !fleetFirst.Admit(panel, true), "birth arbiter: fleet and repair share the X tick's grant");
     Check(!play.Admit(WindowNow(2, false, false), false) && !play.Admit(WindowNow(1, false, false), true) && play.granted == 0,
           "birth arbiter: closed windows never spend the grant");
-    const auto diagnostic = WindowNow(1, false, false, true);  // the live window
-    Check(!play.Admit(diagnostic, true) && play.Admit(diagnostic, false), "birth arbiter: the live window is for fleet requests only");
+    const auto diagnostic = Window{true, false, "diagnostic"};  // a synthetic uncovered window
+    Check(!play.Admit(diagnostic, true) && play.Admit(diagnostic, false), "birth arbiter: a synthetic uncovered window is for fleet requests only");
     PopulationRequest fleetRequest{PopulationAction::FleetBirth,panel};
     BirthBudget population;
     fleetRequest.profileHasRoom=false;
@@ -287,15 +311,15 @@ int main() {
     Check(c[0].slot == 1 && c[1].slot == 3 && c[2].slot == 2 && c[3].slot == 0, "arbiter: nearest first, stable");
     Check(MayCreate(WindowNow(3, false, false), 0, 0) && !MayCreate(WindowNow(3, false, false), 1, 0), "arbiter: one create per tick");
     Check(!MayCreate(WindowNow(3, false, false), 0, rules::maxWaitingCovered), "arbiter: waiting cap");
-    Check(CreateLimit(WindowNow(3, false, false)) == rules::maxCreatePerTickCovered && CreateLimit(WindowNow(1, false, false, true)) == rules::maxCreatePerTick,
+    Check(CreateLimit(WindowNow(3, false, false)) == rules::maxCreatePerTickCovered && CreateLimit(Window{true, false, "diagnostic"}) == rules::maxCreatePerTick,
           "arbiter: a batch of creates per tick under cover, one in play");
     {   const auto w = WindowNow(3, false, false);
         Check(MayCreate(w, rules::maxCreatePerTickCovered - 1, 0, CreateLimit(w)) && !MayCreate(w, rules::maxCreatePerTickCovered, 0, CreateLimit(w)),
               "arbiter: the covered batch stops at its limit"); }
     Check(!MayCreate(WindowNow(1, false, false), 0, 0), "arbiter: closed window creates nothing");
-    Check(WindowNow(2,true,false,false,true).open,"window: X can fill gaps while its panel covers the world");
-    Check(!WindowNow(2,true,false,false,false).open,"window: the ordinary map cannot keep an expired X admission open");
-    Check(WindowNow(3,false,false,false,false).open,"window: first arrival has independent loading-screen cover");
+    Check(WindowNow(2,true,true).open,"window: X can fill gaps while its panel covers the world");
+    Check(!WindowNow(2,true,false).open,"window: the ordinary map cannot keep an expired X admission open");
+    Check(WindowNow(3,false,false).open,"window: first arrival has independent loading-screen cover");
 
     // 5 Siting
     {
@@ -310,40 +334,33 @@ int main() {
         const auto turned=VehicleSpacing({0,0,0,1.5707963267948966},3,2,{0,8,0},3,2);
         Check(turned&&!std::strcmp(turned,"departure_gap_occupied"),"siting: departure gap follows the lane heading");
     }
-    Check(!RetirementConcealed(true,0)&&!RetirementConcealed(true,1),"retirement: far unknown and far visible both wait");
-    Check(RetirementConcealed(true,2)&&!RetirementConcealed(false,2),"retirement: confirmed blockage and range are separate");
-    Shape car; car.halfWidth = 1.2; car.height = 2; car.originAbove = .9;
+    // Simple traffic step 1: the spot's height is the route's own (box floor inside its tile, else the lane point); the box never refuses.
     Pose lane{ 2, 20, 99, 0 };
-    auto s = Place(true, FlatBox(10), lane, car, false, false);
-    Check(s.ok && Near(s.floor, 10) && Near(s.pose.z, 10 + .9 + rules::dropMargin), "siting: floor + rest height + drop margin");
+    auto s = SimpleSite(true, FlatBox(10), lane, .9);
+    Check(s.ok && Near(s.floor, 10) && Near(s.pose.z, 10 + .9 + rules::dropMargin) && !std::strcmp(s.why, "authored_box_floor"), "siting: box floor + rest height + drop margin");
     Check(Near(s.pose.x, 2) && Near(s.pose.y, 20), "siting: on the lane point");
-    Check(!Place(false, {}, lane, car, false, false).ok && !std::strcmp(Place(false, {}, lane, car, false, false).why, "no_field_box"), "siting: no box, no birth");
-    {   const auto air = Place(true, FlatBox(10, 10, 5, 0), lane, car, false, false);   // all routes are the same to birth (user, 2026-11-22)
-        Check(air.ok && Near(air.pose.z, 10 + .9 + rules::dropMargin), "siting: a hover tile is sited like any other, on its box bottom"); }
-    Check(!std::strcmp(Place(true, FlatBox(10, 6), { 2, 20, 0, 0 }, car, false, false).why, "model_wider_than_field"), "siting: body must fit inside the box");
-    Check(!std::strcmp(Place(true, FlatBox(10, 10, 2), lane, car, false, false).why, "model_taller_than_field"), "siting: body must fit under the roof");
-    Check(!std::strcmp(Place(true, FlatBox(10), lane, car, true, false).why, "another_vehicle_there"), "siting: occupied");
-    Check(!std::strcmp(Place(true, FlatBox(10), lane, car, false, true).why, "health_rejected_spot"), "siting: health's spot verdict");
-    Check(!std::strcmp(Place(true, FlatBox(10), { 0, 80, 0, 0 }, car, false, false).why, "lane_point_outside_its_tile"), "siting: lane point in its tile");
+    {   const auto none = SimpleSite(false, {}, lane, .9);
+        Check(none.ok && Near(none.floor, 99) && !std::strcmp(none.why, "lane_point_height"), "siting: no box: the lane point's height, still a birth"); }
+    {   const auto outside = SimpleSite(true, FlatBox(10), { 0, 80, 50, 0 }, .9);
+        Check(outside.ok && Near(outside.floor, 50) && !std::strcmp(outside.why, "lane_point_height"), "siting: a lane point outside its tile uses its own height (was refused: 18 of 46 empty slots, 22:11 run)"); }
+    {   const auto narrow = SimpleSite(true, FlatBox(10, 2, 1), lane, .9);
+        Check(narrow.ok, "siting: box size never refuses (the field-box rules are gone)"); }
+    Check(!SimpleSite(true, FlatBox(10), { NAN, 20, 0, 0 }, .9).ok, "siting: an invalid lane point is refused");
     {   auto f = FlatBox(10); f.pitch = std::atan2(4.0, 40.0);   // rising 4 m over the tile
-        auto up = Place(true, f, { 0, 30, 0, 0 }, car, false, false);
+        auto up = SimpleSite(true, f, { 0, 30, 0, 0 }, .9);
         Check(up.ok && up.floor > 10.9 && up.floor < 11.1, "siting: a pitched floor gives its height at the lane point"); }
     {   // Default box (tilebox) for a route with no road_boxes: the same Siting answer, flagged default.
         trafficdata::Route r; r.ring = false; r.lanes = 2; r.corridor = 5; r.travel = routepolicy::Travel::Drive; r.points = { { 0, 0, 10 }, { 0, 40, 10 } };
         const auto line = trafficroute::Build(r); FvoFieldBoxV1 f;
         Check(tilebox::TileBox(r, line, 0, f) && fieldboxapi::IsDefault(f), "siting: an old route gets the default box");
-        const auto d = Place(true, f, { 0, 20, 0, 0 }, car, false, false);
+        const auto d = SimpleSite(true, f, { 0, 20, 10, 0 }, .9);
         Check(d.ok && d.defaultBox && Near(d.floor, 10, .3) && !std::strcmp(d.why, "default_box_floor"), "siting: default box floor at the route height");
         r.travel = routepolicy::Travel::Hover; FvoFieldBoxV1 g; tilebox::TileBox(r, line, 0, g);
-        { const auto h = Place(true, g, { 0, 20, 0, 0 }, car, false, false);
-          Check(h.ok && Near(h.floor, 10, .3), "siting: a hover-only route is sited like any route (user, 2026-11-22)"); }
-        r.travel = routepolicy::Travel::Drive; r.road.primitives.resize(1); r.road.primitives[0].kind = roadplan::Tube;
-        Check(!tilebox::TileBox(r, line, 0, g), "siting: D11 shapes get no box, so no birth"); }
+        { const auto h = SimpleSite(true, g, { 0, 20, 10, 0 }, .9);
+          Check(h.ok && Near(h.floor, 10, .3), "siting: a hover-only route is sited like any route (user, 2026-11-22)"); } }
 
     // 7 Health verdicts
     Facts f;
-    f.proving = true; Check(Judge(f).verdict == Verdict::Proving, "health: proving");
-    f.proveExpired = true; Check(Judge(f).verdict == Verdict::Broken && !std::strcmp(Judge(f).why, "never_seated_in_time"), "health: never seated is broken");
     f = {}; Check(Judge(f).verdict == Verdict::Healthy && Judge(f).life == Life::Driving, "health: healthy drives");
     f.bad = true; Check(Judge(f).verdict == Verdict::Recovering, "health: bad waits as recovering");
     f.badWaitOver = true; Check(Judge(f).verdict == Verdict::Broken, "health: did not recover");
@@ -366,12 +383,12 @@ int main() {
         Check(Judge(f).verdict == Verdict::Recovering && !std::strcmp(Judge(f).why, "self_report_not_moving"), "PF-1: a self-report: recovering, named");
         f.badWaitOver = true; Check(Judge(f).verdict == Verdict::Broken && !std::strcmp(Judge(f).why, "self_report_not_moving"), "PF-1: still after the wait: broken, named");
         Facts g; g.bad = true; Check(!std::strcmp(Judge(g).why, "recovering"), "PF-1: the core record's bad keeps its old reason"); }
-    // CP-1 camera prediction: only widens the standing rule.
-    Check(HalfUnseen(false, false, false, 1).yes && HalfUnseen(true, true, false, 1).yes, "CP-1: no model, or far and out of sight: unseen (switch off)");
-    Check(!HalfUnseen(true, false, false, 0).yes, "CP-1: switch off: near and out of view is not enough");
-    Check(HalfUnseen(true, false, true, 0).yes && !std::strcmp(HalfUnseen(true, false, true, 0).rule, "camera_prediction"), "CP-1: switch on: out now and ahead removes");
-    Check(!HalfUnseen(true, false, true, 1).yes && !HalfUnseen(true, false, true, 2).yes && !HalfUnseen(true, false, true, 3).yes, "CP-1: in view, coming into view or unknown: waits");
-    Check(HalfUnseen(true, true, true, 1).yes, "CP-1: switch on never narrows the standing rule");
+    // Simple traffic step 2 (E2): the mask on the driver only refuses; the rays still decide past the notice distance.
+    Check(HalfUnseen(false, false, 1, 0).yes && !std::strcmp(HalfUnseen(false, false, 1, 0).rule, "no_model"), "E2: no model is unseen");
+    Check(!HalfUnseen(true, false, 0, 2).yes, "E2: near is never unseen, even hidden");
+    Check(!HalfUnseen(true, true, 1, 2).yes && !std::strcmp(HalfUnseen(true, true, 1, 2).rule, "driver_seen"), "E2: a seen driver vetoes the rays");
+    Check(!HalfUnseen(true, true, 0, 0).yes && !HalfUnseen(true, true, 0, 1).yes, "E2: a hidden driver alone never frees the car");
+    Check(HalfUnseen(true, true, 0, 2).yes && HalfUnseen(true, true, -1, 2).yes && !HalfUnseen(true, true, -1, 1).yes, "E2: far and rays hidden frees unless the driver is seen");
 
     // 10 Ledger
     Tally t; t.made = 2; t.Refuse("no_field_box"); t.Refuse("no_field_box"); t.Refuse("another_vehicle_there");
@@ -379,65 +396,24 @@ int main() {
     Check(!std::strcmp(line, "made=2 kept=0 empty=0 retired=0 refused=another_vehicle_there:1,no_field_box:2"), "ledger: one line per window");
     Tally e; e.Line(line, sizeof line); Check(std::strstr(line, "refused=none") != nullptr, "ledger: nothing refused");
 
-    // Flow: "Driver never sits" -> broken -> retire list -> removed under cover -> model rejected -> Demand leaves it out.
-    {   Records hr; Facts p; p.proving = true; p.proveExpired = true;
-        const auto j = Judge(p); Check(j.life == Life::Broken && Allowed(Life::Proving, j.life), "flow: never sits -> broken");
-        Check(Allowed(j.life, Life::Retiring) && MayRemove(false, true, false).now && Allowed(Life::Retiring, Life::Gone), "flow: broken -> retiring -> gone under cover");
+    // Flow: a model whose driver never sits is left out by Demand; the car already made is not judged for it.
+    {   Records hr;
         seat(hr, 0x77, false, 1); seat(hr, 0x77, false, 2);
-        const char* w = ""; Check(Model({ 0x77, 0x78 }, 0, [](unsigned) { return false; }, hr, &w) == 0x78, "flow: the failing model is left out next window"); }
+        const char* w = ""; Check(Model({ 0x77, 0x78 }, 0, [](unsigned) { return false; }, hr, &w) == 0x78, "flow: the failing model is left out next window");
+        Check(MayRemove(false, true, false).now && Allowed(Life::Retiring, Life::Gone), "flow: broken -> retiring -> gone under cover"); }
     // Flow: "Player steals a car" -> world, never on the retire list.
     {   Facts p; p.taken = true; const auto j = Judge(p);
         Check(j.life == Life::World && !Allowed(j.life, Life::Retiring) && !MayRemove(true, true, true).now, "flow: a stolen car is never retired"); }
-    // Flow: "New car to the road": window -> arbiter -> siting -> born -> proving -> healthy -> released.
+    // Flow: "New car to the road": window -> arbiter -> siting -> born -> driving (no driver needed).
     {   const auto w = WindowNow(3, false, false); Check(MayCreate(w, 0, 0), "flow: window open, arbiter may create");
-        const auto site = Place(true, FlatBox(10), lane, car, false, false); Check(site.ok, "flow: sited");
-        Check(Allowed(Life::None, Life::Born) && Allowed(Life::Born, Life::Proving), "flow: born, proving");
-        Facts p; p.proving = false; p.seated = true; Check(Judge(p).life == Life::Driving, "flow: healthy, ready for the handoff"); }
-    // EV-1: empty vehicles (user: "empty vehicles need clearing ... cleanup should make sure it works on both").
-    {   Check(!EmptyCause(true, false, true, 0x11, 0x11), "empty (EV-1): its own driver aboard is not empty");
-        Check(!EmptyCause(true, false, false, 0x22, 0x11) && !EmptyCause(false, false, false, 0x22, 0x11), "empty (EV-1): someone else in the seat (player, companion, job) is not traffic's to judge");
-        Check(!std::strcmp(EmptyCause(true, true, false, 0, 0x11), "driver_dead"), "empty (EV-1): dead driver");
-        Check(!std::strcmp(EmptyCause(true, false, false, 0, 0x11), "driver_out"), "empty (EV-1): driver out");
-        Check(!std::strcmp(EmptyCause(false, false, false, 0, 0x11), "driver_gone"), "empty (EV-1): driver reference gone");
-        Facts p; p.dead = true; p.empty = "driver_dead";
-        Check(Judge(p).verdict == Verdict::World, "empty (EV-1): before the confirm time a dead driver's pair is still the world's");
-        p.emptyConfirmed = true; const auto j = Judge(p);
-        Check(j.verdict == Verdict::Broken && !std::strcmp(j.why, "empty_vehicle") && Allowed(Life::World, Life::Broken) && Allowed(j.life, Life::Retiring), "empty (EV-1): confirmed empty -> broken -> retiring (both halves)");
-        Check(!Allowed(Life::World, Life::Retiring), "empty (EV-1): the world's pair still goes through Broken, never straight to retiring");
-        Facts t; t.taken = true; t.empty = "driver_out"; t.emptyConfirmed = true;
-        Check(Judge(t).verdict == Verdict::World, "empty (EV-1): a car the player took is never retired, even empty");
-        Facts o; o.outOnGround = true; o.empty = "driver_out"; o.emptyConfirmed = true;
-        Check(Judge(o).verdict == Verdict::Broken, "empty (EV-1): driver out on the ground and the car empty long enough -> broken"); }
-
-    // CC-2: the cover is closing.
-    {   Facts u; u.proving = true; u.coverClosing = true;
-        Check(Judge(u).verdict == Verdict::Proving, "cover closing (CC-2a): models never loaded (behind the loading screen) -> kept, judged in play");
-        Facts p; p.proving = true; p.coverClosing = true; p.seatTriable = true;
-        const auto j = Judge(p); Check(j.verdict == Verdict::Broken && !std::strcmp(j.why, "unproven_at_cover_end") && Allowed(Life::Proving, j.life), "cover closing (CC-2a): seat triable, not seated -> broken");
-        p.seated = true; Check(Judge(p).verdict == Verdict::Proving, "cover closing (CC-2): a seated pair waiting for release is kept");
-        Facts q; q.proving = false; q.seated = true; q.coverClosing = true; Check(Judge(q).verdict == Verdict::Healthy, "cover closing (CC-2): a driving pair is not touched");
-        Facts r; r.proving = true; Check(Judge(r).verdict == Verdict::Proving, "cover closing (CC-2): without the fact nothing changes"); }
-
-    // SR-2: seated but not released.
-    {   Facts p; p.proving = true; p.seated = true; p.proveExpired = true;
-        Check(Judge(p).verdict == Verdict::Proving && !std::strcmp(Judge(p).why, "seated_waiting"), "seated (SR-2): a seated pair is never never_seated_in_time");
-        p.seatedWaitMs = rules::seatedNoTripMs;
-        const auto j = Judge(p); Check(j.verdict == Verdict::Broken && !std::strcmp(j.why, "seated_no_trip") && Allowed(Life::Proving, j.life), "seated (SR-2): seated past the limit with no release -> broken seated_no_trip");
-        p.seatedWaitMs = rules::seatedNoTripMs - 1; Check(Judge(p).verdict == Verdict::Proving, "seated (SR-2): within the limit -> still proving");
-        Facts n; n.proving = true; n.proveExpired = true; Check(!std::strcmp(Judge(n).why, "never_seated_in_time"), "seated (SR-2): an unseated pair past its time is still never_seated_in_time"); }
-
+        const auto site = SimpleSite(true, FlatBox(10), lane, .9); Check(site.ok, "flow: sited");
+        Check(Allowed(Life::None, Life::Born) && Allowed(Life::Born, Life::Driving), "flow: born, driving");
+        Facts p; Check(Judge(p).life == Life::Driving, "flow: a car with nobody in it is healthy and drives"); }
     // SR-3 Demand: a new pair only with trip room left on its route.
-    {   Check(RouteHasRoom(2, 1) && !RouteHasRoom(2, 2) && !RouteHasRoom(0, 0), "demand (SR-3): room left beyond the pairs still being proved");
+    {   Check(RouteHasRoom(2, 1) && !RouteHasRoom(2, 2) && !RouteHasRoom(0, 0), "demand (SR-3): room left beyond the cars with no path yet");
         Check(RouteHasRoom(-1, 50), "demand (SR-3): unknown room (no such route here) applies no limit"); }
 
     // 8 Handoff
-    Check(Release(true, true, .2, .1, .3), "handoff: settled after the drop");
-    Check(!Release(true, true, 0, 0, 6), "handoff: fell too far: no release");
-    Check(!Release(false, true, 0, 0, .3) && !Release(true, false, 0, 0, .3), "handoff: needs seated and a body");
-    // KO-2a Handoff: a taken frozen pair is released to the player.
-    {   Check(ReleaseTaken(true, true), "handoff (KO-2a): a frozen pair the player took is released");
-        Check(!ReleaseTaken(true, false), "handoff (KO-2a): a frozen pair nobody took stays held");
-        Check(!ReleaseTaken(false, true), "handoff (KO-2a): a taken pair already released needs nothing"); }
     {
         BirthBudget budget;
         PopulationRequest path{PopulationAction::FleetPath};

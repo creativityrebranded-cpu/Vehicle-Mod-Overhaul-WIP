@@ -6,7 +6,6 @@
 #include "log.h"
 #include "inputownership.h"
 #include "photoeditorinput.h"
-#include "camera_visibility.h"
 
 #include <Windows.h>
 
@@ -36,8 +35,6 @@ namespace inputgate
         std::atomic<ULONGLONG> g_photoUntil{0};
         std::atomic<bool> g_photoNavigating{false};
         std::atomic<int> g_photoMouseX{0},g_photoMouseY{0};
-        std::atomic<std::uint64_t> g_lookMouseAt{0};
-        std::atomic<std::int64_t> g_lookMouseX{0},g_lookMouseY{0};
         // The map's camera keys and the ways out stay with the map while the route editor holds it.
         bool MapKeyAllowed(std::uint32_t vk)
         {
@@ -95,17 +92,6 @@ namespace inputgate
                         *reason=kBlockedReason;g_count.fetch_add(1,std::memory_order_relaxed);
                     }
                     return; // never fall through to the surface-map or gameplay gates
-                }
-                if(device==1&&kind==1&&!*reason){
-                    const int x=*reinterpret_cast<const int*>(event+0x38),y=*reinterpret_cast<const int*>(event+0x3C);
-                    if(x||y){
-                        const auto now=GetTickCount64();
-                        if(now>=g_mapEditUntil.load(std::memory_order_relaxed)){
-                            g_lookMouseX.fetch_add(x,std::memory_order_relaxed);
-                            g_lookMouseY.fetch_add(y,std::memory_order_relaxed);
-                            g_lookMouseAt.store(now,std::memory_order_release);
-                        }
-                    }
                 }
                 if(device==1&&code!=0&&GetTickCount64()<g_mapEditUntil.load(std::memory_order_relaxed)){
                     // What the wheel really sends is only known from a live run (2026-10-30, scroll height): the first few events are logged.
@@ -232,8 +218,4 @@ namespace inputgate
         if(!editing||navigating){g_photoMouseX=0;g_photoMouseY=0;}
     }
     void TakePhotoMouse(int& dx,int& dy){dx=g_photoMouseX.exchange(0);dy=g_photoMouseY.exchange(0);}
-    cameravisibility::Mouse LookMouse(){
-        const auto at=g_lookMouseAt.load(std::memory_order_acquire);
-        return {g_lookMouseX.load(std::memory_order_relaxed),g_lookMouseY.load(std::memory_order_relaxed),at};
-    }
 }

@@ -79,7 +79,7 @@ inline Situation Classify(const Geo& g)
     return Situation::Neutral;
 }
 inline bool HeadOn(const Geo& g) { return g.aa > 2.4 && g.ata < 0.8; }
-inline bool BoostAllowed(M m) { return m == M::Extend || m == M::Break || m == M::AttackRun; }  // (and ram, part D)
+// (and ram, part D)
 
 struct Ctx
 {
@@ -300,22 +300,6 @@ inline Recipe Plan(MState& s, const Fighter& me, const Fighter& it, const Geo& g
     // Guns defence: never sit in its forward cone while it is not in mine; slide out of it.
     if (g.inItsZone && !g.inMyZone && s.m != M::Break && s.m != M::Jink) r.Add(Request::Kind::Direction, right * double(-s.side), 0.5);
     return r;
-}
-// The weapon employment zone: inside range and cone with a lead solution, and no ally within 3 m of the shot line.
-inline bool AllyInLine(const V3& from, const V3& to, const V3* allies, int count, double width = 3.0)
-{
-    const V3 ab = to - from;
-    const double l2 = std::max(1e-9, steer::Dot(ab, ab));
-    for (int i = 0; i < count; ++i) {
-        const double t = steer::Dot(allies[i] - from, ab) / l2;
-        if (t <= 0.0 || t >= 1.0) continue;
-        if (steer::Len(allies[i] - (from + ab * t)) < width) return true;
-    }
-    return false;
-}
-inline bool FireSolution(const Fighter& me, const Geo& g, const V3* allies, int allyCount)
-{
-    return g.inMyZone && !AllyInLine(me.body.pos, g.lead, allies, allyCount);
 }
 // Hull-sized allies along the actual shot segment, including the muzzle's start.
 inline bool AllyBodiesInLine(const V3& from, const V3& to, const Body* allies, int count)

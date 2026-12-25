@@ -60,8 +60,15 @@ inline Created Clone(const fs::path& root, const fs::path& sourceRoutes, std::ui
     Write(folder / "ready", "Traffic profile snapshot v2\n");
     return {id, routes, false};
 }
+inline std::string SaveName(std::string name) {
+    name.erase(0, name.find_last_of("/\\") + 1);
+    name = Lower(name);
+    if (name.ends_with(".sfs")) name.resize(name.size() - 4);
+    if (name.find_first_of("\r\n") != std::string::npos) return {};
+    return name;
+}
 inline Created Create(const fs::path& root, const fs::path& defaults, const fs::path& legacy,
-                      bool established, std::uint32_t seed) {
+                      bool established, std::uint32_t seed, const std::string& loadedName = {}) {
     if (!fs::is_directory(defaults)) throw std::runtime_error("Traffic Addon defaults are missing");
     const auto [id, folder] = Reserve(root, seed);
     const bool imported = established && fs::create_directory(root / "legacy-imported");
@@ -81,12 +88,47 @@ inline Created Create(const fs::path& root, const fs::path& defaults, const fs::
                 if (fs::is_regular_file(legacy / name)) fs::copy_file(legacy / name, folder / name);
         }
         Write(folder / "ready", "Traffic profile v1\n");
-        if (imported) Write(root / "legacy-imported" / "owner.txt", std::to_string(id));
+        if (imported) {
+            const auto claim = root / "legacy-imported";
+            if (!loadedName.empty()) Write(folder / "legacy-source.txt", loadedName + "\n");
+            Write(claim / "owner.pending", std::to_string(id));
+            fs::rename(claim / "owner.pending", claim / "owner.txt");
+        }
         return {id, routes, imported};
     } catch (...) {
         // Leave an incomplete profile reserved; never attach a save to partial files.
-        if (imported && fs::is_empty(root / "legacy-imported")) fs::remove(root / "legacy-imported");
+        if (imported) {
+            const auto claim = root / "legacy-imported";
+            std::error_code ec;
+            fs::remove(claim / "owner.pending", ec);
+            if (fs::is_empty(claim, ec)) fs::remove(claim, ec);
+        }
         throw;
     }
+}
+// Retry the same pre-profile save after leaving without saving. The owner is
+// immutable. Routes() always clones it before exposing anything to the editor.
+inline Created ForUnidentifiedSave(const fs::path& root, const fs::path& defaults,
+                                   const fs::path& legacy, bool established,
+                                   std::uint32_t seed, const std::string& name) {
+    const auto claim = root / "legacy-imported";
+    if (established && !name.empty() && fs::is_regular_file(claim / "owner.txt")) {
+        std::uint32_t owner = 0;
+        std::ifstream input(claim / "owner.txt");
+        if (!(input >> owner) || !owner || owner > kMaxId || !(input >> std::ws).eof())
+            throw std::runtime_error("Invalid legacy traffic profile owner");
+        auto source = Folder(root, owner) / "legacy-source.txt";
+        // Old installations have no recorded save name. Only an explicit
+        // filename in the claim directory can associate that old baseline.
+        if (!fs::exists(source)) source = claim / "retry-save.txt";
+        if (fs::is_regular_file(source)) {
+            std::string previous;
+            std::ifstream receipt(source);
+            if (!std::getline(receipt, previous) || previous.empty())
+                throw std::runtime_error("Unreadable legacy traffic source");
+            if (SaveName(previous) == name) return {owner, Open(root, owner), true};
+        }
+    }
+    return Create(root, defaults, legacy, established, seed, name);
 }
 }

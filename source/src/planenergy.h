@@ -162,8 +162,7 @@ struct FloorProbeRequest {
     double snapshot = 0, x = 0, y = 0, z = 0, carX = 0, carY = 0, carZ = 0, carHeight = 0;
 };
 struct Driver {
-    std::vector<planscene::Scene::CheckedSpan> sweptTrail;
-    std::uint32_t sweepVehicle = 0, lastStopVehicle = 0;
+    std::uint32_t lastStopVehicle = 0;
     double stillSince = -1;
     bool physicalStallLogged = false;
     const char* lastStopReason = "";  // plan worker only
@@ -202,25 +201,6 @@ inline Driver& For(int slot) {
 }
 inline Driver& The() { return For(0); }
 
-inline void NoteCheckedPath(int slot, std::uint32_t vehicle, const planscene::Scene::CheckedSpan& span) {
-    auto& d = For(slot);
-    std::lock_guard lock(d.lock);
-    auto& points = d.sweptTrail;
-    if (d.sweepVehicle != vehicle || (!points.empty() && span.at < points.back().at)) {
-        d.sweepVehicle = vehicle;
-        points.clear();
-    }
-    std::erase_if(points, [&](const auto& old) { return span.at - old.at > 12; });
-    for (auto& old : points) {
-        if (std::hypot(old.x0-span.x0,old.y0-span.y0) < .5 &&
-            std::hypot(old.x1-span.x1,old.y1-span.y1) < .5 && std::fabs(old.z1-span.z1) < .5) {
-            old = span;
-            return;
-        }
-    }
-    if (points.size() >= 48) points.erase(points.begin());
-    points.push_back(span);
-}
 
 
 inline void TraceManagedHalt(Driver& d, const Snapshot& s, const energyplan::Result& p) {
@@ -383,7 +363,7 @@ inline void CALLBACK PlanWork(PTP_CALLBACK_INSTANCE inst, void* ctx) {
         // swept trail all describe the old surroundings. Dropped here; the plan below starts fresh at the destination. Plan decides nothing about the move.
         if (relocrebase::Take(d.relocSeen, s.relocation, s.vehicle)) {
             d.memory = {}; d.floorRetryUntil = 0; d.corridorShift = 0; d.corridorAt = -1; d.corridorMemory = {}; d.stillSince = -1; d.physicalStallLogged = false;
-            { std::lock_guard lk(d.lock); d.field.reset(); d.sweptTrail.clear(); d.sweepVehicle = 0; }
+            { std::lock_guard lk(d.lock); d.field.reset(); }
             logger::Write("OBS system=plan.energy event=rebased vehicle=%08X serial=%llu epoch=%llu to=%.2f,%.2f,%.2f reason=relocation_receipt_applied_plan_memory_corridor_field_and_swept_trail_dropped",
                 s.vehicle, static_cast<unsigned long long>(s.relocation.serial), static_cast<unsigned long long>(s.relocation.epoch), s.relocation.to[0], s.relocation.to[1], s.relocation.to[2]);
         }
@@ -393,10 +373,6 @@ inline void CALLBACK PlanWork(PTP_CALLBACK_INSTANCE inst, void* ctx) {
         auto line = [&](double dd) { return s.line[std::clamp(int(std::lround(dd)) + 20, 0, 100)]; };
         auto wanted = [&](double dd, double) { return s.floor[std::clamp(int(std::lround(dd / planrun::kStep)), 0, planrun::kSamples - 1)]; };
         auto scene = planinput::Scene(f, line, wanted, s.shapes.data(), int(s.shapes.size()));
-        {
-            std::lock_guard lock(d.lock);
-            if (d.sweepVehicle == s.vehicle) scene.checkedPath = d.sweptTrail;
-        }
         // CC-1: the line this car follows keeps a margin from the measured edges beside the lane (corridor.h). On wheels only.
         if (scene.route.size() >= 2 && scene.travel != 2 && s.car.mode == 0) {
             double cst, clat, chalf; scene.Route(s.car.x, s.car.y, cst, clat, chalf);

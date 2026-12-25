@@ -28,6 +28,5 @@ int main(){int checks=0,fail=0;auto check=[&](bool yes,const char* name){++check
     r.points={{0,0,0},{100,0,0},{100,200,0}};r.road.tiles.assign(3,{});r.road.height=0;
     const auto slots=trafficinitial::Route(r,16,{{1.5,20}});check(slots.size()==16,"eligible spans retain requested population");
     line=trafficroute::Build(r);for(const auto& slot:slots){const auto source=line.ToSource(slot.u);check(std::fabs(source-1)>.15,"birth stays outside corner buffer");check(std::fabs(source-1.5)>.09,"birth stays outside junction buffer");}
-    FvoTrafficPolicyV1 policy;check(trafficcoordinator::NexusPilot(&policy,false,false),"legacy paths choose Nexus pilot");policy.movement=1;check(!trafficcoordinator::NexusPilot(&policy,false,false),"locked lanes retain explicit control");policy.movement=0;check(!trafficcoordinator::NexusPilot(&policy,true,false)&&!trafficcoordinator::NexusPilot(&policy,false,true),"explicit travel and spatial constraints retain control");
     std::printf("road hybrid: %d checks, %d failures\n",checks,fail);return fail?1:0;
 }

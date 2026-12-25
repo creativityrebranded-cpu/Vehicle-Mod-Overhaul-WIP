@@ -3,6 +3,28 @@
 #include <cstdio>
 #include <limits>
 int main(){int checks=0,failed=0;auto check=[&](bool ok,const char* why){++checks;if(!ok){++failed;std::printf("FAIL %s\n",why);}};
+    using trafficpair::SeatObservable;
+    check(!SeatObservable(true,1.1,800)&&!SeatObservable(true,0.2,180),"aboard distant driver animation can stream out");
+    check(SeatObservable(true,1.1,179)&&SeatObservable(true,10,800)&&SeatObservable(false,1,800)&&
+          SeatObservable(true,NAN,300),"local and separated driver checks stay active");
+    using trafficpair::SupportAt;
+    using trafficpair::MayRetryTrip;
+    check(!SupportAt(10,3,9,0,4100,4000,8.0).Airborne(),"wheel gap alone cannot override a supporting road deck");
+    check(!SupportAt(10,3,0,10,4100,0,0).Airborne(),"known terrain prevents a mistaken freeze");
+    check(!SupportAt(10,0,0,0,4100,4000,8.0).Airborne(),"large rail gap alone is not a world floor");
+    const auto deck=SupportAt(-98,3,-120,-118,4100,4000,0.1);
+    check(deck.Grounded()&&!deck.Airborne(),"measured road deck outranks terrain and nav below");
+    check(SupportAt(-98,3,-99,-118,4100,0,0).Grounded(),"nav level wins over terrain without a wheel sample");
+    check(SupportAt(-98,2,0,-118,4100,0,0).Airborne(),"baked-only fallback for an older core");
+    check(SupportAt(-98,2,0,-118,4100,1000,0).Airborne(),"old measurements cannot establish support");
+    check(!SupportAt(-98,0,0,0,4100,0,0).known,"unknown ground proves neither support nor air");
+    check(!SupportAt(-98,1,NAN,0,4100,4000,NAN).known,"invalid samples remain unknown");
+    check(SupportAt(-98,3,NAN,-118,4100,0,0).Airborne(),"nonfinite nav permits valid terrain evidence");
+    check(!SupportAt(-98,3,-78,-118,4100,0,0).Airborne(),"higher floor cannot establish airborne");
+    check(MayRetryTrip(true,true,true,true,1,5),"fall hold alone does not permanently block a seated trip");
+    check(!MayRetryTrip(true,true,false,true,1,5),"a staged birth remains held");
+    check(!MayRetryTrip(true,true,true,false,1,5)&&!MayRetryTrip(false,true,true,true,1,5),"broken, world or unseated pairs cannot retry");
+    check(!MayRetryTrip(true,true,true,true,5,5)&&MayRetryTrip(true,false,false,true,4,5),"normal bounded retry policy retained");
     for(unsigned gen=0;gen<256;++gen)check(!trafficpair::Body((gen<<24)|0xffffff),"every invalid body generation is rejected");
     check(!trafficpair::Body(0)&&trafficpair::Body(0x0200402e),"unset body rejected, real generation/index accepted");
     check(!trafficpair::ReadyAt(true,false,true,1,0),"invisible driver is not seated proof");
@@ -35,22 +57,12 @@ int main(){int checks=0,failed=0;auto check=[&](bool ok,const char* why){++check
     check(JudgePair(true,true,false,true,1.0,false,false)==Bad::NoPilotInAir,"seated in the air with no pilot");
     check(trafficpair::JudgeShown(true,true,7.9,3,false)==trafficpair::Seen::Seated,"sitting in a long vehicle, 7.9 m from its centre: seated");
     check(trafficpair::JudgeShown(true,true,7.9,0,false)==trafficpair::Seen::Apart&&trafficpair::JudgeShown(true,true,9,3,false)==trafficpair::Seen::Apart,"not sitting, or beyond any seat: away");
-    using trafficpair::FlyWithoutDriverModel;using trafficpair::LandForMissingModel;
-    check(FlyWithoutDriverModel(true,true,false,true,190),"far, following, aboard, driver model out of the cells: flies on");
-    check(!FlyWithoutDriverModel(true,true,false,true,179)&&!FlyWithoutDriverModel(false,true,false,true,190),"near, or still boarding: does not");
-    check(!FlyWithoutDriverModel(true,false,false,true,190)&&!FlyWithoutDriverModel(true,true,true,true,190)&&!FlyWithoutDriverModel(true,true,false,false,190),"no vehicle model, driver model present, or not aboard: does not");
-    check(LandForMissingModel(true,false,trafficpair::kMissingModelLandMs+1,100),"near, past the wait with no driver model: lands");
-    check(!LandForMissingModel(true,false,trafficpair::kMissingModelLandMs,100)&&!LandForMissingModel(true,false,60000,190)&&!LandForMissingModel(false,false,60000,100)&&!LandForMissingModel(true,true,60000,100),"too soon, far, no vehicle model, or the driver is there: does not");
-    {using trafficpair::DriverMayShow;using S=trafficpair::Seen;
-     check(DriverMayShow(false,false,false,S::Seated,3,true,false),"sitting at the vehicle: seen");
-     check(!DriverMayShow(false,false,false,S::Seating,0,true,false)&&!DriverMayShow(false,false,false,S::Apart,3,true,false)&&!DriverMayShow(false,false,false,S::Alone,3,true,false),"at the seat not sitting, away, or with no vehicle model: never seen");
-     check(!DriverMayShow(false,false,false,S::Air,0,true,false),"out and up in the air: never seen");
-     check(DriverMayShow(false,false,false,S::Out,0,false,false),"out and standing on the ground: a real person, seen");
-     check(DriverMayShow(true,false,false,S::Air,0,true,false)&&DriverMayShow(false,true,false,S::Apart,1,true,false)&&DriverMayShow(false,false,true,S::Apart,0,true,false),"dead, on their way out, or the player's now: always seen");
-     check(DriverMayShow(false,false,false,S::Seating,4,false,false),"getting out at the ground (pulled out, parked): seen");
-     check(!DriverMayShow(false,false,false,S::Seating,4,true,false),"standing up in the air: never seen");
-     check(DriverMayShow(false,false,false,S::Air,0,true,true)&&!DriverMayShow(false,false,false,S::Apart,0,true,true),"thrown out in a fight: seen; still linked and adrift in one: hidden");}
-    using trafficpair::DriverNeedsPass;using trafficpair::DriverSkipsCellCheck;using trafficpair::DriverDropsModel;using trafficpair::DriverCountsAsNear;
+    using trafficpair::FarReleasable;
+    check(FarReleasable(true,true,false,190)&&FarReleasable(true,true,false,180),"far release: linked, vehicle model, no driver model, past reach");
+    check(!FarReleasable(true,true,false,179)&&!FarReleasable(false,true,false,190),"far release: near, or no seat link: no");
+    check(!FarReleasable(true,false,false,190)&&!FarReleasable(true,true,true,190),"far release: no vehicle model, or driver model present: no");
+    check(!FarReleasable(true,true,false,std::numeric_limits<double>::quiet_NaN())&&!FarReleasable(true,true,false,std::numeric_limits<double>::infinity()),"far release: unknown distance: no");
+    using trafficpair::DriverNeedsPass;using trafficpair::DriverDropsModel;using trafficpair::DriverCountsAsNear;
     check(DriverNeedsPass(true,true,true,false),"a driver on a job, vehicle held with a model: enters the far cell");
     check(!DriverNeedsPass(false,true,true,false)&&!DriverNeedsPass(true,false,true,false)&&!DriverNeedsPass(true,true,false,false),"anyone else, a vehicle not held, or a vehicle with no model: stays out");
     check(!DriverNeedsPass(true,true,true,true),"already there: not entered twice");
@@ -62,8 +74,6 @@ int main(){int checks=0,failed=0;auto check=[&](bool ok,const char* why){++check
     check(trafficpair::DriverNeedsModelRequest(true,true,true,false,false),"a passed driver without a model requests the native loader");
     check(!trafficpair::DriverNeedsModelRequest(true,true,true,false,true),"an outstanding native load must not be submitted again");
     check(!trafficpair::DriverNeedsModelRequest(false,true,true,false,false)&&!trafficpair::DriverNeedsModelRequest(true,false,true,false,false)&&!trafficpair::DriverNeedsModelRequest(true,true,false,false,false)&&!trafficpair::DriverNeedsModelRequest(true,true,true,true,false),"load requests need far membership, a held loaded vehicle, and a missing driver model");
-    check(DriverSkipsCellCheck(true,true),"in the far cell: the actor update's unload out of the grid is skipped");
-    check(!DriverSkipsCellCheck(false,true)&&!DriverSkipsCellCheck(true,false),"not listed (a broken pair), or in an ordinary cell: the game's own check runs");
     check(DriverCountsAsNear(true,true,true),"a passed driver answers near, so entering does not queue its model's removal and the loader serves it");
     check(!DriverCountsAsNear(false,true,true)&&!DriverCountsAsNear(true,false,true),"anyone else: the game's own answer");
     check(!DriverCountsAsNear(true,true,false),"no vehicle model: the game's answer, so no driver model is loaded alone in the sky");
@@ -111,16 +121,6 @@ int main(){int checks=0,failed=0;auto check=[&](bool ok,const char* why){++check
     check(HideShown(Seen::Alone,true,false,15000)&&HideShown(Seen::Apart,true,false,16000),"traffic driver, no job, 15 s with no vehicle: hidden");
     check(!HideShown(Seen::Alone,true,false,14999)&&!HideShown(Seen::Alone,true,true,60000)&&!HideShown(Seen::Alone,false,false,60000),"too soon, a pilot owns them, or not made by traffic: left alone");
     check(!HideShown(Seen::Out,true,false,60000)&&!HideShown(Seen::Air,true,false,60000)&&!HideShown(Seen::Seating,true,false,60000),"got out, or at the seat: never hidden");
-    {   // Braking for a returned driver is bounded, once per spell out of the seat.
-        using namespace trafficpair;
-        unsigned long long since=0;
-        check(!SeatBrake(false,since,1000)&&since==0,"seated: no brake");
-        check(SeatBrake(true,since,2000)&&since==2000,"out of the seat: brakes, timer started");
-        check(SeatBrake(true,since,2000+kSeatBrakeMs-1),"still braking just inside the limit");
-        check(!SeatBrake(true,since,2000+kSeatBrakeMs),"limit reached: flies on");
-        check(!SeatBrake(true,since,2000+kSeatBrakeMs*5)&&since==2000,"stays released, never brakes again while still unseated");
-        check(!SeatBrake(false,since,90000)&&since==0&&SeatBrake(true,since,91000),"a later spell gets its own limit");
-    }
     {   // Model teardowns are spread out; nothing near the player waits.
         using namespace trafficpair;
         HidePace pace;
@@ -134,6 +134,19 @@ int main(){int checks=0,failed=0;auto check=[&](bool ok,const char* why){++check
         sent=0;for(unsigned long long t=3000;t<13000;t+=50)if(MayHide(true,500,1,pace,t))++sent;
         check(sent>=38&&sent<=42,"about 4 a second over 10 s");
         pace=HidePace{};check(MayHide(true,500,1,pace,600000),"the first one after a quiet spell goes");
+    }
+    {   // FG-1: air needs every floor reading to agree; a fall-held pair always has a way out.
+        using namespace trafficpair;
+        check(!Airborne(true,0.0,false,0,true,20.0),"FG-1 on a deck: the car's own gap 0 wins over terrain 20 m below");
+        check(!Airborne(false,0,true,0.4,true,20.0),"FG-1 level-aware floor at the deck: not in the air");
+        check(Airborne(false,0,true,9.0,true,20.0)&&Airborne(true,9.0,true,9.0,false,0),"FG-1 every reading high: in the air");
+        check(!Airborne(false,0,false,0,false,0),"FG-1 unknown floor is not air (AP-1)");
+        check(FallHeldNext(true,0,5)==FallHeld::NewTrip&&FallHeldNext(true,5,5)==FallHeld::Fault&&FallHeldNext(false,0,5)==FallHeld::Fault,"FG-1 seated: new trip until restarts run out; else Health's fact");
+    }
+    {   // RA-1: one restore rule; a seated pair saved in the air is seated and given a trip, never left waiting for a pilot.
+        using namespace trafficpair;
+        check(RestoredStart(true)==Restore::Seat,"RA-1 seated restored pair goes seat check -> trip -> handoff");
+        check(RestoredStart(false)==Restore::Watch,"RA-1 driver out: watched, as before");
     }
     std::printf("trafficpair/owner: %d checks, %d failures\n",checks,failed);return failed?1:0;
 }

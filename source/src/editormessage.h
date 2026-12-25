@@ -146,7 +146,6 @@ public:
     int PageCount() const { return int(pages_.size()); }
     const std::string& Title() const { return title_; }
     const std::vector<std::string>& Lines() const { static const std::vector<std::string> none; return open_ && page_ < int(pages_.size()) ? pages_[std::size_t(page_)] : none; }
-    int Opened() const { return opened_; }
     int Closed() const { return closed_; }
 
     // Opens the panel on page 1 (a second Show while open replaces it: the Readme button pressed twice is still one open panel).

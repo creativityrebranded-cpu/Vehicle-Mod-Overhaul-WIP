@@ -72,10 +72,9 @@ template <class Project> int Pick(const std::vector<routehazard::Box>& boxes, Pr
 // ---- height and base: a box is z (centre) and hz (half height); "base" is z - hz, "height" is 2 hz ----
 inline double Base(const routehazard::Box& b) { return b.z - b.hz; }
 inline double Height(const routehazard::Box& b) { return 2 * b.hz; }
-inline void SetHeight(routehazard::Box& b, double height) { const double base = Base(b); b.hz = std::clamp(height * .5, routehazard::kMinHalf, routehazard::kMaxHalf); b.z = base + b.hz; }  // the base stays, the top moves
-inline void SetBase(routehazard::Box& b, double base) { b.z = base + b.hz; }                                                                                                               // the height stays
+// the height stays
 inline void Raise(routehazard::Box& b, double dz) { b.z += dz; }
-constexpr double kRaiseStep = 1.0, kRaiseBig = 5.0;  // PgUp / PgDn (and the wheel near it): the editor's 5 / 25 m steps are too coarse for a box, same 1 : 5 shape
+constexpr double kRaiseStep = 1.0;  // PgUp / PgDn (and the wheel near it): the editor's 5 / 25 m steps are too coarse for a box, same 1 : 5 shape
 
 // ---- the two-click placement (the user's flow): click 1 sets it down, click 2 sets length and direction, Escape cancels ----
 struct Placing { bool active = false; double x = 0, y = 0, base = 0; };
@@ -97,20 +96,5 @@ inline bool Commit(Placing& p, double x1, double y1, double across, double heigh
     out = FromLine(p.x, p.y, p.base, x1, y1, across, height, fallbackYaw); Cancel(p); return true;
 }
 
-// ---- selection bookkeeping: picks are box indices of the shown route ----
-// A box at `erased` is gone: later picks move one down, a pick of the erased one disappears.
-inline void AfterErase(std::vector<int>& picks, int erased) {
-    picks.erase(std::remove(picks.begin(), picks.end(), erased), picks.end());
-    for (int& i : picks) if (i > erased) --i;
-}
 inline int AfterEraseOne(int selected, int erased) { return selected == erased ? -1 : selected > erased ? selected - 1 : selected; }
-// A group move or turn of the editor (dx, dy, dz, a turn about (cx, cy) clockwise degrees): the box's position follows, its heading turns with it.
-inline void GroupTurn(routehazard::Box& b, double dx, double dy, double dz, double cx, double cy, double clockwiseDeg) {
-    if (clockwiseDeg != 0) {
-        const double r = clockwiseDeg * routehazard::kPi / 180.0, s = std::sin(r), c = std::cos(r), ox = b.x - cx, oy = b.y - cy;
-        b.x = cx + ox * c + oy * s; b.y = cy - ox * s + oy * c;   // clockwise seen from above
-        b.yaw = std::fmod(b.yaw + clockwiseDeg + 720.0, 360.0);
-    }
-    b.x += dx; b.y += dy; b.z += dz;
-}
 }

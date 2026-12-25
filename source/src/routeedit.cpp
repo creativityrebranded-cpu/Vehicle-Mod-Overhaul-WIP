@@ -1,3 +1,5 @@
+#include "worldroad.h"
+#include "trafficground.h"
 #include "networkpreview.h"
 #include "crash.h"  // breadcrumbs: the F7 editor's work inside the game's movie advance (2026-11-11 06:01:56 UI crash right after Test)
 #include "laneline.h"
@@ -344,37 +346,8 @@ namespace routeedit
 			__except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 		}
 
-		// ---- Turning the map (2026-10-30, the user: "the map should be able to rotate"; notes/traffic-manager-stage2-20261030/RESULT.md) ----
-		// StarMap::SurfaceMapState keeps yaw at +0x8F4 and pitch at +0x8F0, in degrees; its update (FUN_1416da0b0) builds the camera
-		// from them every frame. FUN_1416dca30 sets yaw (mod 360) and moves the native markers with it. The right button is the map's
-		// own "rotate", but outdoors (FUN_1416d5cd0 false) it only spins yaw by circling the screen centre and never tilts: that is the
-		// locked feeling. While the editor's right-drag runs, the editor owns both angles (set just before the update, so the native
-		// spin from the same drag is overwritten); otherwise the game's angle is left alone (the gamepad's right stick still turns it).
-		// Pitch stays inside the game's own fSurfaceMapPitchMin/MaxAngleDegrees (10 and 85 in 1.16.244).
-		constexpr std::uint32_t kRvaSetYaw = 0x016DCA30, kRvaPitchMin = 0x05F36208, kRvaPitchMax = 0x05F36228;
 		std::atomic<bool> g_orbitOn{ false }, g_orbitOnce{ false };
 		std::atomic<float> g_orbitYaw{ 0 }, g_orbitPitch{ 45 }, g_mapYaw{ 0 }, g_mapPitch{ 45 }, g_pitchMin{ 10 }, g_pitchMax{ 85 };
-		void ApplyOrbit(uptr state)
-		{
-			__try {
-				const float lo = *reinterpret_cast<const float*>(game::Base() + kRvaPitchMin), hi = *reinterpret_cast<const float*>(game::Base() + kRvaPitchMax);
-				if (std::isfinite(lo) && std::isfinite(hi) && lo < hi && lo >= -90.f && hi <= 90.f) { g_pitchMin = lo; g_pitchMax = hi; }
-				float& yaw = *reinterpret_cast<float*>(state + 0x8F4);
-				float& pitch = *reinterpret_cast<float*>(state + 0x8F0);
-				// As the game's own auto-rotate: only with the map's terrain (+0x8E8) and camera rig (+0x78) in place.
-				const bool ready = *reinterpret_cast<const uptr*>(state + 0x8E8) && *reinterpret_cast<const uptr*>(state + 0x78);
-				if (ready && (g_orbitOn.load() || g_orbitOnce.exchange(false))) {
-					const float want = g_orbitYaw.load();
-					if (std::isfinite(want) && std::fabs(std::remainder(want - yaw, 360.f)) > 0.01f)
-						reinterpret_cast<void (*)(uptr, float)>(game::Base() + kRvaSetYaw)(state, want);
-					const float p = g_orbitPitch.load();
-					if (std::isfinite(p)) pitch = std::clamp(p, g_pitchMin.load(), g_pitchMax.load());
-				}
-				if (std::isfinite(yaw)) g_mapYaw = yaw;
-				if (std::isfinite(pitch)) g_mapPitch = pitch;
-			}
-			__except (EXCEPTION_EXECUTE_HANDLER) {}
-		}
 
 		void MapUpdateDetour(uptr state, uptr a2, float dt)
 		{
@@ -619,9 +592,26 @@ namespace routeedit
 		void GroupDelete();
 
 		// Every route has its own colour (2026-10-30, the user): its own if it chose one, else by its place in the list.
-		constexpr unsigned kRouteColors[] = { 0x6FE0D0, 0x7FB2E6, 0xB79CF2, 0xF08AC0, 0xB8E06A, 0xF4F0D8, 0x5FD3F5, 0xD9A5FF };
-		constexpr int kRouteColorCount = int(sizeof(kRouteColors) / sizeof(kRouteColors[0]));
-		unsigned RouteColor(const trafficdata::Route& r, int index) { return r.color ? r.color : kRouteColors[(index % kRouteColorCount + kRouteColorCount) % kRouteColorCount]; }
+		// The line says what the route is (2026-12-24, the user): air routes cyan, ground routes orange.
+		constexpr unsigned kAirRouteColor = 0x29D3FF, kGroundRouteColor = 0xFF9F1C;
+		unsigned RouteColor(const trafficdata::Route& r, int index) {  // colour tells routes apart (2026-12-24); ground or air is the line style
+			static constexpr unsigned kByPlace[]{ kGroundRouteColor, kAirRouteColor, 0x7DBE6A, 0xB59BD6, 0xF06292, 0xFFE066, 0x4DD0C8, 0xB0BEC5 };
+			return r.color ? r.color : kByPlace[std::size_t(index < 0 ? 0 : index) % std::size(kByPlace)];
+		}
+		// A Drive-only ground route is drawn where its cars drive: snapped downward only onto the surface below the line
+		// (never pulls a point inside a tunnel or under a bridge upward onto a roof).
+		double DrawnFloor(double x, double y, double lineZ) {
+			worldroad::Road road; double z = 0;
+			for (double ref = lineZ; ref >= lineZ - 200.0; ref -= 9.0)
+				if (worldroad::At(x, y, ref, 4.5, road) && road.z <= lineZ + 0.3) return road.z + 0.15;
+			return cellbake::Ground(x, y, z) && z <= lineZ + 0.3 ? z + 0.15 : lineZ;
+		}
+		// Ground (Drive-only) routes snap to the surface and draw dotted; Mixed (Both) and Air (Hover / IsAir) keep authored Z.
+		bool RouteFlies(const trafficdata::Route& r) {
+			if (r.travel == routepolicy::Travel::Drive) return false;
+			if (r.travel == routepolicy::Travel::Hover || r.travel == routepolicy::Travel::Both) return true;
+			return trafficdata::IsAir(r);
+		}
 		int ShownIndex()
 		{
 			if (g_ed.draft) return g_ed.draftIndex >= 0 ? g_ed.draftIndex : int(g_ed.file.routes.size());
@@ -640,7 +630,7 @@ namespace routeedit
             t.restrictions=r.restrictions;t.journey=r.journey;t.lanePlan=r.lanePlan;t.spacePlan=r.spacePlan;t.road=r.road;t.end=r.end;t.hazards=r.hazards;t.travel=r.travel;t.sections=r.sections;t.corridor=r.corridor;
 			t.name = r.id; t.label = r.label; t.world = r.world.empty() ? world : r.world; t.ring = r.ring; t.shape = r.shape;
 			t.tilt = r.tilt; t.tiltToward = r.tiltToward; t.points = r.points; t.rounding=r.rounding; t.closed = r.closed; t.removed = r.removed;
-			t.lanes = r.lanes; t.speed = r.speed; t.width = r.width; t.schedule = r.schedule; t.test = r.test; t.color = r.color; t.exclude = r.exclude; t.role = r.role; t.group = r.group;
+			t.lanes = r.lanes; t.speed = r.speed; t.width = r.width; t.schedule = r.schedule; t.test = r.test; t.color = r.color; t.air = r.air; t.exclude = r.exclude; t.role = r.role; t.group = r.group;
             if(!t.lanePlan.enabled&&t.lanePlan.unsupported.empty()){auto city=g_ed.file.city;city.world=t.world;t.lanePlan=trafficdata::LaneDefaults({city},g_ed.routeGroups,t);}
 			return t;
 		}
@@ -648,7 +638,7 @@ namespace routeedit
 		{
 			routefiles::Route r;
             r.id = t.name; r.label = t.label; r.points = t.points; r.rounding=t.rounding;r.restrictions=t.restrictions;r.journey=t.journey;r.spacePlan=t.spacePlan;r.road=t.road;r.end=t.end;r.hazards=t.hazards;r.lanePlan=t.lanePlan.inherited?laneplan::Plan{}:t.lanePlan;r.lanePlan.vehicles=t.lanePlan.vehicles;r.lanePlan.transforms=t.lanePlan.transforms;r.travel=t.travel;r.sections=t.sections;r.corridor=t.corridor; r.closed = t.closed; r.lanes = t.lanes; r.speed = t.speed;
-			r.width = t.width; r.schedule = t.schedule; r.test = t.test; r.color = t.color; r.exclude = t.exclude; r.role = t.role; r.group = t.group;
+			r.width = t.width; r.schedule = t.schedule; r.test = t.test; r.color = t.color; r.air = t.air; r.exclude = t.exclude; r.role = t.role; r.group = t.group;
 			r.world = t.world == EditorKey() ? std::string() : t.world;
 			r.ring = t.ring; r.shape = t.shape; r.tilt = t.tilt; r.tiltToward = t.tiltToward; r.removed = t.removed;
 			return r;
@@ -906,29 +896,6 @@ namespace routeedit
             Status(std::string(routeschedule::LevelName(level)) + " range " + std::to_string(band.low) + "-" + std::to_string(band.high) + " (Save keeps it)");
             return true;
         }
-		// Warnings that never block a save; the blocking problems are routeeditor::Validate's.
-		std::vector<std::string> Warnings(const trafficdata::Route& r)
-		{
-			std::vector<std::string> w;
-			const auto& p = r.points;
-			const std::size_t n = p.size();
-			for (std::size_t i = 0; i + 1 < n || (r.closed && i < n && n > 2); ++i) {
-				const auto& a = p[i]; const auto& b = p[(i + 1) % n];
-				const double flat = std::hypot(b.x - a.x, b.y - a.y);
-				if (flat < 15) { w.push_back("points " + std::to_string(i + 1) + " and " + std::to_string((i + 1) % n + 1) + " are under 15 m apart"); break; }
-				if (std::fabs(b.z - a.z) > flat) { w.push_back("a climb steeper than 45 degrees after point " + std::to_string(i + 1)); break; }
-			}
-			for (std::size_t i = 0; i < n && n > 2; ++i) {
-				if (!r.closed && (i == 0 || i + 1 == n)) continue;
-				const auto& a = p[(i + n - 1) % n]; const auto& b = p[i]; const auto& c = p[(i + 1) % n];
-				const double ux = b.x - a.x, uy = b.y - a.y, vx = c.x - b.x, vy = c.y - b.y;
-				const double lu = std::hypot(ux, uy), lv = std::hypot(vx, vy);
-				if (lu < 1e-6 || lv < 1e-6) continue;
-				if ((ux * vx + uy * vy) / (lu * lv) < -0.5) { w.push_back("a sharp turn (over 120 degrees) at point " + std::to_string(i + 1)); break; }
-			}
-			w.push_back("buildings, terrain and landing ground are not checked from the map; use Test route");
-			return w;
-		}
 		const char* IssueText(routeeditor::Issue i)
 		{
 			switch (i) {
@@ -1117,18 +1084,6 @@ namespace routeedit
 			if (vehicle_probe::CastNow(a, b, 0x22806, h) != 1) return -1;
 			if (!h.hit || !std::isfinite(h.z)) return 0;
 			hitZ = h.z; return 1;
-		}
-		// Is (x, y, z) inside the ground? The surface seen from high above is over it AND nothing solid is below it (a point under a
-		// bridge or a skywalk has ground below, so it is not refused). -1: rays not available.
-		int Buried(double x, double y, double z, double& top)
-		{
-			const int above = DownRay(x, y, z + 1500.0, z - 1500.0, top);
-			if (above < 0) return -1;
-			if (above == 0 || top <= z + 0.5) return 0;
-			double below = 0;
-			const int under = DownRay(x, y, z, z - 1500.0, below);
-			if (under < 0) return -1;
-			return under == 0 ? 1 : 0;
 		}
 		// The game's own terrain height at (x, y), from the heightfield the map itself reads (2026-10-30, the user: past the loaded cells the height line was gone and
 		// points were "operating blind"): rays and the baked grid only know ~25 cells round the player, this knows the terrain window. No buildings. False outside the window.
@@ -2076,7 +2031,6 @@ namespace routeedit
 		}
 		constexpr double kUnit = 1.5;       // px per stroke-font grid unit: letters 9 px high, 9 px apart (Future face, 2026-11-11)
 		static_assert(strokefont::kAdvance * kUnit == f7layers::kLetterPx, "f7layers::kLetterPx must match the editor's letter advance");
-		constexpr double kButtonW = 124;    // a label of 11 letters and its key (Layout)
 		constexpr double kLine = 16;        // px between text lines
 		// Queues one line of text (top-left x, y), cut to `width`; map labels are redrawn every frame, panel text on change.
 		void Text(uptr, const std::string& text, double x, double y, unsigned color, double width = 300, bool map = false, double unit = kUnit)
@@ -2189,26 +2143,6 @@ namespace routeedit
 			if (!routemap::Screen01(c, p, x01, y01, depth)) return false;
 			x = g_ui.ax * x01 + g_ui.bx; y = g_ui.ay * (1.0 - y01) + g_ui.by;
 			return std::isfinite(x) && std::isfinite(y) && std::fabs(x) < 1e5 && std::fabs(y) < 1e5;
-		}
-		// Our layer's cursor and the engine's cursor: two samples far enough apart on an axis give its scale and offset.
-		void CalibrateAxis(double screen, double local, double size, double& refS, double& refL, double& a, double& b, bool& done, const char* axis)
-		{
-			if (refS < 0) { refS = screen; refL = local; return; }
-			const double ds = screen - refS;
-			if (std::fabs(ds) < 0.15) return;
-			const double na = (local - refL) / ds, nb = local - na * screen;
-			refS = screen; refL = local;
-			if (!(na > 0.6 * size && na < 1.7 * size)) return;
-			if (!done || std::fabs(na - a) > 2 || std::fabs(nb - b) > 2)
-				logger::Write("Route editor: screen -> overlay %s = %.1f s + %.1f (stage size %.0f)", axis, na, nb, size);
-			a = na; b = nb; done = true;
-		}
-		void Calibrate(const routemap::Camera& c, double lx, double ly)
-		{
-			if (!(c.width > 0) || !(c.height > 0)) return;
-			CalibrateAxis(c.mouseX / c.width, lx, g_ui.width, g_ui.refScreenX, g_ui.refLocalX, g_ui.ax, g_ui.bx, g_ui.calX, "x");
-			CalibrateAxis(c.mouseY / c.height, ly, g_ui.height, g_ui.refScreenY, g_ui.refLocalY, g_ui.ay, g_ui.by, g_ui.calY, "y");
-			g_ui.calibrated = g_ui.calX && g_ui.calY;
 		}
 
 		// ---- Parking (2026-10-29, the user: vehicles at the landing spots; spawned, "find a spawn approach that works best") ----
@@ -3111,7 +3045,7 @@ namespace routeedit
 				choice("Parked for", { { kStayShort, "2 min", a.stay == 120 }, { kStayLong, "10 min", a.stay == 600 }, { kStayNeeded, "Until", a.stay != 120 && a.stay != 600 } }, true);
 				choice("When full", { { kFullQueue, "Queue", a.full == "queue" }, { kFullCircle, "Circle", a.full == "circle" }, { kFullOn, "Go on", a.full == "on" } }, true);
 				action("Who parks", a.routes.empty() ? std::string("All routes") : RouteLabel(a.routes.front()), kWhoParks, "Change", true);
-				line(a.purpose == "taxi" ? "Taxi: only routes with the Taxi role land here." : a.purpose == "depot" ? "Depot: only routes with the Cargo role land here." : "Stop: routes land here, but not Cargo, Taxi or Patrol.", kDim);
+				line(a.purpose == "taxi" ? "Taxi stand: allow your Taxi route in Who parks. Civilians can share it." : a.purpose == "depot" ? "Depot: only routes with the Cargo role land here." : "Stop: routes land here, but not Cargo, Taxi or Patrol.", kDim);
 				button(kDeletePoint, x0, y, 150, 24, "Delete", false, true, 7);
 				button(kPlaceDone, x0 + kInner - 150, y, 150, 24, "Done", true, true, 0);
 				y += 32;
@@ -3480,7 +3414,7 @@ namespace routeedit
 					stepper("Route height", kRouteDown, hr, kRouteUp, true);
 					stepper("Route turn", kTurnLeft, "15 deg", kTurnRight, !ring);
 					{ char across[32]; std::snprintf(across, sizeof across, "%.0f m wide", routeeditor::Across(*shown)); stepper("Size", kSizeDown, across, kSizeUp, true); }
-					action("Colour", "", kColor, "Next  U", true, RouteColor(*shown, ShownIndex()));
+					action("Type", trafficdata::IsAir(*shown) ? "Air route" : "Ground route", kColor, trafficdata::IsAir(*shown) ? "Make ground  U" : "Make air  U", true, RouteColor(*shown, ShownIndex()));
 					action("Name", shown->label.empty() ? shown->name : shown->label, kRename, "Rename F2", true);
 					button(kJoin, x0, y, 150, 24, "Merge routes", false, !ring, 0);
 					button(kSplit, x0 + kInner - 150, y, 150, 24, "Disconnect", false, !ring, 0);
@@ -3767,13 +3701,9 @@ namespace routeedit
 			if (!shown) { Status("Select a route to copy first"); return; }
 			trafficdata::Route t = *shown;
 			const std::string base = t.label.empty() ? t.name : t.label;
-			const unsigned was = RouteColor(*shown, ShownIndex());
-			int at = 0;
-			for (int i = 0; i < kRouteColorCount; ++i) if (kRouteColors[i] == was) at = i;
 			t.label = routefiles::CleanLabel(base + " copy");
 			t.name = routefiles::NewId(t.label, TakenIds());
 			t.world = EditorKey(); t.removed = false; t.test = false;
-			t.color = kRouteColors[(at + 1) % kRouteColorCount];
 			double fx, fy; Forward(c, fx, fy);
 			t = routeeditor::Translated(t, 40 * fy, -40 * fx, 0);
 			g_ed.draft.emplace(t);
@@ -3853,15 +3783,11 @@ namespace routeedit
 			if (cut.pieces.size() == 1 && cut.pieces[0].points.size() == r.points.size() && !r.closed) { Status("A route's own end has nothing to disconnect: pick a point between its ends"); return; }
 			PushSnap();
 			const std::string base = r.label.empty() ? r.name : r.label;
-			int colorAt = 0;
-			for (int k = 0; k < kRouteColorCount; ++k) if (kRouteColors[k] == RouteColor(r, ShownIndex())) colorAt = k;
 			std::vector<std::string> names{ r.name };
 			for (std::size_t i = 1; i < cut.pieces.size(); ++i) {
 				auto& b = cut.pieces[i];
 				b.label = routefiles::CleanLabel(base + " " + std::to_string(i + 1));
 				b.name = routefiles::NewId(b.label, TakenIds());
-				colorAt = (colorAt + 1) % kRouteColorCount;
-				b.color = kRouteColors[colorAt];
 				g_ed.file.routes.push_back(FromTd(b));
 				g_ed.shifts[b.name] = g_ed.draftShift;
 				names.push_back(b.name);
@@ -4410,7 +4336,7 @@ namespace routeedit
 				auto r = g_ed.draft->Value();
 				r.role = r.role == "taxi" ? "cargo" : r.role == "cargo" ? "patrol" : r.role == "patrol" ? "" : "taxi";
 				g_ed.draft->Edit(r);
-				Status(r.role == "taxi" ? "Taxi: its vehicles land only at landing areas with the Taxi purpose" : r.role == "cargo" ? "Cargo: its vehicles fly at 80% speed and land only at Depots" :
+				Status(r.role == "taxi" ? "Taxi traffic: set Taxi stands at least 150 m apart. This role does not summon a ride." : r.role == "cargo" ? "Cargo: its vehicles fly at 80% speed and land only at Depots" :
 					r.role == "patrol" ? "Patrol: its vehicles only fly laps and don't use landing areas" : "Civilian: its vehicles land at any area but a Depot");
 				break;
 			}
@@ -4624,12 +4550,9 @@ namespace routeedit
 			case kColor: {
 				if (!EnsureDraft()) break;
 				auto r = g_ed.draft->Value();
-				const unsigned now = RouteColor(r, ShownIndex());
-				int at = 0;
-				for (int i = 0; i < kRouteColorCount; ++i) if (kRouteColors[i] == now) at = i;
-				r.color = kRouteColors[(at + 1) % kRouteColorCount];
+				r.air = trafficdata::IsAir(r) ? 0 : 1;
 				g_ed.draft->Edit(r);
-				Status("Route colour changed (Save to keep)");
+				Status(r.air ? "Air route: it keeps the heights you set (Save to keep)" : "Ground route: it is laid on the surface under it (Save to keep)");
 				break;
 			}
 			case kNew: NewRoute(); break;
@@ -5575,14 +5498,28 @@ namespace routeedit
                 }
                 legend.boxes = g_dock.on && g_dock.level == f7dock::Tile;
                 const auto text = roadvisual::Legend(legend);
-                if (!text.empty()) MapNote(text, vl + 14, vb - 34, 0xBFD9E8, std::max(200.0, std::min(900.0, vr - vl - 28)));
+                const double legendY = (g_dock.on && g_dock.rect.h > 0) ? std::min(vb - 34.0, g_dock.rect.y - 26.0) : (vb - 34.0);
+                if (!text.empty()) MapNote(text, vl + 14, legendY, 0xBFD9E8, std::max(200.0, std::min(900.0, vr - vl - 28)));
             }
             static ULONGLONG factsLogAt = 0; static std::string factsRoute;
             if (factsRoute != r.name || GetTickCount64() - factsLogAt >= 5000) { factsRoute = r.name; factsLogAt = GetTickCount64();
                 logger::Write("OBS system=f7.draw event=route_facts route=%s road=%d ring=%d lanes=%d footprint_m=%.1f arrows=%d tile_tags=%d travel=%s reason=settings_visible_on_map", r.name.c_str(), road ? 1 : 0, r.ring ? 1 : 0, laneCount, footprint, arrows, tags, roadvisual::TravelWord(r.travel)); }
         }
-		void DrawRoute(Pen& pen, const routemap::Camera& c, const trafficroute::Line& line, unsigned color, double width, double alpha)
+		void DrawRoute(Pen& pen, const routemap::Camera& c, const trafficroute::Line& line, unsigned color, double width, double alpha, int air = -1)
 		{
+			// air: -1 solid (a highlight band), 0 dotted (ground), 1 dashed (air). The pattern runs on across the line's segments.
+			const double on = air == 1 ? 12.0 : 2.5, off = air == 1 ? 8.0 : 6.0; double phase = 0;
+			double px = 0, py = 0;
+			auto to = [&](double x, double y) {
+				if (air < 0) { pen.Line(x, y); px = x; py = y; return; }
+				const double len = std::hypot(x - px, y - py);
+				if (std::isfinite(len) && len > 0 && len < 6000) for (double at = 0; at < len;) {
+					const bool ink = phase < on; const double step = std::min(len - at, (ink ? on : on + off) - phase);
+					if (ink) { pen.Move(px + (x - px) * at / len, py + (y - py) * at / len); pen.Line(px + (x - px) * (at + step) / len, py + (y - py) * (at + step) / len); }
+					at += std::max(step, 0.01); phase = std::fmod(phase + std::max(step, 0.01), on + off);
+				}
+				px = x; py = y;
+			};
             if((line.plan.enabled||trafficroute::Spatial(line))&&g_ed.view.volumes){if(width<9)DrawLaneVolumes(pen,c,line,color,alpha);return;}
 			const int n = line.Count();
 			if (n < 2) return;
@@ -5596,13 +5533,13 @@ namespace routeedit
 			const int count = line.closed ? n + 1 : n;
 			if (c.frontOnly) {
 				// Photo view: each segment is cut at the camera, so a road passing under and behind the view stays drawn.
-				auto mid = [&](int i) { const auto& a = line.lane[0][std::size_t(i % n)]; const auto& b = second[std::size_t(i % n)]; return routemap::Vec3{ (a.x + b.x) / 2, (a.y + b.y) / 2, (a.z + b.z) / 2 }; };
+				auto mid = [&](int i) { const auto& a = line.lane[0][std::size_t(i % n)]; const auto& b = second[std::size_t(i % n)]; routemap::Vec3 m{ (a.x + b.x) / 2, (a.y + b.y) / 2, (a.z + b.z) / 2 }; if (air == 0) m.z = DrawnFloor(m.x, m.y, m.z); return m; };
 				for (int i = 0; i + 1 < count; ++i) {
 					auto a = mid(i), b = mid(i + 1); const auto bEnd = b;
 					double ax, ay, bx, by;
 					if (!routemap::ClipSegment(c, a, b) || !Local(c, a, ax, ay) || !Local(c, b, bx, by)) { down = false; continue; }
-					if (!down) pen.Move(ax, ay);
-					pen.Line(bx, by);
+					if (!down) { pen.Move(ax, ay); px = ax; py = ay; }
+					to(bx, by);
 					down = b.x == bEnd.x && b.y == bEnd.y && b.z == bEnd.z;  // the next segment continues only from an uncut end
 				}
 				return;
@@ -5610,8 +5547,9 @@ namespace routeedit
 			for (int i = 0; i < count; ++i) {
 				const auto& a = line.lane[0][std::size_t(i % n)]; const auto& b = second[std::size_t(i % n)];
 				double x, y;
-				if (!Local(c, { (a.x + b.x) / 2, (a.y + b.y) / 2, (a.z + b.z) / 2 }, x, y)) { down = false; continue; }
-				if (down) pen.Line(x, y); else pen.Move(x, y);
+				const double mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2, mz = (a.z + b.z) / 2;
+				if (!Local(c, { mx, my, air == 0 ? DrawnFloor(mx, my, mz) : mz }, x, y)) { down = false; continue; }
+				if (down) to(x, y); else { pen.Move(x, y); px = x; py = y; }
 				down = true;
 			}
 		}
@@ -5987,7 +5925,7 @@ namespace routeedit
             SetMember(g_ui.layer,"mouseEnabled",Bool(false));SetMember(g_ui.layer,"mouseChildren",Bool(false));
             auto draw=[&](const trafficdata::Route& route,int index){
                 const auto line=EditorLine(route);const auto color=RouteColor(route,index);
-                DrawRoute(lines,c,line,color,2,.75);
+                DrawRoute(lines,c,line,color,2,.75,RouteFlies(route));
                 RouteName(movie,c,line,route.label.empty()?route.name:route.label,color);
             };
             int index=0;
@@ -6645,7 +6583,7 @@ namespace routeedit
 				if (!sel && !g_ed.view.others) continue;
 				const auto& o = g_ed.others[k];
 				const unsigned color = RouteColor(o.route, mine + int(k));
-				DrawRoute(lines, c, o.line, color, sel ? 3 : 2, sel ? 0.95 : 0.6);
+				DrawRoute(lines, c, o.line, color, sel ? 3 : 2, sel ? 0.95 : 0.6, RouteFlies(o.route));
 				const auto d = routeschedule::Evaluate(o.route.schedule, timeKnown, minute, trafficdata::DemandLength(o.route));
 				if (g_ed.view.flow) DrawFlow(flow, c, o.line, std::clamp(o.route.lanes, 1, 2), o.route.speed, color, d.active ? d.vehicles : 0);
 				if (g_ed.view.names) RouteName(movie, c, o.line, o.route.label.empty() ? o.name : o.route.label, color);
@@ -6659,7 +6597,7 @@ namespace routeedit
 				const bool sel = (!g_ed.draft && int(k) == g_ed.route) || IsPicked(kPickRoute, t.name);
 				if (!sel && !g_ed.view.others) continue;
 				const unsigned color = RouteColor(t, int(k));
-				DrawRoute(lines, c, line, color, sel ? 3 : 2, d.active ? 0.9 : 0.45);
+				DrawRoute(lines, c, line, color, sel ? 3 : 2, d.active ? 0.9 : 0.45, RouteFlies(t));
 				// A branch fed by junctions has no vehicles of its own: a couple of markers still show which way it runs.
 				if (g_ed.view.flow) DrawFlow(flow, c, line, std::clamp(t.lanes, 1, 2), t.speed, color, d.active ? d.vehicles : FlowShare(t.name) < 1.0 ? 2 : 0);
 				if (g_ed.view.names) RouteName(movie, c, line, t.label.empty() ? t.name : t.label, color);
@@ -6698,7 +6636,7 @@ namespace routeedit
 				DockCheckTick(&r); DockDrawMap(lines, movie, c, r);  // the dock's tile warnings (one tile a frame) and its selected tiles and points
 				ItemsTick(&r); ItemsDraw(lines, movie, c, r);  // RI-1 / HV-4: the field's items (a slice a frame), the real cars' tracks since Test, the picked item alone
 				if (g_ed.draft) {
-					DrawRoute(lines, c, line, color, 3, 0.95);
+					DrawRoute(lines, c, line, color, 3, 0.95, RouteFlies(r));
 					const int planned = routeschedule::PeakVehicles(r.schedule, trafficdata::DemandLength(r));
 					if (g_ed.view.flow) DrawFlow(flow, c, line, std::clamp(r.lanes, 1, 2), r.speed, color, planned);
 					if (g_ed.view.names) RouteName(movie, c, line, r.label.empty() ? r.name : r.label, color);
@@ -6994,7 +6932,6 @@ const Surface* jointUnder = g_ed.view.stems ? DrawStem(lines, c, { at.x, at.y, a
 			if (g_dock.on) { Layout(shown, timeKnown, minute); DockLayout(shown, c); }  // the F7 dock (2026-11-06) replaces the side panel and context layers
 			else { Layout(shown, timeKnown, minute);ContextLayout(shown,c);BasicFilter(); }
 			if (g_msg.IsOpen()) MessageLayout();  // the message panel replaces everything laid out above while it is open
-			constexpr unsigned kFrost = 0x3A424D;  // (the old frost tint; the panels are sheen glass now)
 			constexpr unsigned kGlassTint = kDockBg, kGlassAmber = kAmber, kGlassEmerald = kEmerald;  // Constellation Slate smoked glass
 			// Multi-colour on states: Drive green, Hover blue, Both violet, Save emerald, Allow/PermSave gold, delete coral, nav/active cyan.
 			auto isGlassOn = [&](unsigned f) { return f == kTeal || f == kGlassAmber || f == kGlassEmerald || f == kCoral || f == roadvisual::kDriveTint || f == roadvisual::kHoverTint || f == roadvisual::kBothTint; };

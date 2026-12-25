@@ -23,6 +23,4 @@ inline int PriorityOf(const Facts& f) {
     const int ladder=Priority(Of(f));
     return f.navPriority>0&&!f.player&&!f.pursuit&&!f.following?f.navPriority:ladder;
 }
-// Combat outranks every authored field: an engaged vehicle is not held to a road field.
-inline bool FieldReleased(Rank r) {return r>=Rank::Combat&&r!=Rank::Player;}
 }

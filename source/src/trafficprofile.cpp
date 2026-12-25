@@ -27,6 +27,7 @@ std::atomic<bool> g_fleetRailSavePause{false};
 std::recursive_mutex g_lock;
 std::uint32_t g_cachedId = 0;
 std::wstring g_cachedRoutes;
+std::string g_loadedName;
 bool g_reported = false;
 unsigned g_saveDepth = 0;
 std::atomic<const char*> g_notice{nullptr};
@@ -153,6 +154,10 @@ bool FleetRailAllowed() {
 bool FleetRailWritesAllowed() {
     return FleetRailAllowed() && !g_fleetRailSavePause.load(std::memory_order_acquire);
 }
+void NoteLoadedName(const std::string& name) {
+    Guard lock(g_lock);
+    g_loadedName = trafficprofilestore::SaveName(name);
+}
 void BeginLoad() {
     Allow(false);
     g_profileReady.store(false, std::memory_order_release);
@@ -166,6 +171,7 @@ void BeginLoad() {
     Guard lock(g_lock);
     // Reloading the same save also discards unsaved route changes and branches anew.
     g_cachedId = 0; g_cachedRoutes.clear(); g_reported = false;
+    g_loadedName.clear();
     g_profileReady.store(false, std::memory_order_release);
 }
 void BeforeSave() {
@@ -227,8 +233,8 @@ std::wstring Routes() {
         const std::filesystem::path legacy(Storage()), root = legacy / L"TrafficProfiles";
         std::filesystem::path routes;
         if (!id) {
-            const auto created = trafficprofilestore::Create(root, Defaults(), legacy, Established(),
-                                     Seed());
+            const auto created = trafficprofilestore::ForUnidentifiedSave(
+                root, Defaults(), legacy, Established(), Seed(), g_loadedName);
             id = created.id; routes = created.routes;
             // Same game-persisted GLOB value mechanism as the introduction's seen flag.
             // Initial baseline for a save with no identity yet. It will never be edited directly.
@@ -265,6 +271,7 @@ void Configure(const std::wstring& storage, const std::wstring& defaults, float*
     g_allowed = false; g_saveReady = false; g_profileReady = false; g_fleetRailSavePause = false; g_cachedId = 0; g_cachedRoutes.clear(); g_saveDepth = 0;
     g_reported = false; g_notice = nullptr;
     g_testStorage = storage; g_testDefaults = defaults; g_testSaved = saved; g_testEstablished = established;
+    g_loadedName.clear();
 }
 }
 #endif

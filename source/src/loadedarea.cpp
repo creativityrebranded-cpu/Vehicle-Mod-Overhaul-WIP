@@ -1,4 +1,9 @@
 #include "loadedarea.h"
+#include "wallpass.h"
+#include "flightsave.h"
+#include "cartrack.h"
+#include "vehiclekeep.h"
+#include "cellwatch.h"
 #include "fvolimits.h"
 
 #include "features.h"
@@ -10,12 +15,18 @@
 #include "probeguard.h"
 #include "npcvehicles.h"
 #include "trafficpool.h"
+#include "pairlease.h"
+#include "pairpass.h"
+#include "playclock.h"
+#include <memory>
 #include "vehiclediag.h"
 #include "vehicleflight.h"
 #include "vehicleworld.h"
 #include "bodyowner.h"
 #include "cellfit.h"
 #include "lifecycle.h"
+#include "cellgrid.h"
+#include "crash.h"
 
 #include <Windows.h>
 
@@ -28,6 +39,7 @@
 #include <mutex>
 #include <vector>
 #include <cstdio>
+#include <cstring>
 
 namespace loadedarea
 {
@@ -156,12 +168,20 @@ namespace loadedarea
 
 		bool Passes(uptr world, std::uint32_t body)
 		{
-			if (!g_idCount.load(std::memory_order_acquire)) return false;
 			if (InBodySet(body)) return true;
 			const std::uint32_t owner = OwnerOf(world, body);
-			// Exempt both active pilots (Listed) and every FVO-created traffic vehicle (MadeVehicle) so Starfield's
-			// LoadedAreaBound (FUN_140D500B0) never grabs a parked or retiring vehicle beyond 250 m and dumps it at the cell edge.
-			if (!owner || (!Listed(owner) && !trafficpool::MadeVehicle(owner))) return false;
+			if (!owner) return false;
+			wallpass::Facts f{};
+			f.hasOwner = true;
+			f.listed = Listed(owner);
+			f.ownRover = (owner == vehicleflight::OwnRoverId());
+			if (!f.listed && !f.ownRover) {
+				f.madeVehicle = trafficpool::MadeVehicle(owner);
+				f.emptyHeld = vehicleflight::EmptyHeld(owner);
+				f.savedVehicle = flightsave::KnownVehicle(owner);
+				f.knownVehicle = vehiclediag::ComponentOf(owner) != 0 || vehiclediag::Built(owner);
+			}
+			if (!wallpass::Allow(f)) return false;
 			g_lastId.store(owner, std::memory_order_relaxed);
 			return true;
 		}
@@ -215,6 +235,14 @@ namespace loadedarea
 			if (on) PublishWalls(bound);  // a rebuild inside the update made new walls: the pair filter needs them before the next step
 		}
 
+		bool BodyPlace(uptr world, std::uint32_t body, float out[3])
+		{
+			__try {
+				const uptr b = BodyAt(world, body); if (!b) return false;
+				std::memcpy(out, reinterpret_cast<const void*>(b + kBodyPos), sizeof(float) * 3); return true;
+			} __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+		}
+
 		std::uint64_t MoveBack(uptr bound, uptr world, std::uint32_t body, uptr list)
 		{
 			if (features::On(features::Id::WallPass)) {
@@ -222,7 +250,17 @@ namespace loadedarea
 				__try { pass = Passes(world, body); } __except (EXCEPTION_EXECUTE_HANDLER) { pass = false; }
 				if (pass) { g_moveBacks.fetch_add(1, std::memory_order_relaxed); return 0; }
 			}
-			return g_moveBack(bound, world, body, list);
+			// Who puts a far car's body somewhere else (2026-12-24: bodies 900 m from their cars at load): every big move is named.
+			float from[3]{}, to[3]{};
+			const bool had = BodyPlace(world, body, from);
+			const auto done = g_moveBack(bound, world, body, list);
+			if (had && BodyPlace(world, body, to) && std::hypot(to[0] - from[0], to[1] - from[1]) > 50.0f) {
+				std::uint32_t owner = 0; __try { owner = OwnerOf(world, body); } __except (EXCEPTION_EXECUTE_HANDLER) {}
+				cartrack::Moved(owner, "game_move_back");
+				logger::Write("OBS system=stream.body event=moved_by_game_moveback vehicle=%08X body=%08X from=%.1f,%.1f,%.1f to=%.1f,%.1f,%.1f",
+					owner, body, from[0], from[1], from[2], to[0], to[1], to[2]);
+			}
+			return done;
 		}
 
 		// Physics threads: id comparisons only.
@@ -287,6 +325,22 @@ namespace loadedarea
 						__try { owner = OwnerOf(world, id); } __except (EXCEPTION_EXECUTE_HANDLER) { owner = 0; }
 						if (owner && Listed(owner)) add(id);
 					}
+				} __except (EXCEPTION_EXECUTE_HANDLER) {}
+			}
+			// Also publish chassis bodies of known non-player vehicles (parked, saved, or driverless traffic cars)
+			// so FilterPairs on physics threads drops side-wall collisions for them too.
+			const std::uint32_t ownRover = vehicleflight::OwnRoverId();
+			std::uint32_t known[kMaxIds];
+			const int nKnown = vehiclediag::KnownVehicles(known, kMaxIds);
+			for (int i = 0; i < nKnown; ++i) {
+				const std::uint32_t id = known[i];
+				if (!id || id == ownRover || Listed(id)) continue;
+				const uptr component = vehiclediag::ComponentOf(id);
+				if (!component) continue;
+				__try {
+					const uptr instance = At<uptr>(component, 0x10);
+					const std::uint32_t chassis = instance ? At<std::uint32_t>(instance, 0x20) : kNoBody;
+					if (BodyAt(world, chassis)) add(chassis);
 				} __except (EXCEPTION_EXECUTE_HANDLER) {}
 			}
 			for (int i = 0; i < n; ++i) g_bodies[i].store(found[i], std::memory_order_relaxed);
@@ -553,9 +607,24 @@ namespace loadedarea
 			if (!driverId) return;
 			const uptr d = g_lookup(driverId);
 			if (!d || At<std::uint32_t>(d, kRefFormId) != driverId || npcvehicles::VehicleOf(d) != vehicle) return;
+            const auto id=At<unsigned>(vehicle,kRefFormId);
+            // Managed drivers have exactly one correction path, TaskTick/HoldInSeat.
+            if(pairlease::Recovering(id)||vehiclekeep::RoadPair(id,driverId))return;
 			const float* dp = reinterpret_cast<const float*>(d + off::kRefPosition);
+			const float* vp = reinterpret_cast<const float*>(vehicle + off::kRefPosition);
 			float target[3] = { dp[0] + mx, dp[1] + my, dp[2] + mz };
 			if (!std::isfinite(target[0]) || !std::isfinite(target[1]) || !std::isfinite(target[2])) return;
+			// Prevent cumulative drift from leaving a seated driver > 4 m behind its own vehicle across cell shifts
+			// (which causes Starfield to forcibly unseat the actor and leave a frozen ghost NPC behind).
+			if (std::isfinite(vp[0]) && std::isfinite(vp[1]) && std::isfinite(vp[2])) {
+				const float drift = std::sqrt((target[0] - vp[0]) * (target[0] - vp[0]) +
+				                              (target[1] - vp[1]) * (target[1] - vp[1]) +
+				                              (target[2] - vp[2]) * (target[2] - vp[2]));
+				if (drift > 4.0f) {
+					target[0] = vp[0]; target[1] = vp[1]; target[2] = vp[2];
+				}
+			}
+			const float stepX = target[0] - dp[0], stepY = target[1] - dp[1], stepZ = target[2] - dp[2];
 			// Direct write (2026-10-30 07:49 run: the game's position setter takes a seated actor out of its seat). Also past the
 			// driver's own grid cell: holding the reference in its cell (16:24 build) left it hundreds of metres behind its seat, the
 			// game unseated the driver and its model snapped back to the stale reference (16:55 run, FF10E553: 455 m). Drivers are
@@ -565,18 +634,218 @@ namespace loadedarea
 			if (const uptr loaded = At<uptr>(d, off::kRefLoadedData)) if (const uptr root = At<uptr>(loaded, off::kLoadedData3D)) {
 				float* w = reinterpret_cast<float*>(root + off::kNodeWorldT);
 				float* l = reinterpret_cast<float*>(root + off::kNodeLocalT);
-				w[0] += mx; w[1] += my; w[2] += mz;
-				l[0] += mx; l[1] += my; l[2] += mz;
+				w[0] += stepX; w[1] += stepY; w[2] += stepZ;
+				l[0] += stepX; l[1] += stepY; l[2] += stepZ;
 			}
 			g_driverSynced.fetch_add(1, std::memory_order_relaxed);
 		}
-		struct Crossing { std::uint32_t id, driverId; float to[3]; std::uint64_t poseGeneration; bool always = false; bool moveBody = false; };
+		// Pre-render ghost-NPC shield: uses Starfield's proven NiAVObject::kAppCulled flag
+		// (off::kNodeFlags = 0x118, bit 0) on BOTH dRoot AND its child body-part nodes
+		// (kNodeChildren[0..kNodeChildCount-1], matching shipmodel.cpp:457-465 — setting bit 0 on
+		// dRoot alone does NOT hide an Actor's skinned body parts in Starfield 1.16.244).
+		std::unordered_map<std::uint32_t, std::vector<uptr>> g_culledDrivers;
+		std::unordered_map<std::uint32_t, ULONGLONG> g_driverStableSince;
+		std::unordered_map<std::uint32_t, uptr> g_driverRoot;  // the model the stability was judged on
+		constexpr ULONGLONG kUncullStableMs = 500;
+		// The renderer keeps its own record of each node and only rebuilds it when the node is marked changed (engine
+		// FUN_142BD4620: sets bit 0x20000000 on the node and its parents; SetAppCulled does the same). Writing the hide
+		// flag alone left stale records: heads and bodies stayed hidden while the hair, recorded later, showed.
+		void MarkRedraw(uptr root)
+		{
+			static const unsigned char kPrologue[] = { 0x48,0x81,0x89,0x18,0x01,0x00,0x00,0x00,0x00,0x00,0x20,0x48,0x8B,0x41,0x38,0x48 };
+			const uptr fn = game::Base() + off::kMarkRenderDirty;
+			static const bool ok = std::memcmp(reinterpret_cast<const void*>(game::Base() + off::kMarkRenderDirty), kPrologue, sizeof kPrologue) == 0;
+			if (ok && root) reinterpret_cast<void(*)(uptr)>(fn)(root);
+		}
+		void CullActorParts(std::uint32_t driverId, uptr root)
+		{
+			if (!root) return;
+			auto& saved = g_culledDrivers[driverId];
+			bool changed = false;
+			auto hideNode = [&](uptr node) {
+				if (!node) return;
+				auto* flags = reinterpret_cast<std::uint64_t*>(node + off::kNodeFlags);
+				if ((*flags & 1ull) == 0) {
+					*flags |= 1ull; changed = true;
+					if (std::find(saved.begin(), saved.end(), node) == saved.end()) saved.push_back(node);
+				}
+			};
+			// Match shipmodel.cpp:457-465: leave root un-culled so Starfield keeps updating dRoot's world
+			// transform (dw) every frame, and cull visual body-part children (depth 1 + depth 2 sub-nodes).
+			const auto n = At<std::uint16_t>(root, off::kNodeChildCount);
+			const auto kids = At<uptr*>(root, off::kNodeChildren);
+			const unsigned lim = n < 256u ? unsigned(n) : 256u;
+			for (unsigned i = 0; kids && i < lim; ++i) {
+				const uptr ch = kids[i];
+				if (!ch) continue;
+				hideNode(ch);
+				const auto vt = At<uptr*>(ch, 0);
+				if (vt && reinterpret_cast<uptr(*)(uptr)>(vt[off::kVtblIsNode])(ch)) {
+					const auto cn = At<std::uint16_t>(ch, off::kNodeChildCount);
+					const auto ckids = At<uptr*>(ch, off::kNodeChildren);
+					const unsigned clim = cn < 128u ? unsigned(cn) : 128u;
+					for (unsigned j = 0; ckids && j < clim; ++j) hideNode(ckids[j]);
+				}
+			}
+			if (changed) MarkRedraw(root);
+		}
+		void UncullActorParts(std::uint32_t driverId, uptr root)
+		{
+			const auto it = g_culledDrivers.find(driverId);
+			if (it == g_culledDrivers.end()) return;
+			// Restore only nodes that still belong to the live root/children (safe if 3D reloaded).
+			if (root) {
+				bool changed = false;
+				auto unhideNode = [&](uptr node) {
+					if (node && std::find(it->second.begin(), it->second.end(), node) != it->second.end()) {
+						*reinterpret_cast<std::uint64_t*>(node + off::kNodeFlags) &= ~1ull; changed = true;
+					}
+				};
+				unhideNode(root);
+				const auto n = At<std::uint16_t>(root, off::kNodeChildCount);
+				const auto kids = At<uptr*>(root, off::kNodeChildren);
+				const unsigned lim = n < 256u ? unsigned(n) : 256u;
+				for (unsigned i = 0; kids && i < lim; ++i) {
+					const uptr ch = kids[i];
+					if (!ch) continue;
+					unhideNode(ch);
+					const auto vt = At<uptr*>(ch, 0);
+					if (vt && reinterpret_cast<uptr(*)(uptr)>(vt[off::kVtblIsNode])(ch)) {
+						const auto cn = At<std::uint16_t>(ch, off::kNodeChildCount);
+						const auto ckids = At<uptr*>(ch, off::kNodeChildren);
+						const unsigned clim = cn < 128u ? unsigned(cn) : 128u;
+						for (unsigned j = 0; ckids && j < clim; ++j) unhideNode(ckids[j]);
+					}
+				}
+				if (changed) MarkRedraw(root);
+			}
+			g_culledDrivers.erase(it);
+		}
+		bool ReadPlayerLivePos(float out[3])
+		{
+			const uptr pl = g_lookup ? g_lookup(0x14u) : 0;
+			if (!pl) return false;
+			const uptr pLoaded = At<uptr>(pl, off::kRefLoadedData);
+			const uptr pRoot = pLoaded ? At<uptr>(pLoaded, off::kLoadedData3D) : 0;
+			if (pRoot) {
+				const float* pw = reinterpret_cast<const float*>(pRoot + off::kNodeWorldT);
+				if (std::isfinite(pw[0]) && std::isfinite(pw[1]) && std::isfinite(pw[2])) {
+					out[0] = pw[0]; out[1] = pw[1]; out[2] = pw[2];
+					return true;
+				}
+			}
+			const float* pr = reinterpret_cast<const float*>(pl + off::kRefPosition);
+			if (std::isfinite(pr[0]) && std::isfinite(pr[1]) && std::isfinite(pr[2])) {
+				out[0] = pr[0]; out[1] = pr[1]; out[2] = pr[2];
+				return true;
+			}
+			return false;
+		}
+		void HideDetachedGhostDriver(uptr vehicle, std::uint32_t driverId)
+		{
+			if (!driverId || driverId == 0x14u) return;
+			const uptr d = g_lookup(driverId);
+			if (!d || At<std::uint32_t>(d, kRefFormId) != driverId) return;
+			const uptr dLoaded = At<uptr>(d, off::kRefLoadedData);
+			const uptr dRoot = dLoaded ? At<uptr>(dLoaded, off::kLoadedData3D) : 0;
+			if (!dRoot){g_driverStableSince.erase(driverId);g_culledDrivers.erase(driverId);g_driverRoot.erase(driverId);return;}
+			// A model replaced between two frames proves itself again before it is drawn.
+			if (auto& seen = g_driverRoot[driverId]; seen != dRoot) {
+				if (seen) { g_driverStableSince[driverId] = 0; g_culledDrivers.erase(driverId); }
+				seen = dRoot;
+			}
+            auto cullDriver = [&]() {
+				g_driverStableSince[driverId] = 0;
+				CullActorParts(driverId, dRoot);
+			};
+			auto uncullDriver = [&](bool requireStable) {
+				if (requireStable) {
+					const ULONGLONG nowMs = GetTickCount64();
+					auto& since = g_driverStableSince[driverId];
+					if (!since) { since = nowMs; CullActorParts(driverId, dRoot); return; }
+					if (nowMs - since < kUncullStableMs) { CullActorParts(driverId, dRoot); return; }
+				}
+				UncullActorParts(driverId, dRoot);
+			};
+			// Traffic = cold-start job, FVO-made, or a run-time driver seen seat-linked to a run-time traffic vehicle (2026-11-25:
+			// scripted/supply/patrol pilots and legacy save drivers fell through to the non-traffic branches and were un-culled
+			// the same frame). A driver seated in a traffic vehicle right now is registered here, without waiting for the cell scan.
+			bool isTraffic = (vehicle&&vehiclekeep::RoadPair(At<unsigned>(vehicle,kRefFormId),driverId))||npcvehicles::IsTrafficDriver(driverId) || trafficpool::IsMadeDriver(driverId) || trafficpool::IsLinkedTrafficDriver(driverId);
+			if (!isTraffic && (driverId >> 24) == 0xFF) {
+				if (const uptr sv = npcvehicles::VehicleOf(d)) {
+					const std::uint32_t svId = At<std::uint32_t>(sv, kRefFormId);
+					if (trafficpool::TrafficVehicle(svId)) { trafficpool::NoteLinkedTrafficDriver(driverId, svId); isTraffic = true; }
+				}
+			}
+			if (!vehicle) { if (isTraffic) cullDriver(); return; }
+			const std::uint32_t vehId = At<std::uint32_t>(vehicle, kRefFormId);
+			const std::uint32_t vFlags = At<std::uint32_t>(vehicle, 0x20);
+			const uptr vLoaded = At<uptr>(vehicle, off::kRefLoadedData);
+			const uptr vRoot = vLoaded ? At<uptr>(vLoaded, off::kLoadedData3D) : 0;
+			const uptr seatedIn = npcvehicles::VehicleOf(d);
+			// Case 1: Vehicle is disabled/deleted or has no 3D loaded — never render a floating sitting driver.
+			if ((vFlags & 0x820u) != 0 || !vRoot) {
+				if (isTraffic || seatedIn == vehicle || seatedIn == 0) cullDriver();
+				return;
+			}
+			// Case 2: Driver is seated in this vehicle.
+			if (seatedIn == vehicle) {
+				const float* vw = reinterpret_cast<const float*>(vRoot + off::kNodeWorldT);
+				const float* dw = reinterpret_cast<const float*>(dRoot + off::kNodeWorldT);
+				bool separated = false;
+				if (std::isfinite(vw[0]) && std::isfinite(dw[0])) {
+					const float dx = vw[0] - dw[0], dy = vw[1] - dw[1], dz = vw[2] - dw[2];
+					// Judge seated visual separation strictly by live 3D node distance (|vw - dw| > 8 m: a SebPod seat is 7.9 m from the centre).
+					if (dx * dx + dy * dy + dz * dz > 64.f) {
+						separated = true;
+					}
+				}
+				const int sit = npcvehicles::SitState(d);
+				if (!isTraffic) uncullDriver(false);
+				else if (sit == 3 && !separated) uncullDriver(true);
+				else cullDriver();
+				return;
+			}
+			// Case 3: Driver is unseated (VehicleOf == 0).
+			// Traffic drivers NEVER walk on foot to board a vehicle: cull them at ANY separation.
+			if (seatedIn != 0) { if (isTraffic) cullDriver(); return; }
+			if (isTraffic) {
+				cullDriver();
+				return;
+			}
+			const float* vp = reinterpret_cast<const float*>(vehicle + off::kRefPosition);
+			const float* dp = reinterpret_cast<const float*>(d + off::kRefPosition);
+			if (!std::isfinite(vp[0]) || !std::isfinite(dp[0])) return;
+			const float apart = std::sqrt((dp[0] - vp[0]) * (dp[0] - vp[0]) +
+			                              (dp[1] - vp[1]) * (dp[1] - vp[1]) +
+			                              (dp[2] - vp[2]) * (dp[2] - vp[2]));
+			if (apart <= 15.0f) { uncullDriver(false); return; }
+			cullDriver();
+		}
+		struct Crossing { std::uint32_t id, driverId; float to[3]; std::uint64_t poseGeneration; bool always = false; std::uint32_t serial = 0; ULONGLONG issued=0; bool model=false; std::uint64_t revision=pairpass::Revision(id); };
+        bool HasStepRoot(uptr ref){
+            __try {
+                const auto loaded=At<uptr>(ref,off::kRefLoadedData);
+                return loaded&&At<uptr>(loaded,off::kLoadedData3D);
+            } __except(EXCEPTION_EXECUTE_HANDLER){return false;}
+        }
+		stepreceipt::Table g_stepReceipts;  // feedback batch 1 R: one receipt per StepReference move (serial 0 = a SyncOne crossing, no receipt)
 		constexpr int kMaxCrossings = 64;
 		Crossing g_crossings[kMaxCrossings];
 		int g_crossingCount = 0;
 		void SyncOne(std::uint32_t id, std::uint32_t driverId, uptr world, ULONGLONG now)
 		{
-			if (vehicleflight::HasPendingFarDispatch(id)) return;
+			// Pre-render ghost-NPC shield runs BEFORE FleetRailActive and physics-body
+			// checks so detached/unseated traffic drivers are NEVER drawn floating.
+			uptr ref = 0;
+			__try {
+				ref = id ? g_lookup(id) : 0;
+				if (!ref || At<std::uint32_t>(ref, kRefFormId) != id) ref = 0;
+				HideDetachedGhostDriver(ref, driverId);
+			} __except (EXCEPTION_EXECUTE_HANDLER) { ref = 0; }
+			// Single Pose Writer: FleetRail owns both body and ref (Mode::Rail via FleetRailSyncPose,
+			// Mode::Reference via StepReference), so SyncOne never fights a FleetRail-owned vehicle.
+			if (pairlease::Recovering(id)||vehicleflight::FleetRailActive(id)) return;
 			const auto generation=npcvehicles::PoseGeneration(id);
 			if(!generation)return;
 			const uptr component = vehiclediag::ComponentOf(id);
@@ -585,8 +854,7 @@ namespace loadedarea
 				const uptr instance = At<uptr>(component, 0x10);
 				const uptr b = BodyAt(world, instance ? At<std::uint32_t>(instance, 0x20) : kNoBody);
 				if (!b) {logger::Observe("stream.sync",id,1,"driver=%08X reason=no_body instance=%p",driverId,reinterpret_cast<void*>(instance));return;}
-				uptr ref = g_lookup(id);
-				if (!ref || At<std::uint32_t>(ref, kRefFormId) != id) return;
+				if (!ref) return;
 				// The last component can belong to a detached/replaced scene. Do not
 				// drag the live reference/model to an old falling physics body.
 				const auto bodyOwner=OwnerOf(world,At<std::uint32_t>(b,kBodyId));
@@ -598,7 +866,6 @@ namespace loadedarea
 				float* rp = reinterpret_cast<float*>(ref + off::kRefPosition);
 				if (!std::isfinite(p[0]) || !std::isfinite(p[1]) || !std::isfinite(p[2])) return;
 				const float dx = p[0] - rp[0], dy = p[1] - rp[1], dz = p[2] - rp[2];
-				logger::Observe("stream.sync",id,4u+unsigned(dx*dx+dy*dy+dz*dz>kMaxSyncStep*kMaxSyncStep),"driver=%08X reason=matched_scene ref=%.2f,%.2f,%.2f body=%.2f,%.2f,%.2f gap=%.2f body_id=%08X",driverId,rp[0],rp[1],rp[2],p[0],p[1],p[2],std::sqrt(dx*dx+dy*dy+dz*dz),At<std::uint32_t>(b,kBodyId));
 				if (dx * dx + dy * dy + dz * dz < 1.0f) return;
 				// Never follow an impossible jump (16:55 run: FF10E519's body was thrown about 1,000 km and the sync moved the reference
 				// 1,919 m in one step after it). The sync runs every frame, so a body more than kMaxSyncStep ahead was not flown there.
@@ -609,6 +876,10 @@ namespace loadedarea
 						told = now;
 						logger::Write("Loaded-area sync: %08X body is %.0f m from its reference, at (%.0f, %.0f, %.0f): not followed (more than %.0f m in one step)",
 							id, std::sqrt(dx * dx + dy * dy + dz * dz), p[0], p[1], p[2], kMaxSyncStep);
+						// The body is the wrong one, not the car: move the car onto its own spot, which takes its body with it.
+						cartrack::Moved(id, "body_back");
+						const bool sent = trafficpool::MoveVehicle(id, rp[0], rp[1], rp[2], reinterpret_cast<const float*>(ref + off::kRefRotation)[2]);
+						logger::Write("OBS system=stream.body event=body_back vehicle=%08X sent=%d car=%.1f,%.1f,%.1f body_was=%.1f,%.1f,%.1f", id, int(sent), rp[0], rp[1], rp[2], p[0], p[1], p[2]);
 					}
 					return;
 				}
@@ -637,6 +908,7 @@ namespace loadedarea
 						return;
 					}
 				}
+				cartrack::Trace(id, "SyncOne_writes_position");
 				reinterpret_cast<void (*)(uptr, float*)>(game::Base() + kSetRefPosition)(ref, target);
 				CarryDriver(ref, driverId, dx, dy, dz);
 				if (const uptr loaded = At<uptr>(ref, off::kRefLoadedData)) if (const uptr root = At<uptr>(loaded, off::kLoadedData3D)) {
@@ -657,43 +929,16 @@ namespace loadedarea
 		// In the service: the engine's own sequence from FUN_140B52E30. Set the position; if the cell at it exists and is not the listed
 		// one, refile the reference there with FUN_140B48CA0(ref, 0, ws, 0, 1, 1, 1). No cell there: nothing changes. The model and a
 		// seated driver follow by the same amount, as SyncOne does.
-		std::uint64_t Refile(uptr ref, std::uint32_t id, std::uint32_t driverId, float x, float y, float z, bool always = false, bool moveBody = false)
+		std::uint64_t Refile(uptr ref, std::uint32_t id, std::uint32_t driverId, float x, float y, float z, bool always = false)
 		{
+		cartrack::Trace(id, __func__);
 			__try {
 				if (At<std::uint32_t>(ref, kRefFormId) != id) return 0;
 				int cx = 0, cy = 0; uptr ws = 0;
 				const bool grid = ListedGrid(ref, cx, cy, ws);
-				if (!moveBody && !always && (!grid || cellfit::Inside(cx, cy, x, y))) return 0;  // moved already, or off the grid now
-				bool movedBody = false, movedCom = false;
-				if (moveBody) {
-					if (const uptr component = vehiclediag::ComponentOf(id)) {
-						const uptr instance = At<uptr>(component, 0x10);
-						const uptr read = instance ? At<uptr>(instance, 0x28) : 0;
-						const std::uint32_t bodyId = instance ? At<std::uint32_t>(instance, 0x20) : kNoBody;
-						if (read && bodyId != kNoBody) {
-							const uptr rvt = At<uptr>(read, 0);
-							const uptr body = rvt ? reinterpret_cast<uptr(*)(uptr, std::uint32_t)>(At<uptr>(rvt, 0x70))(read, bodyId) : 0;
-							if (body && At<std::uint32_t>(body, 0x50) == bodyId) {
-								float* bp = reinterpret_cast<float*>(body + 0x30);
-								const double bdx = double(x) - double(bp[0]), bdy = double(y) - double(bp[1]), bdz = double(z) - double(bp[2]);
-								const uptr motion = reinterpret_cast<uptr(*)(uptr, std::uint32_t)>(At<uptr>(rvt, 0xD0))(read, At<std::uint32_t>(body, 0x80));
-								if (motion && At<std::uint32_t>(motion, 0x48) == bodyId) {
-									double* com = reinterpret_cast<double*>(motion + 0x10);
-									if (std::isfinite(com[0]) && std::isfinite(com[1]) && std::isfinite(com[2])) {
-										com[0] += bdx; com[1] += bdy; com[2] += bdz;
-										movedCom = true;
-									}
-								}
-								bp[0] = x; bp[1] = y; bp[2] = z;
-								movedBody = true;
-							}
-						}
-					}
-					logger::Observe("traffic.dispatch-body", id, unsigned(movedBody) | (unsigned(movedCom) << 1) | (unsigned(grid) << 2),
-						"driver=%08X moved_body=%d moved_com=%d grid=%d to=%.1f,%.1f,%.1f", driverId, movedBody ? 1 : 0, movedCom ? 1 : 0, grid ? 1 : 0, x, y, z);
-				}
+				if (!always && (!grid || cellfit::Inside(cx, cy, x, y))) return 0;  // moved already, or off the grid now
 				const uptr cell = grid ? reinterpret_cast<uptr (*)(uptr, float, float, uptr, char)>(game::Base() + kCellAt)(0, x, y, ws, 0) : 0;
-				// Persistent-cell refs (grid == false, e.g. Full LOD far-dispatch) do not use kRefile: kSetRefPosition (0x140b4e410)
+				// Persistent-cell refs (grid == false) do not use kRefile: kSetRefPosition (0x140b4e410)
 				// natively removes and re-inserts them in the worldspace persistent spatial index (FUN_140bbec70 / FUN_140bbea20).
 				if (grid && !cell) {
 					g_crossNoCell.fetch_add(1, std::memory_order_relaxed);
@@ -701,10 +946,6 @@ namespace loadedarea
 				}
 				const float* rp = reinterpret_cast<const float*>(ref + off::kRefPosition);
 				const float dx = x - rp[0], dy = y - rp[1], dz = z - rp[2];
-				if (moveBody) {
-					float* rot = reinterpret_cast<float*>(ref + off::kRefRotation);
-					if (std::isfinite(rot[2])) { rot[0] = 0.0f; rot[1] = 0.0f; }
-				}
 				float target[3] = { x, y, z };
 				reinterpret_cast<void (*)(uptr, float*)>(game::Base() + kSetRefPosition)(ref, target);
 				if (grid && cell && cell != At<uptr>(ref, off::kRefParentCell))
@@ -726,17 +967,26 @@ namespace loadedarea
 			const int count = g_crossingCount; g_crossingCount = 0;
 			for (int i = 0; i < count; ++i) {
 				const Crossing c = g_crossings[i];
-				if (lifecycle::Pending(c.id, "cellmove")) continue;  // one at a time per reference; the next sync asks again
+				// Feedback batch 1 R: every StepReference move ends in exactly one receipt; the guard drops it if the job dies unrun.
+				const auto drop = [&](const char* why) {
+					if (!c.serial) return;
+					g_stepReceipts.Resolve(c.id, c.serial, false);
+					logger::Observe("stream.step_receipt", c.id, 0, "serial=%u outcome=dropped reason=%s", c.serial, why);
+				};
+				if (lifecycle::Pending(c.id, "cellmove")) { drop("cellmove_pending"); continue; }  // one at a time per reference; the next sync asks again
 				const uptr ref = g_lookup ? g_lookup(c.id) : 0;
-				if (!ref) continue;
+				if (!ref) { drop("no_reference"); continue; }
+				using Guard = stepreceipt::Guard;
+				const auto guard = c.serial ? std::make_shared<Guard>(g_stepReceipts,c.id,c.serial) : std::shared_ptr<Guard>{};
 				char key[48]; sprintf_s(key, "cellmove:%08X", c.id);
-				lifecycle::Post(key, c.id, [=]() -> lifecycle::Work {
+				const bool posted = lifecycle::Post(key, c.id, [=]() -> lifecycle::Work {
 					const auto owned = lifecycle::Keep(ref, c.id);
 					if (!owned) return {};
 					return [=]() -> std::uint64_t {
+						(void)guard;
 						if (!lifecycle::InService()) return 0;
 						if (probeguard::ProcgenHold(GetTickCount64(), mapguard::LastProcgen())) return 0;
-						if (c.poseGeneration && c.poseGeneration != npcvehicles::PoseGeneration(c.id)) {
+						if ((c.poseGeneration&&c.revision!=pairpass::Revision(c.id))||pairlease::Recovering(c.id)||(c.poseGeneration && c.poseGeneration != npcvehicles::PoseGeneration(c.id))) {
 							logger::Observe("stream.sync", c.id, 7, "driver=%08X reason=relocation_revoked_refile", c.driverId);
 							return 0;
 						}
@@ -744,9 +994,25 @@ namespace loadedarea
 						// inside the service before calling kSetRefPosition/kRefile so we never pull a seated driver out.
 						const uptr ownedRef = reinterpret_cast<uptr>(owned.get());
 						if (!c.poseGeneration && npcvehicles::LooksLikeActor(ownedRef) && npcvehicles::VehicleOf(ownedRef) != 0) return 0;
-						return Refile(ownedRef, c.id, c.driverId, c.to[0], c.to[1], c.to[2], c.always);
+						if(c.serial){
+                            if(!g_stepReceipts.Current(c.id,c.serial)||!pairlease::MayMove(c.id).allow||
+                               !railguard::TicketCurrent(c.issued,GetTickCount64(),c.model,HasStepRoot(ownedRef))||
+                               vehicleflight::OwnRoverId()==c.id||
+                               !vehiclekeep::Matches(c.id,c.driverId))return 0;
+                            const auto pos=At<game::Vec3>(ownedRef,off::kRefPosition);
+                            const auto view=vehiclekeep::RailView();
+                            if(!view.Outside(pos.x,pos.y,c.to[0],c.to[1],GetTickCount64())){
+                                logger::Observe("stream.step_receipt",c.id,8,"serial=%u outcome=dropped reason=near_view",c.serial);
+                                return 0;
+                            }
+                        }
+                        const auto done = Refile(ownedRef, c.id, c.driverId, c.to[0], c.to[1], c.to[2], c.always);
+						if (done) cartrack::Moved(c.id, c.serial ? "rail_step" : "cell_refile");
+						if (c.serial) g_stepReceipts.Resolve(c.id, c.serial, done != 0);  // landed only when the reference was written
+						return done;
 					};
 				});
+				if (!posted) drop("post_failed");
 			}
 		}
 		void SyncHeld(const std::uint32_t* vehicles, const std::uint32_t* drivers, int jobs, ULONGLONG now)
@@ -809,6 +1075,34 @@ namespace loadedarea
 		}
 	}
 
+	std::uintptr_t BodyPositionAddress(std::uint32_t id)
+	{
+		const uptr world = g_world.load(std::memory_order_relaxed);
+		const uptr component = world ? vehiclediag::ComponentOf(id) : 0;
+		if (!component) return 0;
+		__try {
+			const uptr instance = At<uptr>(component, 0x10);
+			const uptr b = BodyAt(world, instance ? At<std::uint32_t>(instance, 0x20) : kNoBody);
+			return b && OwnerOf(world, At<std::uint32_t>(b, kBodyId)) == id ? b + kBodyPos : 0;
+		} __except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
+	}
+	std::uintptr_t BodyAddress(std::uint32_t bodyId)
+	{
+		const uptr world = g_world.load(std::memory_order_relaxed);
+		if (!world || bodyId == kNoBody) return 0;
+		__try { const uptr b = BodyAt(world, bodyId); return b ? b + kBodyPos : 0; }
+		__except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
+	}
+	bool BodyPosition(std::uint32_t id, float out[3])
+	{
+		const uptr at = BodyPositionAddress(id);
+		if (!at) return false;
+		__try {
+			std::memcpy(out, reinterpret_cast<const void*>(at), sizeof(float) * 3);
+			return std::isfinite(out[0]) && std::isfinite(out[1]) && std::isfinite(out[2]);
+		} __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+	}
+
 	bool CarryDriverOf(std::uint32_t vehicleId, float dx, float dy, float dz)
 	{
 		if(!npcvehicles::PoseGeneration(vehicleId))return false;
@@ -865,6 +1159,33 @@ namespace loadedarea
 		out = RelocationCell{};
 		return std::isfinite(x) && std::isfinite(y) && ReadRelocationCell(vehicleId, x, y, out);
 	}
+    uptr CellAt(float x,float y,uptr ws,CellAtHow* how)
+    {
+        CellAtHow local{};
+        auto& h=how?*how:local;
+        h={};
+        if(!ws||!cellgrid::Valid(x,y))return 0;
+        h.gx=cellgrid::Of(x);h.gy=cellgrid::Of(y);
+        uptr cell=0;
+        const auto started=lifecycle::SteadyMs();
+#ifndef FVO_RELEASE
+        const bool watched=lifecycle::InCover();
+        if(watched)cellwatch::pending.store(cellwatch::Pack(cellwatch::Stage::Final,h.gx,h.gy,GetTickCount64()));
+#endif
+        crash::Crumb("cell lookup",int((unsigned(h.gx)<<16)|(unsigned(h.gy)&65535)));
+        __try {
+            h.world=At<unsigned>(ws,off::kFormId);
+            cell=reinterpret_cast<uptr(*)(uptr,float,float,uptr,char)>(game::Base()+kCellAt)(0,x,y,ws,0);
+            h.how=cell?CellHow::Found:CellHow::Missing;
+        } __except(EXCEPTION_EXECUTE_HANDLER){cell=0;h.how=CellHow::Failed;}
+#ifndef FVO_RELEASE
+        if(watched)cellwatch::pending.store(0);
+#endif
+        crash::Crumb("cell lookup end",int(h.how));
+        const auto elapsed=lifecycle::SteadyMs()-started;
+        if(elapsed>=16)logger::Write("OBS system=world.cell event=slow_lookup grid=%d,%d ms=%llu in_cover=%d",h.gx,h.gy,elapsed,lifecycle::InCover());
+        return cell;
+    }
 	bool RefileRelocated(std::uint32_t vehicleId, std::uint32_t driverId, float x, float y, float z)
 	{
 		const auto generation = npcvehicles::PoseGeneration(vehicleId);
@@ -875,30 +1196,114 @@ namespace loadedarea
 		g_crossHeld.fetch_add(1, std::memory_order_relaxed);
 		return true;   // QueueCrossings (the next SyncHeld) posts it to the service; Refile is the same call SyncOne's crossing uses
 	}
-	bool StepReference(std::uint32_t vehicleId, std::uint32_t driverId, float x, float y, float z)
+	std::uint32_t StepReference(std::uint32_t vehicleId, std::uint32_t driverId, float x, float y, float z)
 	{
-		if (probeguard::ProcgenHold(GetTickCount64(), mapguard::LastProcgen())) return false;
+		cartrack::Trace(vehicleId, __func__);
+		if (probeguard::ProcgenHold(GetTickCount64(), mapguard::LastProcgen())) return 0;
 		const auto generation = npcvehicles::PoseGeneration(vehicleId);
-		if (!generation || !g_lookup || !std::isfinite(x + y + z)) return false;
-		if (std::any_of(g_crossings, g_crossings + g_crossingCount, [=](const Crossing& c) { return c.id == vehicleId; })) return false;
-		if (g_crossingCount >= kMaxCrossings) return false;
-		g_crossings[g_crossingCount++] = { vehicleId, driverId, { x, y, z }, generation, true, false };
-		return true;
+		if (!generation || !g_lookup || !std::isfinite(x + y + z)) return 0;
+		if (std::any_of(g_crossings, g_crossings + g_crossingCount, [=](const Crossing& c) { return c.id == vehicleId; })) return 0;
+		if (g_crossingCount >= kMaxCrossings) return 0;
+		const auto ref=g_lookup(vehicleId);
+        if(!ref)return 0;
+        const auto now=GetTickCount64();
+        const auto serial = g_stepReceipts.Issue(vehicleId, now);
+		g_crossings[g_crossingCount++] = { vehicleId, driverId, { x, y, z }, generation, true, serial, now, HasStepRoot(ref) };
+		return serial;
 	}
-	bool DispatchFar(std::uint32_t vehicleId, std::uint32_t driverId, float x, float y, float z)
+	static bool ReadRefPosSafe(uptr ref, float out[3]);
+	// True when the driver is listed in another cell than the one (in memory) at its vehicle. SEH only: no objects to unwind here.
+	static bool SeatedDriverMoveDue(std::uint32_t vehicleId, std::uint32_t driverId, uptr& vehicle, uptr& driver)
 	{
-		if (!vehicleId || !g_lookup || !std::isfinite(x + y + z)) return false;
-		const uptr ref = g_lookup(vehicleId);
-		if (!ref) return false;
-		char key[48]; sprintf_s(key, "fardisp:%08X", vehicleId);
-		return lifecycle::Post(key, vehicleId, [=]() -> lifecycle::Work {
-			const auto owned = lifecycle::Keep(ref, vehicleId);
-			if (!owned) return {};
+		__try {
+			vehicle = g_lookup(vehicleId); driver = g_lookup(driverId);
+			if (!vehicle || !driver || At<std::uint32_t>(driver, kRefFormId) != driverId) return false;
+			float to[3]{}; int cx = 0, cy = 0; uptr ws = 0;
+			if (!ReadRefPosSafe(vehicle, to)) return false;
+			if (!ListedGrid(driver, cx, cy, ws)) {
+				logger::Observe("driver.far", vehicleId, 1, "driver=%08X event=not_gridded", driverId);
+				return false;
+			}
+			const uptr cell = reinterpret_cast<uptr (*)(uptr, float, float, uptr, char)>(game::Base() + kCellAt)(0, to[0], to[1], ws, 0);
+			return cell && cell != At<uptr>(driver, off::kRefParentCell);  // not in memory yet, or already there
+		} __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+	}
+	bool FollowSeatedDriver(std::uint32_t vehicleId, std::uint32_t driverId)
+	{
+		if (!vehicleId || !driverId || driverId == 0x14u || !g_lookup) return false;
+		const ULONGLONG now = GetTickCount64();
+		if (probeguard::ProcgenHold(now, mapguard::LastProcgen()) || pairlease::Recovering(vehicleId)) return false;
+		static std::unordered_map<std::uint32_t, ULONGLONG> lastAsked;
+		auto& at = lastAsked[driverId];
+		if (at && now - at < 1000) return false;
+		uptr vehicle = 0, driver = 0;
+		if (!SeatedDriverMoveDue(vehicleId, driverId, vehicle, driver)) return false;
+		at = now;
+		char key[48]; sprintf_s(key, "driver-follow:%08X", driverId);
+		return lifecycle::Post(key, driverId, [=]() -> lifecycle::Work {
+			const auto d = lifecycle::Keep(driver, driverId), v = lifecycle::Keep(vehicle, vehicleId);
+			if (!d || !v) return {};
 			return [=]() -> std::uint64_t {
-				if (!lifecycle::InService()) return 0;
-				return Refile(reinterpret_cast<uptr>(owned.get()), vehicleId, driverId, x, y, z, true, true);
+				if (!lifecycle::InService() || probeguard::ProcgenHold(GetTickCount64(), mapguard::LastProcgen())) return 0;
+				const uptr actor = reinterpret_cast<uptr>(d.get()), car = reinterpret_cast<uptr>(v.get());
+				const auto linked = npcvehicles::VehicleOf(actor);
+				// A loaded driver is never refiled (a sitting one is unseated by it), nor one now in another vehicle.
+				if ((linked && linked != car) || !npcvehicles::IsTrafficDriver(driverId)) return 0;
+				float p[3]{};
+				if (!ReadRefPosSafe(car, p)) return 0;
+				std::uint32_t from = 0, into = 0;
+				__try {
+					const uptr loaded = At<uptr>(actor, off::kRefLoadedData);
+					if (loaded && At<uptr>(loaded, off::kLoadedData3D)) return 0;
+					if (const uptr c = At<uptr>(actor, off::kRefParentCell)) from = At<std::uint32_t>(c, off::kFormId);
+				} __except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
+				const auto done = Refile(actor, driverId, 0, p[0], p[1], p[2], true);
+				__try { if (const uptr c = At<uptr>(actor, off::kRefParentCell)) into = At<std::uint32_t>(c, off::kFormId); }
+				__except (EXCEPTION_EXECUTE_HANDLER) {}
+				logger::Write("OBS system=driver.far vehicle=%08X driver=%08X event=cell_move from_cell=%08X to_cell=%08X link_before=%d link_after=%d ok=%llu",
+					vehicleId, driverId, from, into, int(linked == car), int(npcvehicles::VehicleOf(actor) == car), static_cast<unsigned long long>(done));
+				return done;
 			};
 		});
+	}
+	stepreceipt::Receipt StepReceipt(std::uint32_t vehicleId, std::uint32_t serial, bool* lost)
+	{
+		return g_stepReceipts.Of(vehicleId, serial, GetTickCount64(), playclock::Running(), lost);
+	}
+	void ResetStepReceipts() { g_stepReceipts.Reset(); }
+	void PreCullDriver(std::uint32_t driverId)
+	{
+		if (!driverId || driverId == 0x14u || !g_lookup) return;
+		g_driverStableSince[driverId] = 0;
+		__try {
+			const uptr d = g_lookup(driverId);
+			if (!d || At<std::uint32_t>(d, kRefFormId) != driverId) return;
+			const uptr dLoaded = At<uptr>(d, off::kRefLoadedData);
+			const uptr dRoot = dLoaded ? At<uptr>(dLoaded, off::kLoadedData3D) : 0;
+			if (dRoot) CullActorParts(driverId, dRoot);
+		} __except (EXCEPTION_EXECUTE_HANDLER) {}
+	}
+	void ReleaseCulledDriver(std::uint32_t driverId)
+	{
+		if (!driverId || !g_lookup) return;
+		g_driverStableSince.erase(driverId);
+		__try {
+			const uptr d = g_lookup(driverId);
+			const uptr dLoaded = (d && At<std::uint32_t>(d, kRefFormId) == driverId) ? At<uptr>(d, off::kRefLoadedData) : 0;
+			const uptr dRoot = dLoaded ? At<uptr>(dLoaded, off::kLoadedData3D) : 0;
+			UncullActorParts(driverId, dRoot);  // root 0: forgets the saved nodes without touching memory
+		} __except (EXCEPTION_EXECUTE_HANDLER) { g_culledDrivers.erase(driverId); }
+	}
+	void ShowModel(std::uint32_t id, bool show)
+	{
+		if (!id || !g_lookup) return;
+		__try {
+			const uptr ref = g_lookup(id);
+			const uptr loaded = (ref && At<std::uint32_t>(ref, kRefFormId) == id) ? At<uptr>(ref, off::kRefLoadedData) : 0;
+			const uptr root = loaded ? At<uptr>(loaded, off::kLoadedData3D) : 0;
+			if (show) UncullActorParts(id, root);
+			else if (root) CullActorParts(id, root);
+		} __except (EXCEPTION_EXECUTE_HANDLER) { if (show) g_culledDrivers.erase(id); }
 	}
 	static bool ReadRefPosSafe(uptr ref, float out[3])
 	{
@@ -937,7 +1342,7 @@ namespace loadedarea
 				if (probeguard::ProcgenHold(GetTickCount64(), mapguard::LastProcgen())) return 0;
 				const uptr ownedRef = reinterpret_cast<uptr>(owned.get());
 				if (!npcvehicles::LooksLikeActor(ownedRef) || npcvehicles::VehicleOf(ownedRef) != 0) return 0;
-				const auto ok = Refile(ownedRef, actorId, 0, m.pos[0], m.pos[1], m.pos[2], true, false);
+				const auto ok = Refile(ownedRef, actorId, 0, m.pos[0], m.pos[1], m.pos[2], true);
 				logger::Write("OBS system=stream.actor_refile actor=%08X persistent=%d from=%d,%d to=%d,%d pos=%.1f,%.1f,%.1f ok=%llu",
 					actorId, misfiled ? 0 : 1, m.cx, m.cy, m.px, m.py, m.pos[0], m.pos[1], m.pos[2], static_cast<unsigned long long>(ok));
 				return ok;
@@ -1053,7 +1458,12 @@ namespace loadedarea
 		static ULONGLONG ownerReport=0;
 		if(now-ownerReport>10000){ownerReport=now;const auto bad=g_badOwners.exchange(0);if(bad)logger::Write("Loaded-area owner guard: %u invalid/detached owner pointer(s) rejected",bad);}
 		std::uint32_t vehicles[kMaxIds], drivers[kMaxIds];
-		const int jobs = npcvehicles::FlownVehicles(vehicles, drivers, (kMaxIds - 1) / 2);
+		int jobs = npcvehicles::FlownVehicles(vehicles, drivers, (kMaxIds - 1) / 2);
+		// Driverless traffic cars with their own pilot (vehicleflight): the same wall pass and reference sync, no driver to carry.
+		for (int slot = 1; slot < fvolimits::kVehicles + 1 && jobs < (kMaxIds - 1) / 2; ++slot) {
+			const auto car = vehicleflight::VehicleOwnedPilot(slot);
+			if (car && std::find(vehicles, vehicles + jobs, car) == vehicles + jobs) { vehicles[jobs] = car; drivers[jobs] = 0; ++jobs; }
+		}
 		int n = 0;
 		for (int i = 0; i < jobs; ++i) {
 			g_ids[n++].store(vehicles[i], std::memory_order_relaxed);
@@ -1068,8 +1478,54 @@ namespace loadedarea
 		if (now - bodiesAt >= 250) { bodiesAt = now; RefreshBodies(); }
 		ResolveHitOwners();  // trace only: ray-hit body -> owning reference
 		WatchDrivers(drivers, jobs, now);
+		const bool synced = features::On(features::Id::WallPass) && g_world.load(std::memory_order_relaxed) != 0;
 		if (features::On(features::Id::WallPass)) KeepPersistent(now);
-		if (features::On(features::Id::WallPass)) SyncHeld(vehicles, drivers, jobs, now);
+		if (synced) SyncHeld(vehicles, drivers, jobs, now);
+		else {
+			// Even when g_world is momentarily null (cell transition/load), still guard every flown driver!
+			for (int i = 0; i < jobs; ++i) {
+				if (!drivers[i]) continue;
+				__try {
+					const uptr ref = vehicles[i] ? g_lookup(vehicles[i]) : 0;
+					const uptr validRef = (ref && At<std::uint32_t>(ref, kRefFormId) == vehicles[i]) ? ref : 0;
+					HideDetachedGhostDriver(validRef, drivers[i]);
+				} __except (EXCEPTION_EXECUTE_HANDLER) {}
+			}
+		}
+		// Also guard ALL FVO-made traffic pairs (proving, broken/waiting-unseen, orphaned, world-owned) that do not
+		// currently have an active npcvehicles job (deduped against SyncHeld so each driver runs once/frame).
+		{
+			std::uint32_t madeVeh[kMaxIds], madeDrv[kMaxIds];
+			const int madeN = trafficpool::MadeDrivers(madeVeh, madeDrv, kMaxIds);
+			for (int i = 0; i < madeN; ++i) {
+				bool alreadyHandled = false;
+				for (int j = 0; j < jobs; ++j) {
+					if (drivers[j] == madeDrv[i]) { alreadyHandled = true; break; }
+				}
+				if (alreadyHandled) continue;
+				__try {
+					const uptr ref = madeVeh[i] ? g_lookup(madeVeh[i]) : 0;
+					const uptr validRef = (ref && At<std::uint32_t>(ref, kRefFormId) == madeVeh[i]) ? ref : 0;
+					HideDetachedGhostDriver(validRef, madeDrv[i]);
+				} __except (EXCEPTION_EXECUTE_HANDLER) {}
+			}
+			// And every seat-linked run-time traffic driver no job and no registry lists (legacy save drivers, adopted-late
+			// pairs, scripted pilots): before 2026-11-25 these only got a PreCullDriver every 2 s from WatchDrivers, none
+			// under a cover, so a 3D rebuild showed them until the next sweep.
+			std::uint32_t linkVeh[kMaxIds], linkDrv[kMaxIds];
+			const int linkN = trafficpool::LinkedTrafficDrivers(linkVeh, linkDrv, kMaxIds);
+			for (int i = 0; i < linkN; ++i) {
+				bool alreadyHandled = false;
+				for (int j = 0; j < jobs && !alreadyHandled; ++j) alreadyHandled = drivers[j] == linkDrv[i];
+				for (int j = 0; j < madeN && !alreadyHandled; ++j) alreadyHandled = madeDrv[j] == linkDrv[i];
+				if (alreadyHandled) continue;
+				__try {
+					const uptr ref = linkVeh[i] ? g_lookup(linkVeh[i]) : 0;
+					const uptr validRef = (ref && At<std::uint32_t>(ref, kRefFormId) == linkVeh[i]) ? ref : 0;
+					HideDetachedGhostDriver(validRef, linkDrv[i]);
+				} __except (EXCEPTION_EXECUTE_HANDLER) {}
+			}
+		}
 		static ULONGLONG bodyLogAt = 0;
 		if (now - bodyLogAt >= 5000) { bodyLogAt = now; LogBodies(now); }
 		static ULONGLONG cellsAt = 0;

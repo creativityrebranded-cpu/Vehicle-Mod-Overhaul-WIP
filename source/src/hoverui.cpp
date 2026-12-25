@@ -1191,16 +1191,16 @@ namespace hoverui
 			// in the menu whenever we need it updated"). The map route editor's own saves reload by themselves.
 			if (trafficpool::AddonAttached())
 				TextOption(movie,*out,kReloadTraffic,4,"Reload traffic files","Re-reads the route files in Data\\SFSE\\Plugins\\FVO_Traffic after you edit them. Changes made in the map route editor apply by themselves.");
-			// The controls live on the game's Controls page when its hooks are in (controlspage.h); these rows are the fallback.
-			if(g_controlsAvailable&&!controlspage::Installed()){
+			// A remap hook does not guarantee a compatible Controls movie. Keep Gameplay links independently accessible.
+			if(g_controlsAvailable){
 				TextOption(movie,*out,kControlsHeader,5,"Vehicle controls","Select an action, then press its new key or controller button.",false);
 				for(int i=0;i<int(bindings::Action::Count);++i){
 					const auto action=bindings::Action(i);
 					const auto label=std::string(bindings::ActionName(action))+": "+bindings::MenuLabel(action);
-					const auto help=std::string(bindings::ActionDescription(action))+"\nSelect, release the select input, then press a key or mouse button. For a controller chord, hold the first button and press the second; release a single button to bind it. Esc cancels. Backspace restores this action's defaults. Delete clears this action. Remapping one device preserves the other.";
+					const auto help=std::string(bindings::ActionDescription(action))+"\nRelease Select, then press a key, mouse button or controller button to replace the first binding. For a chord, hold one controller button and press another. Esc cancels. Delete clears the first binding on the selected device. Backspace restores this action's defaults on that device. Other devices keep their bindings.";
 					TextOption(movie,*out,kControlBase+unsigned(i),4,label.c_str(),help.c_str());
 				}
-				TextOption(movie,*out,kRestoreControls,4,"Restore vehicle controls to defaults","Restores defaults for the current input device; keeps the other device bindings.");
+				TextOption(movie,*out,kRestoreControls,4,"Restore vehicle controls for this device","Restores all vehicle bindings on the current input device. The other device keeps its bindings.");
 			}
 			return true;
 		}

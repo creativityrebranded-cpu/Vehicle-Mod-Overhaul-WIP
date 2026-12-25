@@ -25,7 +25,12 @@ namespace npcvehicles
 	void BeginFrame(); // native driver index once per frame, before world::Publish
 	void Tick();   // main thread, every frame
 	void Reset();  // a save load
+	// Rail first (2026-12-24): a car drives without an NPC job. A job's pilot slot, and the cases where a person at the car stops the
+	// traffic movers: getting out, the job settling, or a dead driver still in the seat. Main thread.
+	bool PilotSlotUsed(int pilot);
+	bool CarYields(std::uint32_t vehicleId);
 	bool UsesVehicle(std::uint32_t vehicleId);  // an NPC job is boarding / driving it
+	bool IsTrafficDriver(std::uint32_t driverId);  // an active cold-start traffic job owns this NPC driver
 	// The player out of a wreck the gentle way: the game's animated get-out, else its get-up (vtable +0xB30). True when asked.
 	bool BeginPlayerExit();
 	// Every vehicle an NPC job has (not idle) and its NPC (form ids); returns how many were written. Main thread.

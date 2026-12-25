@@ -195,17 +195,6 @@ struct Registry {
 		return false;
 	}
 
-	bool MarkDeparting(const std::string& place, std::uint32_t vehicleId) {
-		for (auto& b : bays) {
-			if (b.place == place && b.occupantVehicle == vehicleId) {
-				b.state = FVO_BAY_DEPARTING;
-				b.dwellRemainingS = 0.0;
-				return true;
-			}
-		}
-		return false;
-	}
-
 	int ReleaseVehicle(std::uint32_t vehicleId, const std::string& placeFilter = {}) {
 		int released = 0;
 		for (auto& b : bays) {
@@ -217,12 +206,6 @@ struct Registry {
 			++released;
 		}
 		return released;
-	}
-
-	int FreeCount(const std::string& place) const {
-		int n = 0;
-		for (const auto& b : bays) if (b.place == place && b.occupantVehicle == 0 && b.state == FVO_BAY_FREE) ++n;
-		return n;
 	}
 
 	bool Read(int index, FvoLandingStateV1& out) const {

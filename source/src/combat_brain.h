@@ -289,7 +289,6 @@ inline bool Assign(Squad& s, const Enemy* enemies, int enemyCount, std::uint64_t
     for (int i = 0; i < s.count; ++i) changed = changed || before[i].role!=s.m[i].role || before[i].slot!=s.m[i].slot || before[i].coverFor!=s.m[i].coverFor;
     return changed;
 }
-inline const Member* MemberOf(const Squad& s, std::uint32_t id) { for (int i = 0; i < s.count; ++i) if (s.m[i].id == id) return &s.m[i]; return nullptr; }
 
 // ---- The behaviour tree ----
 enum class Action : std::uint8_t { None, Flee, Retreat, Evade, Escape, Bfm, Tactic, Interpose, Suppress, Overwatch, Bait, Reserve, Cover, SearchLast, SearchPattern, FollowLeader, Wander, FirePosition };
@@ -355,7 +354,6 @@ inline bool AnyImpulse(const Blackboard& b) { for (int i = 0; i < int(Impulse::C
 inline bool CanEngage(const Blackboard& b) { return b.haveTarget && b.sinceSeen < 3.0; }
 inline bool Lost(const Blackboard& b) { return b.haveTarget && b.sinceSeen >= 3.0 && b.sinceSeen < 60.0; }
 inline bool HasLeader(const Blackboard& b) { return b.hasLeader; }
-inline bool Always(const Blackboard&) { return true; }
 // Leaves of self-preservation
 inline bool Flee(const Blackboard& b, Decision& d) { if (!(b.mood == Mood::Panic || b.civilian || b.wrecked)) return false; d.action = Action::Flee; d.why = b.wrecked ? "wrecked" : b.civilian ? "civilian" : "panic"; return true; }
 inline bool Retreat(const Blackboard& b, Decision& d) { d.action = Action::Retreat; d.why = b.mood == Mood::Shaken ? "morale low" : "health low"; return true; }

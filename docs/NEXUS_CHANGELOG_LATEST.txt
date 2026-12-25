@@ -1,60 +1,8 @@
-1.1 (Traffic Addon 0.2) — 1 November 2026
-
-- Update the main mod and the Traffic Addon together: 1.1 and Addon 0.2 only work with each other.
-- Traffic shows first and is checked after; a pair is removed only for a specific fault, and only out of sight.
-- A vehicle getting no physics no longer counts as stuck; after 20 seconds it is swapped out of sight.
-- A fault on your path is replaced after 5 seconds instead of 10.
-- Drivers no longer get out in mid-air after a trip, and seated drivers are not re-seated because of a lagging position.
-- Diagnostics: zone stages with reasons, a local map trace (mapTrace=0 under [diagnostics] turns it off), small stack dumps for hitches.
-- Known issues: the local map can show no terrain or buildings when opened while flying; multi-second hitches in cities; some vehicles still stop getting physics, and are recovered rather than prevented; shots at traffic may not register.
-
-1.0 (Traffic Addon 0.1) — 30 October 2026
-
-- Traffic Manager: press F7 on the local map to create and edit traffic routes; traffic is generated along them; autopilot near a traffic zone follows the same path.
-- Traffic Addon 0.1, its own optional file: FVO_Traffic.dll replaces FVO_CityPlacements.dll. The ExtraVehicles ZIP is now City Placements only.
-- Real traffic: shoot, board or steal; a vehicle you take leaves traffic.
-- Traffic placed inside the loading screen; models from your whole load order; up to 256 vehicles.
-- Vehicle and driver handled as one pair: recovery first, replacement only under a cover or far and out of sight.
-- Wheel dust no longer fills the persistent cell (major stutters); guard against the local map crash it caused.
-- Physical flight: autopilot now has the attitude instrument, camera roll-follow and VTOL keys too.
-- Removed: rams, scheduled traffic, road-network traffic.
-- Known issue: shots at traffic may not register yet; a fix is in progress.
-
-0.9.0 — 28 October 2026
-
-- City traffic: eleven routes over ten cities (New Atlantis ring and district loop, Akila City, Cydonia, Eleos Retreat, Gagarin, HopeTown, Neon, New Homestead, Paradiso, Red Mile), with exits, landing places and rooftop clearance. The New Atlantis ring is slanted to clear the MAST.
-- Traffic already flying on arrival: vehicles with seated drivers start on the routes, made once per save and reused (start_on_route in each route file; 0 turns it off).
-- Traffic beyond the loaded area: FVO-flown vehicles and their drivers pass the game's loaded-area wall (no bounce, no drivers pulled from their seats), stay persistent, and keep their visible position in step with their physics past the loaded cells. The wall stays for everything else (it is also the game's fell-through-the-world rescue and projectile cull).
-- Wreck occupants and drivers getting out to fight leave through the game's own get-up, as pulling a driver out does; no more stuck sitting pose.
-- City Placements: parked vehicles in nine cities.
-- Route beacons (Show traffic routes) on by default.
-- Installer: city traffic route by route, traffic already flying or starting empty, route beacons; City Traffic and City Placements pre-ticked; option names changed from "New Atlantis City Traffic/Placements" to "City Traffic/Placements".
-- Default HUD layout updated.
-- Removed the experimental virtual travel for far traffic.
-- Built and passed all 62 offline test suites; FOMOD schema validation and 14,633 installer checks pass. Native Vortex/MO2 installer UI not run.
-
-Latest local update — 25 October 2026
-Not yet published as a new numbered release.
-
-- Added a FOMOD installer: the core is required; extra New Atlantis parked vehicles and the Parked Vehicles patch are independent, unchecked options.
-- Added addon dependency checks against each ESM's actual masters. The renamed conversion patch is blocked while Vehicles - Real.esm remains installed.
-- Added individual movement and sizing inside status-card and route groups. Group movement/resizing preserves child arrangements; foot and vehicle cards retain separate child layouts.
-- Fixed the status card dropping its fourth escort row when other lines filled the old limit.
-- Fixed the information panel moving twice under All vehicle HUD.
-- Added an experimental ground-first route planner and native ground driving setting, off by default. Corrected vehicle bounds and retained avoidance offsets during ground guidance.
-- Extended focus fire to hostile-driven vehicles, retaining the vehicle target through driver changes until it becomes empty, wrecked or unavailable.
-- Removed player ram orders, deliberate AI ram/sideswipe attacks, and their setting/binding. Collision damage remains.
-- Removed legacy City Traffic, Scheduled Traffic, the GHN road pool and GHN content from this package. Optional New Atlantis parked placements remain available.
-- Reduced repeated work through bounded discovery, retry backoff, cached lookups, batched gameplay logging, coalesced updates and native chassis mass observations.
-- Built and passed all 50 runtime test suites. FOMOD schema/archive and 8,748 dependency/selection combinations pass.
-- Jemison CPU/FPS reports remain under investigation. A live performance improvement and native Vortex/MO2 installer UI behavior have not been confirmed.
-
-0.73.0 — previous controls update
-
-- Separated previously bundled command handlers and device slots.
-- Added scoped binding-conflict checks, fixed keyboard defaults and layout-4 migration with a backup.
-- Added landing-before-driver-exit handling and native ground-input remapping.
-- Preserved button ownership through release; blocked gameplay actions in modal UI and separated scanner input from occupied-vehicle Activate.
-- Added controller HUD editing, placement recording and area summon-point tools.
-
-Historical 0.73.0 notes described ram commands and experimental City Traffic work. Those are superseded by the removals above in the latest local package.
+Flying Vehicle Overhaul 1.4.0 (+ Traffic Addon 0.4.3)
+- New VirtualWorld + VirtualPhysics subscription engine for far traffic: mirrored rigid-body momentum, per-axis hysteresis, critically-damped virtual road suspension, planet gravity, and seamless 140-160 m Havok handoff (eliminates rail flicker).
+- Bulletproof downward-only ground-route snapping (Ray -> Shape -> Saved priority, live ClearAir cache healing, overpass spike rejection, instant Drive-button snap with undo); Mixed and Air routes keep authored elevation.
+- Unified airborne booster/thruster burn VFX across all flight modes (hover, far rail, and 140-160 m blend zone).
+- Full-LOD zero-pop-in visibility (256-vehicle cap) and fixed loaded-area wall body displacement.
+- Major driving & traffic stability fixes: stopped ground-car hover hops, rail headway for stopped/Auto cars, sideways/curb-wedge reverse recovery, tightened lane-solver blow-up guard, narrow-deck queuing, and out-of-view viaduct fall rescue.
+- Community & compatibility fixes: SaveGame hook chaining with other SFSE plugins, restored 'G' Local Map key inside Scanner, fixed keybind capture UI freeze (immediate ESC cancel + phantom-key safety), prevented persistent stop lights in player saves (auto-cleanup retained for old saves), and clearer on-screen Auto Taxi prompt.
+- 100% backwards compatible with existing saves, routes, and settings.

@@ -23,7 +23,6 @@ namespace pilotquest
 	// The control test: points the slot's vehicle alias at another reference (any plain object).
 	bool Retarget(int slot, std::uintptr_t ref, std::uintptr_t npc);
 	// The second quest: the slot's pilot alias carries an ACTIVATE package on the vehicle alias (the game's own Activate handler for vehicles).
-	bool AssignActivate(int slot, std::uintptr_t npc, std::uintptr_t vehicle);
 	// Empties both aliases of the slot (the actor goes back to its own packages).
 	void Release(int slot);
     // Separate 18-slot quest: queue / walk-away targets never consume driver aliases.

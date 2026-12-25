@@ -382,6 +382,8 @@ namespace off
 	inline constexpr std::uint32_t kNodeWorldT = 0xB0;      // world.translate
 	inline constexpr std::uint32_t kNodePrevWorldT = 0xF0;  // previousWorld.translate
 	inline constexpr std::uint32_t kNodeBoundCentre = 0x100;
+	inline constexpr std::uintptr_t kMarkRenderDirty = 0x02BD4620;  // marks a node and its parents for a redraw record rebuild
+	inline constexpr std::uint32_t kNodeFlags = 0x118;       // NiAVObject::flags (bit 0 = kAppCulled, proven in shipmodel.cpp)
 	inline constexpr std::uint32_t kNodeChildren = 0x138;   // NiAVObject** ; count uint16 at +0x142
 	inline constexpr std::uint32_t kNodeChildCount = 0x142;
 	inline constexpr std::uint32_t kVtblIsNode = 0x20 / 8;  // vtable slot returning NiNode* or null

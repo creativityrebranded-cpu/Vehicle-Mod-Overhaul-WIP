@@ -31,7 +31,6 @@ using FvoFactoryStockObserveFnV1 = FvoFactorySiteStatusV1 (*)(unsigned, unsigned
 namespace factorybirth::rules {
 inline constexpr double layerGap = 8.0;
 // Existing SpawnSite rays start 6 m above the supplied probe origin.
-inline constexpr double probeTopOffset = 6.0;
 inline constexpr double hullMargin = 1.0;
 inline constexpr std::uint64_t liveProofMs = 250, coveredProofMs = 2000;
 inline constexpr std::uint64_t stockBirthGapMs = 300;

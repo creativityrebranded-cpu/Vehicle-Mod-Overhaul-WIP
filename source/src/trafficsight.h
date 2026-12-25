@@ -43,7 +43,6 @@ struct Reach {
     double topMps = 0;    // the viewer's maximum speed over the time: the current speed plus the acceleration allowance, capped by the craft's top (never below the current speed)
     double totalM = 0;    // topMps * T_unseen: the radius of the last ring
     double stepM = 0;     // x = totalM / rings
-    double RadiusOf(int ring) const { return std::clamp(ring, 0, rings) * stepM; }
 };
 inline Reach ReachOf(double speedMps, int unseenMs = ringrules::unseenMs, int rings = ringrules::rings, double accel = ringrules::accelMps2, double top = ringrules::viewerTopMps) {
     Reach r; r.rings = std::max(1, rings); r.unseenMs = std::max(0, unseenMs);

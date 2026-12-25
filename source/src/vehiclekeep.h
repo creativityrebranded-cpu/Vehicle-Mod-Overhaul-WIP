@@ -1,5 +1,5 @@
 #pragma once
-namespace cameravisibility { enum class Evidence : int; }
+#include "railguard.h"
 #include <cstdint>
 
 // Keep vehicles in sight loaded (2026-10-24, the user: "just make the game render it, if it's far away it'll be a dot";
@@ -13,12 +13,17 @@ namespace cameravisibility { enum class Evidence : int; }
 // kept-vehicles.txt in the same folder lists what is held, so a save made while held is cleaned up after the next load.
 namespace vehiclekeep
 {
-	void UpdateTrafficLook();
-	bool HoldBirthForLook(double x,double y,double z,unsigned milliseconds);
-	cameravisibility::Evidence TrafficCameraEvidence(unsigned id,unsigned base,double x,double y,double z,bool driver);
-	void Tick();   // main thread
+	// Pair lifecycle B1 (2026-12-19): when a sphere (centre x,y,z, radius envelope) enters the camera view within the horizon:
+	// -2 camera pose unknown or play paused, -1 never, else ms (0 = in view now).
+	bool Matches(std::uint32_t vehicle,std::uint32_t driver);
+    void Census(std::uint32_t vehicle, std::uint32_t driver, bool retired); // value-only roster, also restored traffic
+#ifndef FVO_RELEASE
+    void RoadFrame();
+#endif
+    bool RoadPair(unsigned id,unsigned driver);
+    railguard::View RailView();
+    void Tick();   // main thread
 	void WantFromBirth(std::uint32_t id);  // a traffic vehicle to hold loaded from now on, in view or not, up to [view] holdFromBirth
-	bool HoldFullLodNow(std::uint32_t id); // immediately grant Full LOD on the service/main thread before far-slot dispatch (2026-11-23)
 	bool InCameraView(double x, double y, double z);  // inside the camera's view cone now; true when the camera cannot be read
 #ifndef FVO_RELEASE
 	bool ReadCameraPose(float origin[3], float forward[3]);  // existing read-only view used by diagnostics

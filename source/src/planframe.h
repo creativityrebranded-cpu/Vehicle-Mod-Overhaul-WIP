@@ -51,18 +51,6 @@ inline bool Sure(const Shape& s, double now) {
     return s.support >= planbranch::rules::confirmHits && s.haveNormal && now - s.seenAt <= planbranch::rules::freshHit;
 }
 
-// A static shape in line terms, or false if it is nothing to this car.
-// D14: a solid inside a box that allows solids is not an obstacle: the route goes through it on purpose. Only fixed collision data:
-// vehicles, people and contacts always count, so a real hit still shows.
-// IR-1 (2026-11-07, user: "find if it's part of the route"): is a moving shape's projected footprint at time t inside the route field (the
-// road the car is on)? Only asked for projections (t > 0) while the car itself is inside its field; with no field known the answer is yes
-// (nothing changes). Uses World's prediction (planworld::At) and the Field Provider's boxes already in the Frame.
-// Field Mask: is this pose inside the authored field (the road the car is on)? With no field known the answer is yes, so nothing changes.
-inline bool PoseInField(const Frame& f, double x, double y, double z) {
-    if (!f.field || f.fieldCount <= 0) return true;
-    for (int k = 0; k < f.fieldCount; ++k) if (fieldbox::Contains(f.field[k], { x, y, z }, .3)) return true;
-    return false;
-}
 inline bool ProjectionInRoute(const Shape& s, double t, const Frame& f, const planworld::Projection& q) {
     if (t <= 0 || !f.contained || !f.field || f.fieldCount <= 0) return true;
     const auto& at = q.at;

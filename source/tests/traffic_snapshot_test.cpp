@@ -1,6 +1,7 @@
 #include "routeguidance.h"
 #include "trafficprofile.h"
 #include "trafficprofilestore.h"
+#include "traffic/journeybounds.h"
 #include <atomic>
 #include <chrono>
 #include <iostream>
@@ -117,6 +118,46 @@ int main() {
         saved = float(0xFFFFFE); trafficprofile::BeginLoad(); trafficprofile::Allow(true);
         Check(trafficprofile::Routes().empty() && std::uint32_t(saved) == 0xFFFFFE, "missing snapshots must not reset a saved identity");
         trafficprofile::BeginLoad();
+        const auto retryStorage = sandbox / "retry";
+        trafficprofile::testing::Configure(retryStorage.wstring(), defaults.wstring(), &saved, true);
+        trafficprofile::SaveReady(true);
+        auto loadOld = [&](const char* file) {
+            saved = 0;
+            trafficprofile::BeginLoad();
+            trafficprofile::NoteLoadedName(file);
+            trafficprofile::Allow(true);
+            return fs::path(trafficprofile::Routes());
+        };
+        const auto first = loadOld("folder/Old A.sfs");
+        const auto owner = saved;
+        Check(Read(first / "VehicleGroups.ini") == "legacy groups", "first established save gets legacy data");
+        Write(first / "VehicleGroups.ini", "unsaved change");
+        const auto other = loadOld("Old_A.sfs");
+        Check(saved != owner && !fs::exists(other / "VehicleGroups.ini"), "distinct legacy save names cannot share the import");
+        const auto retry = loadOld("OLD A");
+        Check(saved == owner && retry != first && Read(retry / "VehicleGroups.ini") == "legacy groups",
+              "exit without saving and retry must clone the immutable original");
+        const auto claim = root / "legacy-imported";
+        Write(claim / "retry-save.txt", "prepatch.sfs\n");
+        const auto recovered = trafficprofilestore::ForUnidentifiedSave(root, defaults, storage, true, 123, "prepatch");
+        Check(recovered.id == legacy.id && recovered.routes == legacy.routes, "explicit retry for legacy owners without source names");
+        Check(journeybounds::Fits(4095,0) && journeybounds::Fits(4096,67108864) &&
+              !journeybounds::Fits(4097,0) && !journeybounds::Fits(1,67108865), "journey reader and writer limits agree");
+        std::size_t cursor=13;
+        Check(journeybounds::NormalizeTurn(cursor,0)&&cursor==0, "completed turn in legacy journey resets only stale position");
+        cursor=15;
+        Check(journeybounds::NormalizeTurn(cursor,16)&&cursor==15, "live turn progress retained");
+        Check(!journeybounds::NormalizeTurn(cursor,1), "invalid cursor in a nonempty path still rejected");
+        cursor=4097;
+        Check(!journeybounds::NormalizeTurn(cursor,0)&&!journeybounds::NormalizeTurn(cursor,4097), "oversized legacy input rejected");
+        const auto tmp = sandbox / "journeys.pending";
+        auto emit = [](auto& out) { out << "header"; return true; };
+        Check(!journeybounds::Stage(tmp,4097,emit) && !fs::exists(tmp), "oversized count rejected before opening");
+        Check(journeybounds::Stage(tmp,4096,emit) && Read(tmp) == "header", "accepted stage is closed");
+        Check(!journeybounds::Stage(tmp,2,[](auto& out){out.setstate(std::ios::badbit);return true;}) && !fs::exists(tmp),
+              "stream failure cannot publish");
+        Check(!journeybounds::Stage(tmp,1,[](auto& out){out.seekp(67108864);out.put('x');return true;}) && !fs::exists(tmp),
+              "oversized bytes rejected after close");
         // Unique, test-owned directory: no player files are touched.
         fs::remove_all(sandbox);
         std::cout << "traffic snapshots: " << checks << " checks, 0 failures\n";

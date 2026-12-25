@@ -117,8 +117,6 @@ inline double DetourOffset(const Plan& plan, const std::vector<P3>& path, double
     }
     return kNoDetour;
 }
-// Where a rail must stop: `distance` is where the body first touches a box; it stops `halfLength + gap` short of that.
-inline double StopBefore(double distance, double halfLength, double gap = 2.0) { return std::max(0.0, distance - halfLength - gap); }
 
 // Suggestions (Test route): fixed obstacles that intruded into the test vehicle's path. A new sighting merges into an existing suggestion that
 // already covers its centre, so one object seen many times is one suggestion.

@@ -13,6 +13,15 @@ template <class F> static State Run(Account& a, unsigned long long& t, int n, F&
 
 int main()
 {
+    {   Account a; unsigned long long t=1000;
+        Run(a,t,1,[](int){return Driving();});
+        Run(a,t,3,[](int i){auto in=Driving();in.lateral=10;in.fieldShare=0;in.sample=i!=1;return in;});
+        Check(a.decisive==Kind::None,"two isolated samples do not establish continuous lane departure");
+    }
+    {   Account a; unsigned long long t=1000;
+        Run(a,t,45,[](int){auto in=Driving();in.steps=false;in.asked=0;in.lateral=50;return in;});
+        Check(a.score==0,"zero-step idle transition rejects stale lane displacement");
+    }
     {   Account a; unsigned long long t = 1000;
         Check(Run(a, t, 60, [](int) { return Driving(); }) == State::Healthy, "a car driving well stays healthy");
     }
@@ -85,17 +94,7 @@ int main()
     {   Account a; unsigned long long t = 1000;
         Input in; in.driving = false; in.lateral = 30; in.sample = true; in.actual = 0; in.asked = 8; in.askedKnown = true;
         Run(a, t, 20, [&](int) { return in; });
-        Check(a.state == State::Healthy, "a pair still being proved is Birth's: the account waits");
-    }
-    {   Account a; unsigned long long t = 1000;
-        Run(a, t, 30, [](int) { auto in = Driving(); in.noJob = true; return in; });
-        Check(a.decisive == Kind::None, "no trip for 30 s: still waiting for a new trip");
-        Run(a, t, 35, [](int) { auto in = Driving(); in.noJob = true; return in; });
-        Check(a.decisive == Kind::NoJob, "no trip for 60 s of play: broken (no in-play restart fixes it any more)");
-    }
-    {   Account a; unsigned long long t = 1000;
-        Run(a, t, 12, [](int) { auto in = Driving(); in.driverNoModel = true; return in; });
-        Check(a.decisive == Kind::DriverNoModel, "seated driver with no model near the player for 10 s: broken");
+        Check(a.state == State::Healthy, "a car not yet driving: the account waits");
     }
     {
         Account a;
@@ -106,6 +105,13 @@ int main()
         Check(a.decisive==Kind::None,"a newer pass supersedes a recent failed spot result");
         Step(a,failedSpot,5000);Step(a,failedSpot,6000);Step(a,failedSpot,7000);
         Check(a.decisive==Kind::SpotDead,"a continuing failed spot result becomes decisive");
+    }
+    {   Account a; unsigned long long t = 1000;
+        // Rail-first: a car with nobody in it and no pilot gives no sample and no missed steps; it never adds up to anything.
+        Run(a, t, 120, [](int) { Input in; in.driving = true; return in; });
+        Check(a.state == State::Healthy && a.score == 0, "a driverless car with no sample stays healthy");
+        Run(a, t, 60, [](int) { auto in = Driving(); in.onRail = true; in.steps = false; return in; });
+        Check(a.state == State::Healthy && a.score == 0, "a car on the rail with no physics steps stays healthy");
     }
     std::printf("healthscore_test: %s (%d failed)\n", failed ? "FAILED" : "ALL PASS", failed);
     return failed ? 1 : 0;

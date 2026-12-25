@@ -32,6 +32,7 @@ struct Route {
     routeschedule::Schedule schedule{ true, 2, {} };
     bool test = false;
     unsigned color = 0;                // the line's colour on the map, RRGGBB; 0: chosen by its place in the list
+    int air = -1;                      // see trafficdata::Route::air
     std::vector<unsigned> exclude;     // vehicle rules: models (base form ids) left out of this route
     std::string role;                  // empty: civilian
     std::string group;                 // a route group's name (VehicleGroups.ini); empty: none
@@ -147,12 +148,14 @@ inline std::string TravelLines(const Route& r) {
     const auto journey=journeyplan::Write(r.journey);if(!journey.empty())out+="journey_plan = "+journey+"\n";
     const auto road=roadplan::Write(r.road);if(!road.empty())out+="road_tiles = "+road+"\n";
     // Field boxes, one per tile (2026-11-06): only once someone set one; a route without them reads exactly as before.
-    if(!r.ring){const std::size_t tiles=r.closed?r.points.size():r.points.size()>0?r.points.size()-1:0;const auto boxes=roadplan::WriteBoxes(r.road,tiles);if(!boxes.empty())out+="road_boxes = "+boxes+"\n";}
+    if(!r.ring){const std::size_t tiles=r.closed?r.points.size():r.points.size()>0?r.points.size()-1:0;const auto boxes=roadplan::WriteBoxes(r.road,tiles);if(!boxes.empty())out+="road_boxes = "+boxes+"\n";
+        const auto widths=roadplan::WriteWidths(r.road,tiles);if(!widths.empty())out+="road_widths = "+widths+"\n";}  // RW-1
     out+=routeend::Lines(r.end);out+=routehazard::Lines(r.hazards);
     const auto space=splinekit::Write(r.spacePlan);if(!space.empty())out+="space_plan = "+space+"\n";
     const auto transforms=lanetransform::Write(r.lanePlan.transforms);if(!transforms.empty())out+="lane_transforms = "+transforms+"\n";
     const auto models=lanevehicles::Write(r.lanePlan.vehicles);if(!models.empty())out+="lane_vehicles = "+models+"\n";
     const auto plan=laneplan::Write(r.lanePlan);if(!plan.empty())out+="lane_plan = "+plan+"\n";
+    if (r.air >= 0) out += std::string("air = ") + (r.air ? "1" : "0") + "\n";
     if (r.travel != routepolicy::Travel::Hover) out += std::string("travel = ") + routepolicy::Token(r.travel) + "\n";
     if (r.corridor != 7) out += "corridor = " + Num(r.corridor) + "\n";
     if (!r.sections.empty()) out += "sections = " + routepolicy::Write(r.sections) + "\n";
@@ -255,7 +258,7 @@ inline bool Parse(const std::string& text, const std::string& name, File& out, s
     const std::string w = WorldKey(f.worldId);
     for (const auto& r : d.routes) {
         Route e;
-        e.restrictions=r.restrictions;e.journey=r.journey;e.lanePlan=r.lanePlan;e.spacePlan=r.spacePlan;e.road=r.road;e.end=r.end;e.hazards=r.hazards;e.travel=r.travel; e.sections=r.sections; e.corridor=r.corridor; e.id = r.name; e.label = r.label.empty() ? r.name : r.label; e.color = r.color; e.points = r.points; e.rounding=r.rounding; e.closed = r.closed;
+        e.air=r.air;e.restrictions=r.restrictions;e.journey=r.journey;e.lanePlan=r.lanePlan;e.spacePlan=r.spacePlan;e.road=r.road;e.end=r.end;e.hazards=r.hazards;e.travel=r.travel; e.sections=r.sections; e.corridor=r.corridor; e.id = r.name; e.label = r.label.empty() ? r.name : r.label; e.color = r.color; e.points = r.points; e.rounding=r.rounding; e.closed = r.closed;
         e.lanes = r.lanes; e.speed = r.speed; e.width = r.width; e.schedule = r.schedule; e.test = r.test; e.exclude = r.exclude; e.role = r.role; e.group = r.group;
         e.world = r.world == w ? std::string() : r.world;
         e.removed = r.removed; e.ring = r.ring; e.shape = r.shape; e.tilt = r.tilt; e.tiltToward = r.tiltToward;

@@ -319,7 +319,7 @@ namespace profiles
 		{
 			if (g_keysChosen) return;
 			g_keysChosen = true;
-			g_npcKey=VK_F9;
+			g_npcKey=VK_DIVIDE;
 			g_ownKey=VK_OEM_6;
 			logger::Write("Profiles: keys: NPC vehicles %s, your vehicle %s", g_npcKey ? controlmap::KeyName(g_npcKey).c_str() : "NONE FREE",
 				g_ownKey ? controlmap::KeyName(g_ownKey).c_str() : "NONE FREE");

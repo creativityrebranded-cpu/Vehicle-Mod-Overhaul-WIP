@@ -149,14 +149,6 @@ inline Verdict Hit(const Pose& p, const Car& c, const Shape& s, double t) {
     return Hit(p, HeadingAxes::Of(p.heading), c, s, HeadingAxes::Of(s.heading), Project(s, t));
 }
 
-// Trust (G4): a source contradicted by where the car physically stands loses for this sample. A static shape the car's own body is
-// inside, while nothing is touching it, is a poor fit, not a wall.
-inline bool Contradicted(const Shape& s, const Pose& here, const Car& c, bool touching) {
-    if (touching || s.source == Source::Vehicle || s.source == Source::Person || s.source == Source::Contact) return false;
-    return Overlap2D(here.x, here.y, here.heading, c.halfWidth * .5, c.halfLength * .5, s.centre.x, s.centre.y, s.heading, s.halfWidth, s.halfLength, 0) &&
-        Judge(s, here.wanted, here.base, c.height) == Verdict::Tall;
-}
-
 // The per-frame store (design section 2, work order step 1): moving shapes (vehicles, people) made once a frame for every reader (the
 // plan, combat, context), instead of each car copying the vehicle snapshot. Static data stays in the nav map (hits, whole boxes, levels).
 // `frame` says which frame it was made for; a reader on a later frame sees it is stale and asks for a rebuild.
@@ -191,13 +183,6 @@ struct Store {
         std::sort(hits.begin(), hits.begin() + n);
         for (std::size_t i = 0; i < n; ++i) out[i] = shapes[hits[i]];
         return int(n);
-    }
-    template<class Predicate>
-    bool AnyNearby(double x, double y, double radius, Predicate&& accept) const {
-        return Visit(x, y, radius, [&](std::size_t i) {
-            const auto& s = shapes[i];
-            return std::hypot(s.centre.x - x, s.centre.y - y) <= radius && accept(s);
-        });
     }
 
 private:

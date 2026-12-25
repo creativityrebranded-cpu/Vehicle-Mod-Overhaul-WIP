@@ -10,7 +10,8 @@ enum class FvoBirthSource : unsigned { Legacy, Fleet, DriverRepair, FactoryStock
 enum class FvoBirthWindow : unsigned {
     Closed, Loading, Panel, Diagnostic,
     FactoryConcealed,  // reserved, no longer produced
-    FleetShortfall   // Matched physical fleet grant. V2 requires a current road receipt for a chassis.
+    FleetShortfall,  // Matched physical fleet grant. V2 requires a current road receipt for a chassis.
+    EmptyCar         // A driver for a car already standing empty, at any time; the ghost guard hides them until seated.
 };
 struct FvoTrafficBirthV1 {
     FvoBirthSource source;

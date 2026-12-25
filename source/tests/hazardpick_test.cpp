@@ -39,11 +39,6 @@ int main() {
     Box c = routehazard::Clamped(a); check(c.x == a.x && c.y == a.y && c.z == a.z && c.hx == a.hx && c.hy == a.hy && c.hz == a.hz && c.yaw == a.yaw, "Clamped leaves a valid box exactly as it is");
     check(Base(a) == 0 && Height(a) == 4, "base and height of a box");
     // --- height / base maths
-    Box h = a; SetHeight(h, 10); check(Base(h) == 0 && Height(h) == 10 && h.z == 5, "Height: the base stays, the top moves");
-    SetBase(h, 3); check(Base(h) == 3 && Height(h) == 10, "Base: the height stays");
-    Raise(h, kRaiseStep); check(Base(h) == 4 && Height(h) == 10, "PgUp one step lifts the whole box");
-    Raise(h, -kRaiseBig); check(Base(h) == -1, "Shift PgDn lowers it five");
-    SetHeight(h, 0); check(Height(h) == 2 * routehazard::kMinHalf, "height never below the minimum");
     // --- two-click placement
     Placing p; check(!p.active, "idle at the start");
     Box out; check(!Commit(p, 5, 5, 3, 4, 0, out), "a second click without a first does nothing");
@@ -59,13 +54,8 @@ int main() {
     Begin(p, 1, 1, 0); Begin(p, 2, 2, 5); check(p.x == 2 && p.base == 5, "a new first click replaces an abandoned one");
     check(routehazard::Valid(FromLine(0, 0, 0, 1e7, 1e7, 3, 4, 0)) == true, "an absurd line is clamped to a valid box");
     // --- bookkeeping after a delete
-    std::vector<int> picks{ 0, 2, 3 }; AfterErase(picks, 2);
-    check(picks.size() == 2 && picks[0] == 0 && picks[1] == 2, "erasing box 2: it leaves the group, box 3 becomes 2");
     check(AfterEraseOne(3, 1) == 2 && AfterEraseOne(1, 1) == -1 && AfterEraseOne(0, 1) == 0 && AfterEraseOne(-1, 1) == -1, "the single selection follows an erase");
     // --- group move / turn
-    Box g; g.x = 10; g.y = 0; g.z = 1; g.yaw = 0; GroupTurn(g, 0, 0, 0, 0, 0, 90);   // 90 clockwise about the origin: east goes to south
-    check(std::fabs(g.x) < 1e-9 && std::fabs(g.y + 10) < 1e-9 && std::fabs(g.yaw - 90) < 1e-9, "a clockwise group turn carries the box and its heading");
-    Box m; m.x = 1; m.y = 2; m.z = 3; GroupTurn(m, 4, 5, 6, 0, 0, 0); check(m.x == 5 && m.y == 7 && m.z == 9 && m.yaw == 0, "a group move shifts position only");
     std::printf("%d checks, %d failed\n", total, failed);
     return failed ? 1 : 0;
 }

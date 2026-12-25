@@ -600,8 +600,18 @@ bool DockAction(int id, const routemap::Camera& c) {
         return true;
     }
     if (id >= kDockTravel && id < kDockTravel + 3) {
-        if (!EnsureDraft()) return true; auto t = g_ed.draft->Value(); t.travel = routepolicy::Travel(id - kDockTravel); g_ed.draft->Edit(t);
-        Status(std::string("Route travel: ") + routepolicy::Name(t.travel) + " (Save keeps it)"); DockTrace("route", "travel", id - kDockTravel); return true;
+        if (!EnsureDraft()) return true; auto t = g_ed.draft->Value(); t.travel = routepolicy::Travel(id - kDockTravel);
+        int snapped = 0, unknown = 0;
+        if (t.travel == routepolicy::Travel::Drive && !t.ring && t.points.size() >= 2) {
+            const trafficground::Lookup surface = [](double x, double y, double zRef, double window, double& z) {
+                worldroad::Road road; if (!worldroad::At(x, y, zRef, window, road)) return false; z = road.z; return true; };
+            snapped = trafficground::Solve(t.points, surface, unknown);
+        }
+        g_ed.draft->Edit(t);
+        std::string msg = std::string("Route travel: ") + routepolicy::Name(t.travel);
+        if (snapped > 0) msg += " (snapped " + std::to_string(snapped) + " pts to ground; Save keeps it)";
+        else msg += " (Save keeps it)";
+        Status(msg); DockTrace("route", "travel", id - kDockTravel); return true;
     }
     if (id >= kDockEnd && id < kDockEnd + 3) {
         if (!r || r->closed) { Status("A loop has no end"); return true; }
@@ -906,7 +916,7 @@ void DockLayout(const trafficdata::Route* shown, const routemap::Camera& c) {
     const int n = r ? int(r->points.size()) : 0, tiles = r ? DockTiles(*r) : 0;
     const auto& types = VehicleTypesHere();
     const int list = ListTotal();
-    constexpr double kSaveW = 170, kLabel = 104, kCubeW = 270, kRow = 28, kSaveStep = 30;
+    constexpr double kCubeW = 270, kRow = 28;
     const bool area1 = AreaOn(), zone1 = ZoneOn(), link1 = LinkOn();
     const routefiles::Spot* bay = area1 ? &g_ed.file.landings[std::size_t(g_ed.spot)] : nullptr;
     const routefiles::Zone* zone = zone1 ? &g_ed.file.zones[std::size_t(g_ed.zone)] : nullptr;
@@ -981,7 +991,16 @@ void DockLayout(const trafficdata::Route* shown, const routemap::Camera& c) {
     g_ui.boxes.push_back({ d.x + 1, cmdY, d.w - 2, 1, kDockBorder, .9, 0, 0 });
     // Breadcrumbs: going up has the up look; the last is where you are.
     double x = d.x + 12; const double y0 = d.y + 10;
-    auto crumb = [&](int lvl, const std::string& label, bool last) { const double bw = TextWidth(label) + (last ? 20 : 58); DockButton(DockLevelId(lvl), x, y0, bw, 26, label, last, true, 0, last ? 0 : 2); x += bw; if (!last) { DockText(">", x + 5, y0 + 5, 12, kDim); x += 20; } };
+    auto crumb = [&](int lvl, const std::string& label, bool last) {
+        const double bw = TextWidth(label) + (last ? 16 : 58);
+        if (last) {
+            DockText(label, x + 4, y0 + 5, bw, 0xF1F5F9);
+        } else {
+            DockButton(DockLevelId(lvl), x, y0, bw, 26, label, false, true, 0, 2);
+        }
+        x += bw;
+        if (!last) { DockText(">", x + 5, y0 + 5, 12, kDim); x += 20; }
+    };
     const std::string routeName = r ? (r->label.empty() ? r->name : r->label) : std::string();
     crumb(f7dock::Routes, "Routes", level == f7dock::Routes);
     if (level == f7dock::City) crumb(f7dock::City, "City", true);
@@ -1083,10 +1102,10 @@ void DockLayout(const trafficdata::Route* shown, const routemap::Camera& c) {
             const std::string of = "of " + std::to_string(count); const double pw = 8 + 50 + 30 + 68 + 34 + TextWidth(of) + 10;
             g_ui.boxes.push_back({ px - 6, top - 3, pw, 32, kTeal, .05, kTeal, .6 });
             DockText(label, px + 2, top + 5, 48, current >= 0 ? kTeal : 0xA3B1C6); px += 50;
-            DockButton(kind == f7dock::Point ? kDockNavPointPrev : kDockNavTilePrev, px, top, 28, 26, "<", false, count > 0, 0, 1); px += 30;
+            DockButton(kind == f7dock::Point ? kDockNavPointPrev : kDockNavTilePrev, px, top, 28, 26, "<", false, count > 0, 0, 0); px += 30;
             const bool typing = g_dock.entry.field == kDockPickerEntry + kind;
-            DockButton(kind == f7dock::Point ? kDockPickPoint : kDockPickTile, px, top, 66, 26, typing ? g_dock.entry.text + "_" : current >= 0 ? std::to_string(current + 1) : "-", current >= 0 || typing, count > 0, 9, 1); px += 68;
-            DockButton(kind == f7dock::Point ? kDockNavPointNext : kDockNavTileNext, px, top, 28, 26, ">", false, count > 0, 0, 1); px += 34;
+            DockButton(kind == f7dock::Point ? kDockPickPoint : kDockPickTile, px, top, 66, 26, typing ? g_dock.entry.text + "_" : current >= 0 ? std::to_string(current + 1) : "-", current >= 0 || typing, count > 0, 9, 0); px += 68;
+            DockButton(kind == f7dock::Point ? kDockNavPointNext : kDockNavTileNext, px, top, 28, 26, ">", false, count > 0, 0, 0); px += 34;
             DockText(of, px, top + 5, TextWidth(of) + 4, kDim); px += TextWidth(of) + 30;
         };
         picker(f7dock::Point, "Point", n, level == f7dock::Point ? g_dock.points.primary : -1);

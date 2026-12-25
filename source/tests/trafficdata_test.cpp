@@ -162,6 +162,12 @@ start_on_route = 3
         Place stop;
         Check(RouteMayPark(depot, "a", "cargo") && !RouteMayPark(stop, "a", "cargo"), "cargo lands at depots");
         Check(RouteMayPark(taxi, "a", "taxi") && !RouteMayPark(depot, "a", "taxi"), "taxis land at taxi areas");
+        Check(RouteMayPark(taxi, "a", "civilian") && !RouteMayPark(stop, "a", "taxi"), "legacy shared taxi stands remain available but taxis reject general stops");
+        taxi.routes={"a"};
+        for (const char* policy : {"queue", "circle", "on"}) {
+            taxi.full=policy;
+            Check(RouteMayPark(taxi,"a","taxi") && !RouteMayPark(taxi,"b","taxi"), "full policy never overrides explicit taxi route access");
+        }
         Check(!RouteMayPark(stop, "a", "patrol"), "patrols do not land at areas");
         Check(RouteMayPark(stop, "a", "") && !RouteMayPark(depot, "a", ""), "civilians land anywhere but depots");
         Place only; only.routes = { "a" };

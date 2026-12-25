@@ -26,12 +26,22 @@ struct Request {
     unsigned id=0;
     bool forget=false;
     Work work;
-    void Run() {
+    bool deferred=false; // only the current queue owner reads or writes this flag
+    bool Current() const {return !canceled.load()&&epoch&&epoch->value.load()==generation;}
+    void Run(bool* retry=nullptr) {
         State expected=Queued;
         if(!state.compare_exchange_strong(expected,Running))return;
         auto owned=std::move(work);
-        if(!canceled.load(std::memory_order_acquire)&&epoch->value.load(std::memory_order_acquire)==generation && owned)
+        if(retry)*retry=false;
+        if(Current() && owned && (!deferred||retry)) {
             result=owned();
+            if(retry && *retry && !result && Current()){
+                deferred=true;
+                work=std::move(owned);
+                state.store(Queued,std::memory_order_release);
+                return;
+            }
+        }
         owned={}; // drop engine references BEFORE publishing completion
         state.store(Done,std::memory_order_release);
     }

@@ -4,6 +4,45 @@
 #include <cstddef>
 #include <cmath>
 namespace trafficpair {
+namespace supportRules {
+inline constexpr double groundRange = 2.5;
+inline constexpr std::uint64_t sampleLifetimeMs = 2000; // FVO_PairHealthSampleV1
+}
+// FG-1 (2026-12-17, run 26460, notes/FALL_GUARD_20261217.md): "in the air" needs every floor reading to agree. The car's own
+// measured gap (on its rail) within kAirGap is the ground; the baked terrain grid alone reads the land under a deck or ramp
+// (FF116EAA/EAC/EA5 stood on the ring-road deck, floor_gap 0, and were frozen as airborne for good). Unknown is not air (AP-1).
+inline constexpr double kAirGap=supportRules::groundRange;
+inline bool Airborne(bool carKnown,double carGap,bool navKnown,double navGap,bool bakedKnown,double bakedGap){
+    if(carKnown&&std::isfinite(carGap)&&carGap<=kAirGap)return false;
+    if(!navKnown&&!bakedKnown)return false;
+    if(navKnown&&!(std::isfinite(navGap)&&navGap>kAirGap))return false;
+    if(bakedKnown&&!(std::isfinite(bakedGap)&&bakedGap>kAirGap))return false;
+    return true;}
+struct Support {
+    const char* source = "unknown";
+    double gap = 0;
+    bool known = false, clearOfFloors = false;
+    bool Grounded() const { return known && std::abs(gap) < supportRules::groundRange; }
+    bool Airborne() const { return known && clearOfFloors; }
+};
+// A local wheel measurement can distinguish a road deck from the terrain
+// below. Older cores still provide height-aware nav and baked terrain.
+inline Support SupportAt(double z, int known, double nav, double baked, std::uint64_t now,
+                         std::uint64_t measuredAt, double measuredGap) {
+    if (!std::isfinite(z)) return {};
+    const bool measured=measuredAt && now>=measuredAt && now-measuredAt<=supportRules::sampleLifetimeMs && std::isfinite(measuredGap);
+    const bool haveNav=(known&1) && std::isfinite(nav);
+    const bool haveBaked=(known&2) && std::isfinite(baked);
+    const bool above=Airborne(measured,measuredGap,haveNav,z-nav,haveBaked,z-baked);
+    if (measured) return {"car",measuredGap,true,above};
+    if (haveNav) return {"nav",z-nav,true,above};
+    if (haveBaked) return {"baked",z-baked,true,above};
+    return {};
+}
+inline bool MayRetryTrip(bool aboard, bool staged, bool fallHeld, bool healthyOwner,
+                         int restarts, int maximum) {
+    return aboard && healthyOwner && restarts < maximum && (!staged || fallHeld);
+}
 // A 24-bit invalid index remains invalid for every generation byte.
 inline bool Body(std::uint32_t id){return id&&(id&0xFFFFFFu)!=0xFFFFFFu;}
 // The game's sit/sleep state (actor state +0xF0, vtable +0x1A0): 0 normal, 1 wants to sit, 2 waiting for the sit animation,
@@ -18,6 +57,12 @@ inline bool ReadyAt(bool vehicle3D,bool driver3D,bool aboard,int sit,double dist
 // A driver at its vehicle that is not sitting gets the snap (the confirmed 2026-10-25 path); one farther away is not snapped
 // (a snap from tens of metres left drivers stuck mid-air in sit state 1).
 inline constexpr double kSnapReach=4.0;  // 3.0 refused a driver at the seat of a larger model (2026-10-30 10:52, spot 80: 3.0 m)
+inline constexpr double kSeatAnimationRangeM=180.0;
+inline bool SeatObservable(bool linked,double apart,double toPlayer) {
+    // Streaming can suppress the sitting animation on a driver still riding at the seat.
+    return !linked || !std::isfinite(apart) || apart<0 || apart>kSnapReach ||
+           !std::isfinite(toPlayer) || toPlayer<kSeatAnimationRangeM;
+}
 inline bool NeedsSnap(bool vehicle3D,bool driver3D,int sit,double distance){return vehicle3D&&driver3D&&!Sitting(sit)&&std::isfinite(distance)&&distance<=kSnapReach;}
 inline bool MayHold(bool busy,std::size_t decorative,unsigned budget){return busy||decorative<budget;}
 // A pair that will not recover by itself, replaced under a cover or out of sight (2026-10-30, the user: bad pairs should never be
@@ -38,11 +83,21 @@ inline const char* BadName(Bad b){return b==Bad::DriverDead?"its driver is dead"
 // A driver's model exists only inside the game's grid of loaded cells; FVO keeps a vehicle's model loaded further out (Full LOD). So past about
 // 190 m a driver with no model is normal, not a fault (2026-10-30 10:59 run: 153 such losses, all pilots stopped and landed, then restarted). Far from
 // the player a pair flies on and nobody can see the empty seat; near, the seat can be seen, so the old rule stands: land and repair after 4 s.
+// RA-1 (2026-12-17, run 26460, notes/RESTORED_AIR_20261217.md): one restore rule for every saved pair, in the air or on the ground.
+// A seated driver goes the ordinary way (seat check -> trip -> traffic package -> Handoff release); a driver out is watched.
+// Before, a pair saved in the air was frozen and left Started, waiting for a "fresh pilot" nothing gives since the 2026-11 strip:
+// no trip, no package, Handoff stuck at Package (17 of 29 restored pairs frozen for 28 min).
+// FG-1: a pair the fall guard froze is never left there. A seated driver gets a new trip (Handoff releases the hold to its pilot),
+// at most kRestarts times; otherwise it is a fact for Health (no pilot in the air) and Retirement replaces it unseen.
+enum class FallHeld { NewTrip, Fault };
+inline FallHeld FallHeldNext(bool aboard,int restarts,int maxRestarts){return aboard&&restarts<maxRestarts?FallHeld::NewTrip:FallHeld::Fault;}
+enum class Restore { Seat, Watch };
+inline Restore RestoredStart(bool seated){return seated?Restore::Seat:Restore::Watch;}
+inline const char* RestoreName(Restore r){return r==Restore::Seat?"seat_then_trip":"watch_driver_out";}
 inline constexpr double kDriverModelReach=180.0;
-inline bool FlyWithoutDriverModel(bool following,bool vehicle3D,bool driver3D,bool aboard,double toPlayer){return following&&vehicle3D&&!driver3D&&aboard&&toPlayer>=kDriverModelReach;}
-// 12 s, not 4: the driver is now brought into a cell first (npcvehicles::BringDriverIntoCell), and left alone a model took 3 to 293 s to return (2026-10-31: 45 landings in one run).
-inline constexpr unsigned long long kMissingModelLandMs=12000;
-inline bool LandForMissingModel(bool vehicle3D,bool driver3D,unsigned long long waitedMs,double toPlayer){return vehicle3D&&!driver3D&&waitedMs>kMissingModelLandMs&&toPlayer<kDriverModelReach;}
+// Far release (2026-12-24): one predicate for every place that would otherwise wait for a driver's model or seat. A driver linked to its
+// vehicle whose model cannot exist yet, past the reach at which models are loaded: the pair drives, and is seated when the model comes.
+inline bool FarReleasable(bool linked,bool vehicle3D,bool driver3D,double toPlayer){return linked&&vehicle3D&&!driver3D&&std::isfinite(toPlayer)&&toPlayer>=kDriverModelReach;}
 // The driver's rule exemption (2026-10-31, notes/driver-pass-20261031/TRACE.md). The game's own way for an actor to be in a world's far cell is the one flying actors use: FUN_140BB5180 in, FUN_140BB53C0 out.
 // One native question then decides everything else, FUN_1418DB800 "this far-cell actor is too far": if yes, the move in queues its model's removal, the loader skips it and its level drops. A passed driver
 // answers no while its vehicle has a model. The actor update's unload out of the grid is skipped too. The pair is one decision: a driver with no vehicle model has no model either (never a person alone in the sky),
@@ -53,7 +108,6 @@ inline bool DriverNeedsPass(bool listedDriver,bool vehicleHeld,bool vehicle3D,bo
 // A loaded actor still needs the real seat link and sitting state before entry.
 inline bool DriverCanEnterPass(bool driver3D,bool aboard,int sit,double distance){return driver3D?(aboard&&Sitting(sit)):(std::isfinite(distance)&&distance<=kSnapReach);}
 inline bool DriverNeedsModelRequest(bool inFarCell,bool vehicleHeld,bool vehicle3D,bool driver3D,bool pending){return inFarCell&&vehicleHeld&&vehicle3D&&!driver3D&&!pending;}
-inline bool DriverSkipsCellCheck(bool listedDriver,bool inFarCell){return listedDriver&&inFarCell;}
 inline bool DriverCountsAsNear(bool listedDriver,bool inFarCell,bool vehicle3D){return listedDriver&&inFarCell&&vehicle3D;}
 inline bool DriverDropsModel(bool inFarCell,bool vehicle3D,bool driver3D){return inFarCell&&!vehicle3D&&driver3D;}
 // A driver the player would see with no vehicle around them (2026-10-30, FF01B0FD: a model at the lane, the vehicle's not loaded).
@@ -100,27 +154,12 @@ inline void SeatPoint(float x,float y,float z,float heading,const SeatPose& pose
 inline constexpr int kPutBackTries=6;inline constexpr unsigned long long kPutBackEveryMs=500,kPutBackWatchMs=8000;
 inline bool PutBackAfterBuild(float zBefore,float zNow,int tries){return zBefore-zNow>=2.0f&&tries<kPutBackTries;}
 inline PairHealth NextHealth(Seen seen,unsigned long long notSeatedMs,unsigned long long limitMs){return seen==Seen::Seated||seen==Seen::Out?PairHealth::Healthy:notSeatedMs>=limitMs?PairHealth::Broken:PairHealth::Recovering;}
-// The model guard (2026-10-31, the user: make floating impossible). One rule whatever the cause: a traffic driver is seen only sitting at their vehicle. Out of the seat is what hides them.
-// Real people stay real: someone dead, on their way out through an exit, in the player's hands now, standing on the ground, or thrown out in a fight. Getting out (sit 4) shows only near the ground, so a stand-up in the air stays hidden.
-inline bool DriverMayShow(bool dead,bool exiting,bool playerTook,Seen seen,int sit,bool highAboveGround,bool inFight){
-	if(dead||exiting||playerTook||seen==Seen::Seated||seen==Seen::Out)return true;
-	if(sit==4&&!highAboveGround)return true;
-	return seen==Seen::Air&&inFight;
-}
 inline bool MayHoldFar(PairHealth h){return h==PairHealth::Unproven||h==PairHealth::Healthy;}
 inline bool KeepsDriverPass(PairHealth h){return h!=PairHealth::Broken;}
 // Every new pair proves itself before it joins traffic (2026-10-31, the user: "always check for healthy before placing them in traffic"): both models, a body, linked, sitting at
 // the vehicle, and still sitting kProveHoldMs later (a seat could break about 1 s after a load, 08:15 run). kProveLimitMs without that: the pair is deleted.
 inline constexpr unsigned long long kProveHoldMs=2000,kProveLimitMs=30000;
 inline bool ProveHeld(unsigned long long seatedSince,unsigned long long now){return seatedSince&&now-seatedSince>=kProveHoldMs;}
-// A driver's model that comes back in flight comes back out of its seat, and a vehicle at speed outruns the snap: tries are a second apart and the snap reaches 4 m
-// (2026-10-31: 39 of 46 first knock-outs over three runs came within 15 s of a model returning). The vehicle holds still for this long at most, then flies on and the repair goes on as before.
-inline constexpr unsigned long long kSeatBrakeMs=8000;
-inline bool SeatBrake(bool unseated,unsigned long long& since,unsigned long long now){
-    if(!unseated){since=0;return false;}
-    if(!since)since=now;
-    return now-since<kSeatBrakeMs;
-}
 // Hiding a vehicle with a loaded model tears the model down. All three hang dumps of 2026-10-31 had a model release blocked against the physics step, and the
 // 19:46 run hid 139 in one second, then froze. Not proven as the trigger. Near ones go as the screen closes, where they could be seen; far ones follow a few a second.
 inline constexpr double kHideNear=170.0,kModelHidesPerSecond=4.0,kModelHideBurst=8.0;
@@ -133,14 +172,5 @@ inline bool MayHide(bool hasModel,double distance,int screen,HidePace& pace,unsi
     if(pace.tokens<1.0)return false;
     pace.tokens-=1.0;return true;
 }
-// The check needs the driver's model, so it happens within the loaded cells: directly over the player, high enough not to be made out (NoticeFar) and over any ground the vehicle
-// build could set it on. Cells load by x, y, so height does not cost the models. A slot's spot stays apart from every other slot's.
-inline constexpr double kProveAbove=500.0,kProveSpacing=40.0,kProveLayer=60.0,kProveLeave=150.0;
-inline constexpr int kProveRow=6;
 struct ProveOffset{double x,y,z;};
-inline ProveOffset ProveAt(int slot,double above){const int n=slot<0?0:slot;const int a=n%kProveRow,b=(n/kProveRow)%kProveRow,c=n/(kProveRow*kProveRow);
-	return {(a-(kProveRow-1)*0.5)*kProveSpacing,(b-(kProveRow-1)*0.5)*kProveSpacing,(above>kProveAbove?above:kProveAbove)+c*kProveLayer};}
-// In play new pairs leave concealed landing spots. Actual model/body availability and support checks determine readiness,
-// rather than an arbitrary player-distance cutoff.
-inline const char* HealthName(PairHealth h){return h==PairHealth::Healthy?"healthy":h==PairHealth::Recovering?"recovering":h==PairHealth::Broken?"broken":"unproven";}
 }

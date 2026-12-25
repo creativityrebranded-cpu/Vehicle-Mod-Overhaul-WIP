@@ -333,26 +333,6 @@ double Amount(const Binding& b, int defaultVk, std::uint32_t pad, std::uint32_t 
     return out;
 }
 
-// The controller buttons whose GAME action this binding takes over in situation ctx (inputgate blocks the game's event
-// for them, 2026-10-24: a mod button must never also do the game's thing). A chord's second button counts only while its
-// modifier is held; the modifier itself cannot be saved (the game acts on its press), which is why the defaults use none.
-inline std::uint32_t GameBlockBits(const Binding& b, std::uint8_t ctx, std::uint32_t pad)
-{
-    std::uint32_t out = 0;
-    for (const auto& a : b) {
-        if (a.useDefault || a.vk || !a.pad || !InCtx(a, ctx)) continue;
-        if (a.mod && !(pad & a.mod)) continue;
-        out |= a.pad;
-    }
-    return out & kPadPressBits;
-}
-// A controller bit -> the code the game's input events carry (XInput's mask; 9 / 10 the triggers), 0 for a stick direction.
-inline std::uint32_t GameCode(std::uint32_t bit)
-{
-    if (bit == kLT) return 9;
-    if (bit == kRT) return 10;
-    return bit <= 0xFFFFu ? bit : 0;
-}
 
 inline std::string KeyLabel(int vk)
 {
@@ -457,27 +437,12 @@ inline std::string Spec(const Binding& binding)
     }
     return out.empty()?"none":out;
 }
-inline Binding RemapDevice(const Binding& original, Alt replacement)
-{
-    const bool controller=replacement.pad!=0;
-    Binding out;
-    for (auto a : original) {
-        if (a.useDefault) {
-            if(controller)a.defaultController=false;else a.defaultKeyboard=false;
-            if(a.defaultKeyboard||a.defaultController)out.push_back(a);
-        }
-        else if (controller ? a.vk!=0 : a.pad!=0) out.push_back(a);
-    }
-    out.push_back(replacement);
-    return out;
-}
 // The game's Controls page shows each action as numbered slots per device (main, alt), keyboard/mouse apart from the
 // controller. A slot is one alternative of that device with "default" resolved to the key / button it stands for.
 struct Input {
     int vk = 0;
     std::uint32_t pad = 0, mod = 0;
     bool Empty() const { return !vk && !pad; }
-    bool IsPad() const { return pad != 0; }
     bool operator==(const Input& o) const { return vk == o.vk && pad == o.pad && mod == o.mod; }
 };
 struct Slot { std::size_t index; Input in; bool fromDefault; };
@@ -524,40 +489,32 @@ inline Binding SetSlot(const Binding& b, bool pad, int slot, Input in, int defau
     }
     return out;
 }
-// Every alternative that is `in` removed; a "default" that stands for it gives up that device only.
-inline Binding Without(const Binding& b, Input in, int defaultVk, std::uint32_t defaultPad)
-{
-    Binding out;
-    for (auto a : b) {
-        if (a.useDefault) {
-            if (!in.IsPad() && a.defaultKeyboard && defaultVk == in.vk) a.defaultKeyboard = false;
-            if (in.IsPad() && !in.mod && a.defaultController && defaultPad == in.pad) a.defaultController = false;
-            if (a.defaultKeyboard || a.defaultController) out.push_back(a);
-            continue;
-        }
-        if (Input{ a.vk, a.pad, a.mod } == in) continue;
-        out.push_back(a);
-    }
-    return out;
-}
 
 struct Capture
 {
     enum class Kind { Wait, Key, Pad, Cancel, Default, Clear };
     struct Result {Kind kind=Kind::Wait;Alt alt;};
-    bool armed=false;std::uint32_t firstPad=0;
+    bool armed=false,seenInit=false;
+    int initKey=0;
+    std::uint32_t firstPad=0,initPad=0;
     Result Update(int key,std::uint32_t pad)
     {
-        if(!armed){if(!key&&!pad)armed=true;return {};}
-        if(key==27)return {Kind::Cancel,{}};
+        if(key==27)return {Kind::Cancel,{}};  // ESC always cancels immediately, never frozen
+        if(!seenInit){seenInit=true;initKey=key;initPad=pad;if(!key&&!pad)armed=true;return {};}
+        if(!armed){
+            if((!key&&!pad)||(key&&key!=initKey)||(pad&&pad!=initPad))armed=true;
+            else return {};
+        }
         if(key==8)return {Kind::Default,{}};
         if(key==46)return {Kind::Clear,{}};
-        if(key)return {Kind::Key,{key,0,0,false}};
-        if(!firstPad&&pad)firstPad=pad&(~pad+1u);
+        if(key&&key!=initKey)return {Kind::Key,{key,0,0,false}};
+        if(key&&!initKey)return {Kind::Key,{key,0,0,false}};
+        const std::uint32_t freshPad=pad&~initPad;
+        if(!firstPad&&freshPad)firstPad=freshPad&(~freshPad+1u);
         if(firstPad){
-            const auto extra=pad&~firstPad;
-            if(extra&&(pad&firstPad))return {Kind::Pad,{0,extra&(~extra+1u),firstPad,false}};
-            if(!(pad&firstPad))return {Kind::Pad,{0,firstPad,0,false}};
+            const auto extra=freshPad&~firstPad;
+            if(extra&&(freshPad&firstPad))return {Kind::Pad,{0,extra&(~extra+1u),firstPad,false}};
+            if(!(freshPad&firstPad))return {Kind::Pad,{0,firstPad,0,false}};
         }
         return {};
     }

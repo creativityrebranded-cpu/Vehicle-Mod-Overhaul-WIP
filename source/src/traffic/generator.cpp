@@ -9,6 +9,7 @@
 // 3D, the driver must really sit (sit state > 0), else the instant seat every second, six tries at most.
 #include "generator.h"
 #include "../trafficsight.h"
+#include "../trafficlod.h"
 #include "../spawnrule.h"
 #include "trafficprofileclient.h"
 #include "admission.h"
@@ -19,10 +20,10 @@
 #include "spawnflow.h"
 #include "roadclearance.h"
 #include "retiringrecord.h"  // SW-1 / SW-2
+#include "savedowed.h"
 #include "factoryrecord.h"
 #include "labpool.h"
 #include "healthscore.h"
-#include "trustzone.h"
 #include <cstring>
 #include "../trafficcensusapi.h"
 
@@ -38,6 +39,7 @@
 #include <limits>
 #include <optional>
 #include <string>
+#include <functional>
 #include <vector>
 #include <map>
 #include <set>
@@ -77,6 +79,10 @@ namespace generator
 		constexpr int kRestarts = 5;          // a pair whose trip ended at its spot is started again this often
 		constexpr ULONGLONG kIdleMs = 10000;  // ... after standing this long with no trip
 		constexpr int kSeatTries = 6;
+        // Rail-first (2026-12-24): the car is the unit, the driver is loaded onto it. A driver that fails is asked for again, later each time.
+        constexpr ULONGLONG kDriverRetryMs = 5000, kDriverRetryMaxMs = 120000, kCarTripMs = 5000, kDriverGapMs = 500;
+        // Drivers are asked for this far past the distance an empty seat can be noticed, plus what the player covers in kSeatLeadS.
+        constexpr double kSeatLeadM = 60.0, kSeatLeadS = 6.0;
 		constexpr double kSpawnNear = 350.0;  // m: a parking spot's driver only while the spot is this close (its cell is loaded)
 		constexpr int kSnapMax = fvolimits::kVehicles;  // core's vehicle list capacity
 
@@ -88,6 +94,7 @@ namespace generator
 		FvoPoolTrip g_trip = nullptr;
         const char* (*g_tripRefusal)(unsigned,int*,int*) = nullptr;  // SR-1: the route side's last refusal reason (a fact)
         int (*g_routeRoom)(int,int*,int*,const char**) = nullptr;     // SR-3: trip room left on a cold-start slot's route
+        SavedLaneFn g_savedLane=nullptr;
         bool (*g_savedFleetJourney)(unsigned,unsigned,const char*) = nullptr;
         unsigned long long g_revision=0,g_appliedRevision=~0ull;
 
@@ -121,7 +128,6 @@ namespace generator
         constexpr wchar_t kRuntimeStockKey[] = L"factory_v2_runtime_";
         bool FactorySlotName(const std::string& name) { return name.starts_with(kFactorySlotPrefix); }
         std::string FactorySlotName(const FactoryBay& bay) { return kFactorySlotPrefix + bay.key; }
-        constexpr double kSpareReach=400.0;  // m: spares relocate only inside the loaded area
 		struct Pair {
             bool handoffForeign = false;
             bool adopted = false;  // temporary driving claim; the chassis remains outside our retirement authority
@@ -155,7 +161,10 @@ namespace generator
 			unsigned base = 0;         // the vehicle's base when the pair was made (0: an entry from before 2026-10-29)
             unsigned long long handoffLogAt = 0;  // throttles road_handoff_deferred (was ~100 lines/s per pair)
             unsigned long long handoffDeferSince = 0;  // first deferral: after 10 s the pair is released or cleaned up
+			ULONGLONG missingSince = 0;  // Created: since when a half has not been answering
 			ULONGLONG at = 0, seatAt = 0, tripAt = 0, watchAt = 0, idleSince = 0, askAt = 0, busySince = 0;
+			bool owed = false;          // empty place held for a saved pair the game has not given back yet (HoldOwed)
+			bool barred = false;        // FVO had this route in the loaded save: its cars come from the save, never from new creation
 			ULONGLONG refusedAt = 0;   // last "cannot start a trip yet" line (a new reason, or every 10 min for the same one)
 			unsigned refusedHash = 0;  // the reason last logged (2026-10-29: far spots waiting parked repeated it every 30 s)
 			int tries = 0, restarts = 0;
@@ -164,14 +173,16 @@ namespace generator
             bool observed = false, retired = false, routeWaitTold = false;
             std::wstring storedKey;     // archived row's exact original name, including legacy spot keys
             FvoPoolSpot birth{}; bool reserved = false;
-            FvoPoolSpot farTarget{}; bool hasFarTarget = false, farDispatched = false;
+            bool worldReleaseLogged = false;  /* C5 */
             FvoRoadProofV1 roadProof{};
-            bool staged = false;
-            bool armed = false; ULONGLONG bornAt = 0, fallCheckAt = 0;
-            ULONGLONG frozenAt = 0, rearmAt = 0; int rearms = 0; bool setDown = false; // fall guard pilot recovery
-            trustzone::Record zone; ULONGLONG zoneAt = 0, noPhysicsSince = 0; // its place in the trust zone; since when its pilot gets no physics steps (ZoneTick)
-            ULONGLONG noBodySince = 0; // staged with a model but no physics body (its cell left the physics world)
-            spawnflow::ObservedWait provingBodyWait, provingSeatWait;
+            // Placement step 2 (2026-12-19): the stored placement state; changed only through MovePlace (spawnflow::Apply).
+            spawnflow::PlaceState place{};
+            bool Staged() const { return place.hold != spawnflow::Hold::Free; }
+            ULONGLONG floorSampleAt = 0;
+            double floorSampleGap = 0;
+            bool armed = false; ULONGLONG bornAt = 0;
+            ULONGLONG driverAfter = 0, railAt = 0, carTripAt = 0;  // next driver ask; the rail took a path for this car; next journey ask
+            int driverFails = 0;
         healthscore::Account health;           // CH-3/CH-5: the continuous account (Health's only clock for a driving pair)
         bool brokenSticky = false; ULONGLONG brokenAt = 0;  // when Health first called it broken (Retirement reports the wait)              // CH-5: a Broken verdict not from the account's score never clears by itself
         double hx = 0, hy = 0, hz = 0; bool hHave = false;  // last judged position (moved since the last judgement)
@@ -182,24 +193,21 @@ namespace generator
         ULONGLONG spotAskAt = 0, accountLogAt = 0;          // CH-4 request pacing; the account's trace
             // Step 7, Health: the verdict, and the facts a step saw that only Health judges. faultConcealed: removal waits for Concealed, not just unseen.
             spawnflow::Verdict verdict = spawnflow::Verdict::Proving; const char* verdictWhy = ""; ULONGLONG judgedAt = 0, readyAt = 0;
+            bool restorePending=false,restoreCleanup=false;
+            spawnflow::BuriedRestore restoreProof{};
             const char* fault = nullptr; bool faultConcealed = false;
-            ULONGLONG floatingSince = 0, floatingAskAt = 0; bool broughtTold = false; // the driver seen with no vehicle around them (see Created)
-            ULONGLONG precheckAt = 0; bool precheckTold = false; // see PrecheckPair
+            ULONGLONG floatingSince = 0; // the driver seen with no vehicle around them (see Created)
             bool seatJudged = false, seatTested = false; ULONGLONG both3DSince = 0;          // per-model seat check (did its driver ever sit?)
             ULONGLONG seatPlayMs = 0, seatCheckAt = 0;                   // gameplay time both models were loaded and aboard without sitting
-            ULONGLONG emptyPlayMs = 0, emptyCheckAt = 0; const char* emptyCause = nullptr; bool deadTold = false;
-            ULONGLONG seatedPlayMs = 0, seatedCheckAt = 0;  // SR-2: play time seated while still being proved (waiting for its trip)  // EV-1: play time its vehicle has had nobody of the pair aboard
+
             // Card HR1 evidence: the pair's spot key (Demand), which stages it has reported, and where it was released (drive stage).
             std::string spotKey; bool bothLoadedOnce = false, brokenEvidenceJudged = false, bodyJudged = false, releaseAttempted = false, releaseJudged = false, driveJudged = false; double relX = 0, relY = 0;
             double radius=8,halfHeight=6;
-            bool vehiclePending=false,driverPending=false; int relocating=0;
-            ULONGLONG flowStuckSince=0;  // flow: since when this real car sits outside the loaded area without moving (Awaiting / no model)
+            bool vehiclePending=false,driverPending=false; 
             bool vehicleIssued=false,driverIssued=false;
             std::uint64_t birthGrant=0;
             FvoBirthSource driverSource=FvoBirthSource::Fleet;
             FvoPoolSpot driverAt{};
-            bool proving = false, sending = false; int proveSlot = -1;   // checked over the player before it joins traffic (trafficpair::ProveAt); then sent to birth
-            ULONGLONG proveSince = 0, proveTick = 0, seatedSince = 0, sendSince = 0, remoteTryAt = 0;
             // Spawn flow step 2, Census: the pair's one state. Written only by SetLife (Census); every other step reads it.
             spawnflow::Life life = spawnflow::Life::None; const char* lifeWhy = "";
 		};
@@ -207,10 +215,9 @@ namespace generator
 		// and never got it back when the vehicle returned to 130 m. A driving pair near the player whose vehicle has 3D and driver
 		// none for kNo3DMs: the trip ends, the driver is disabled and enabled kReloadGapMs later (the game loads its 3D), then seated
 		// again and given a new trip.
-		constexpr double kDriver3DNear = 180.0;
+		constexpr double kDriver3DNear = trafficpair::kSeatAnimationRangeM;
 		constexpr ULONGLONG kNo3DMs = 4000, kReloadGapMs = 600;
 		constexpr int kMaxReloads = 3;
-		constexpr double kFlyingLagReach = 40.0;
 		constexpr ULONGLONG kNoModelMs = 3000, kApartMs = 6000;  // a driver seen with no vehicle model / still apart after being brought to it: the pair is disbanded
 		std::string g_world;
 		std::vector<FvoPoolSpot> g_spots;
@@ -249,19 +256,11 @@ namespace generator
         bool g_off = false;
         int g_admission = -1; std::size_t g_cursor = 0; ULONGLONG g_admissionAt = 0, g_lastTick = 0;
         std::vector<FvoPoolSpot> g_initialScene;std::set<int> g_initialRejected,g_modelUnavailable;
-        // Background flow (2026-11-21, user: "yes I needed the background flow"): every route position is a car moving along its route
-        // all the time (traffic_main FlowPose). Without a real car it is only that pose; the fill makes the real car there when it may: under
-        // cover anywhere, in play only at the edge of the loaded area (kFlowEdgeMinM..liveRadius from the player). A real car that drives
-        // past kFlowReturnM (moved by the core's far model meanwhile) is retired out of sight and its position goes on simulated.
+        // Every slot has one lane station. Staging never projects that station beneath the player.
         generator::FlowPose g_flowPose=nullptr;std::vector<FvoPoolSpot> g_slotPose;std::vector<char> g_slotPoseOk;
-        constexpr double kFlowEdgeMinM=120.0,kFlowReturnM=900.0;
-        constexpr ULONGLONG kFlowStepMs=250,kFlowStuckMs=4000;
-        // PF-2 (2026-11-21, 18:31 run: the live fill averaged up to 29.9 ms a tick, worst 127 ms, as refused flow positions retried
-        // their alternatives every 100 ms): in play the fill stops for this tick after kLiveFillMs; under cover it is not capped.
-        constexpr double kLiveFillMs=3.0;constexpr ULONGLONG kLiveRetryMs=500;  // flow step period; how long a car may sit unmoving outside the loaded area
+        constexpr ULONGLONG kFlowStepMs=250;
         ULONGLONG g_flowToldAt=0;
         const FvoPoolSpot& SlotPose(int i){return g_flowPose&&i>=0&&i<int(g_slotPose.size())&&g_slotPoseOk[std::size_t(i)]?g_slotPose[std::size_t(i)]:g_initialScene[std::size_t(i)];}
-        std::vector<bool> g_initialRoads;
         std::map<int,std::vector<FvoPoolSpot>> g_initialAlternatives;std::map<int,int> g_initialAttempt,g_initialFails;int g_initialCursor=0;
         bool g_initialMap=false;
         bool g_initialClockPending=false;
@@ -271,6 +270,7 @@ namespace generator
         bool g_wasCovered=false;std::atomic<ULONGLONG> g_rushAt{0};ULONGLONG g_rushSettlingAt=0;
         std::size_t g_handoffCursor=0;
         handoff::ReadFacts g_handoffFacts=nullptr;
+        handoff::ReadHold g_readHold=nullptr;
         handoff::Release g_handoffRelease=nullptr;
         std::set<unsigned> g_takenRelease;  // KO-2a Handoff: taken frozen vehicles whose release is still asked for
         // Spawn flow v3 (spawnflow.h). Health's model and spot records (step 7; read by Demand and Siting), this window's Ledger tally
@@ -279,8 +279,6 @@ namespace generator
         spawnflow::Tally g_tally;
         // Cards HR1/HR2: Demand's spot key per slot; Health's file (kept across loads; written by Health only); the test switch (card TS1).
         std::vector<std::string> g_spotKeys;
-        // LV-3 live road fill in play (spawnflow.h 4b). Times are GetTickCount64; the recycle slot is chosen once a tick (Tick) and read by Health.
-        ULONGLONG g_lastCoveredAt=0,g_liveToldAt=0;
         FvoFleetRailAssignV1Fn g_fleetAssign=nullptr;
         FvoFleetRailReleaseV1Fn g_fleetRelease=nullptr;
         FvoFleetRailStateV1Fn g_fleetState=nullptr;
@@ -289,7 +287,8 @@ namespace generator
         std::atomic<double> g_fleetViewerSpeed{0};
         // A refused live birth delays only its own slot. The core's own reason comes from FVO_TrafficBirthRefusalV1 and is logged in the add-on's own line.
         FvoBirthRefusalFnV1 g_birthRefusal=nullptr;
-        int (*g_farDispatch)(unsigned,unsigned,double,double,double)=nullptr;
+        int (*g_birthHidden)(unsigned,double,double,double)=nullptr;
+        bool g_birthInSpotCell=false;  // simple traffic K6: the core creates cars in their own spot's cell (FVO_TrafficBirthInSpotCellV1)
         bool CoreRefusal(std::uint64_t grant,int slot,FvoBirthRefusalV1& out){out={};out.size=sizeof out;return g_birthRefusal&&grant&&g_birthRefusal(grant,slot,&out)==1;}
         void LogRefusal(const char* where,int slot,unsigned base,std::uint64_t grant,const FvoBirthRefusalV1* r){
             Log("OBS system=traffic.live vehicle=00000000 event=create_refused where=%s slot=%d base=%08X grant=%llu core_known=%d stage=%s reason=%s retry=this_slot_only",
@@ -373,12 +372,24 @@ namespace generator
             if(to==spawnflow::Life::Gone||to==spawnflow::Life::None){if(g_censusForget)g_censusForget(p.vehicle);return;}
             CensusPublish(slot,p);
         }
+        // Placement step 2: the only writer of Pair::place. A refused transition changes nothing and is a Ledger bug report.
+        void MovePlace(int slot,Pair& p,spawnflow::PlaceEvent e){
+            const auto before=p.place;
+            if(!spawnflow::Apply(p.place,e)){
+                Log("OBS system=traffic.ledger vehicle=%08X event=refused_transition slot=%d place_event=%s hold=%s",
+                    p.vehicle,slot,spawnflow::Name(e),spawnflow::Name(before.hold));
+                return;
+            }
+            if(before.hold!=p.place.hold)
+                Log("OBS system=traffic.placement vehicle=%08X event=place slot=%d place_event=%s hold=%s->%s",
+                    p.vehicle,slot,spawnflow::Name(e),spawnflow::Name(before.hold),spawnflow::Name(p.place.hold));
+        }
         // S1 (spawn one-place cards): the pair's lifecycle is the Census (Life). Birth's own progress (St) is read only by Birth; other steps
         // read these named answers. Driving: handed to the driving pipeline (Driving or Recovering). BirthFailed: Birth's fact that it
         // could not make or seat the pair (St::Failed). SlotFree: the Arbiter's free slot (nothing made there, nothing queued).
-        bool Driving(const Pair& p){return !p.proving&&(p.life==spawnflow::Life::Driving||p.life==spawnflow::Life::Recovering);}
+        bool Driving(const Pair& p){return p.life==spawnflow::Life::Driving||p.life==spawnflow::Life::Recovering;}
         bool BirthFailed(const Pair& p){return p.st==St::Failed;}
-        bool SlotFree(const Pair& p){return p.st==St::Empty;}
+        bool SlotFree(const Pair& p){return p.st==St::Empty&&!p.owed&&!p.barred;}
         // The core's read-only copy of the current state (trafficcensusapi.h). Also called when a queued creation gives the vehicle its id,
         // so the copy never misses a pair born before its id existed (2026-11-06 run: every Census line had vehicle 0).
         void CensusPublish(int slot,const Pair& p){
@@ -420,8 +431,12 @@ namespace generator
 		// AP-1 (2026-11-21): in the air only when the ground there is known and the car is well above it. Unknown ground (off the
 		// road, no navmesh) is not proof of air: 17:36 run, FF100060 stood on the ground 40 m off its lane, was frozen as "in the air",
 		// and its driver ended 92.7 m from it.
-		bool KnownAirborne(const Pos& vp){double nav=0,baked=0;const int known=engineport::Forward<&FvoTrafficApi::ground>(g_api,"ground","generator",0u,vp.x,vp.y,vp.z,&nav,&baked);if(!known)return false;const double g=known&2?baked:nav;return std::isfinite(g)&&vp.z-g>2.5;}
-		bool Grounded(const Pos& vp){double nav=0,baked=0;const int known=engineport::Forward<&FvoTrafficApi::ground>(g_api,"ground","generator",0u,vp.x,vp.y,vp.z,&nav,&baked);return known&&std::isfinite(known&2?baked:nav)&&std::fabs(vp.z-(known&2?baked:nav))<2.5;}
+        trafficpair::Support FloorAt(const Pair& p,const FvoTrafficRef& v,ULONGLONG now){
+            double nav=0,baked=0;
+            const int known=g_api->ground?engineport::Forward<&FvoTrafficApi::ground>(
+                g_api,"ground","generator",0u,v.x,v.y,v.z,&nav,&baked):0;
+            return trafficpair::SupportAt(v.z,known,nav,baked,now,p.floorSampleAt,p.floorSampleGap);
+        }
 
 		// Bound at the start of a frame, so a concurrent load cannot redirect an old frame's writes.
         std::wstring g_profileIni;
@@ -472,7 +487,7 @@ namespace generator
 			wchar_t text[64]{};
 			GetPrivateProfileStringW(Wide(g_world).c_str(), PairKey(i).c_str(), L"", text, 64, Ini().c_str());
 			const auto row=retiringrecord::ParsePair(text);
-			p.vehicle=row.vehicle;p.driver=row.driver;p.base=row.base;p.staged=row.staged;
+			p.vehicle=row.vehicle;p.driver=row.driver;p.base=row.base;MovePlace(i,p,row.staged?spawnflow::PlaceEvent::RestoredStaged:spawnflow::PlaceEvent::RestoredFree);p.restorePending=row.vehicle&&row.driver&&row.base;
 		}
 		bool SaveIds(int i, const Pair& p)
 		{
@@ -489,7 +504,7 @@ namespace generator
                 if(p.vehicle&&p.base)g_factoryArchived[p.vehicle]=p.base;
                 return WriteRegistry(Wide(g_world).c_str(),FactoryKey(i).c_str(),p.vehicle||p.factoryVehicleUnsettled?value.c_str():nullptr);
             }
-			const auto value=retiringrecord::FormatPair({p.vehicle,p.driver,p.base,p.staged,p.retired});
+			const auto value=retiringrecord::FormatPair({p.vehicle,p.driver,p.base,p.Staged(),p.retired});
 			const auto key=p.storedKey.empty()?PairKey(i):p.storedKey;
 			return WriteRegistry(Wide(g_world).c_str(),key.c_str(),value.c_str());
 		}
@@ -499,20 +514,15 @@ namespace generator
         std::vector<Landing> g_landings;
         bool g_coldFilling=false;
         ULONGLONG g_landingAt=0;
-        void SaveLanding(const Landing& l){
-            const std::wstring key=L"landing_"+std::wstring(l.key.begin(),l.key.end()),section(g_world.begin(),g_world.end());
-            wchar_t text[64]{};if(l.vehicle)swprintf_s(text,L"%08X %08X",l.vehicle,l.base);
-            WriteRegistry(section.c_str(),key.c_str(),l.vehicle?text:nullptr);
-        }
         constexpr double kRidFar = 350.0;  // no notice distance from the core: this far counts as far
         Pos g_playerAt{};
         // V1 (spawn one-place cards, strip build 3): the one answer to "can the player notice this point?". Every unseen rule below reads
         // it and none measures on its own. Each part is measured at most once per answer, only when a rule asks for it.
+        int (*g_panelCover)()=nullptr;
         struct Sight {
             double x = 0, y = 0, z = 0; unsigned base = 0; bool driver = false; int screen = 0;  // screen: presentation (2+ covered, 1 play)
             int exposure_ = -1; double notice_ = -1;
-            bool Covered() const { return screen >= 2; }
-            bool Play() const { return screen == 1; }
+            bool Covered() const { return spawnrule::ProvenCover(screen,screen==2&&g_panelCover&&g_panelCover()!=0); }
             double Dist() const { return std::hypot(x - g_playerAt.x, y - g_playerAt.y); }
             double Notice() { if (notice_ < 0) notice_ = g_api->noticeFar ? engineport::Forward<&FvoTrafficApi::noticeFar>(g_api, "noticeFar", "generator", 0u, driver ? 0u : base) : kRidFar; return notice_; }
             bool Far(bool fell = false) { return spawnflow::RetirementDistance(Dist(), z - g_playerAt.z, fell) >= Notice(); }
@@ -523,16 +533,12 @@ namespace generator
             s.screen = g_api->presentation ? engineport::Forward<&FvoTrafficApi::presentation>(g_api, "presentation", "generator", 0u) : 0;
             return s;
         }
-        // Siting's rule for a landing spot: covered, or hidden from the player's line of sight.
-        bool LandingUnseen(double x,double y,double z){
-            if(!g_api->presentation)return false;
-            auto s=SightAt(x,y,z);return s.Covered()||s.Exposure()==2;
-        }
         // Birth's rule for a spot it acts at: the map covers it, or it is hidden and the player has never seen that spot.
         bool Concealed(const FvoPoolSpot& sp,Pair& p){
             if(!g_api->presentation||!g_api->exposure)return false;
             auto s=SightAt(sp.x,sp.y,sp.z);if(!s.screen)return false;
-            if(s.screen==2)return true;
+            if(s.Covered())return true;
+            if(s.screen!=1)return false;
             const int visibility=s.Exposure();
             if(visibility==1){p.observed=true;g_observedOrigins[g_world].insert(OriginKey(sp));}
             if(g_observedOrigins[g_world].count(OriginKey(sp)))p.observed=true;
@@ -562,9 +568,9 @@ namespace generator
             for(int j=0;j<int(g_pairs.size());++j){if(j==self)continue;const auto& q=g_pairs[std::size_t(j)];
                 if(own&&q.vehicle==own)continue;
                 FvoTrafficRef ref{};const bool live=Info(q.vehicle,ref);
-                const auto pos=live&&!q.proving&&!q.sending?FvoPoolSpot{ref.x,ref.y,ref.z,0}:q.birth;  // one being checked holds the place it is going to
+                const auto pos=live?FvoPoolSpot{ref.x,ref.y,ref.z,0}:q.birth;  // one being checked holds the place it is going to
                 if(live||q.reserved){
-                    const bool pending=q.vehiclePending||q.proving||q.sending;
+                    const bool pending=q.vehiclePending;
                     if(const auto why=spacing(pos,q.radius,q.halfHeight,live||pending))return why;
                 }
             }
@@ -578,12 +584,13 @@ namespace generator
         std::set<std::pair<unsigned,unsigned>> g_adoptionScanned;
         bool g_rosterRecoveryPending=true;
         ULONGLONG g_linkedRecoveryAt=0,g_registryRecoveryAt=0;
-        struct DeferredPair { std::wstring key; retiringrecord::PairRow row; };
+        // A saved row waiting for the game to build its vehicle. slot: the place held for it; released: the X panel filled that place.
+        struct DeferredPair { std::wstring key; retiringrecord::PairRow row; int slot=-1; bool released=false; unsigned long long nearMs=0; ULONGLONG checkedAt=0; };
+        savedowed::Places g_savedAt;std::wstring g_savedAtWritten;ULONGLONG g_savedAtAt=0;
         std::vector<DeferredPair> g_deferredRegistry;
         std::size_t g_registryRecoveryCursor=0;
-        constexpr ULONGLONG kSavedSlotGraceMs=8000,kLinkedRecoveryIntervalMs=3000,kRegistryRecoveryIntervalMs=250;
+        constexpr ULONGLONG kLinkedRecoveryIntervalMs=3000,kRegistryRecoveryIntervalMs=250;
         constexpr std::size_t kRegistryRecoveryBatch=12;
-        int (*g_panelCover)()=nullptr;
         bool XPanelCovered(){return !g_panelCover||g_panelCover()!=0;}
         // Spares: a list older versions saved (key `spares`: hidden vehicle/driver pairs kept for reuse). Nothing adds to it any more;
         // CoverPass retires what is still listed and Retirement drops entries as they go, so the record empties itself.
@@ -611,42 +618,6 @@ namespace generator
         }
         // Only a pair on a trip, and not one just born: a new pair is still waiting for its models, its seat and its pilot.
         // A pair given up on (St::Failed) is bad too: it has no job, so nothing else ever looks at it again.
-        trafficpair::Bad PairVerdict(const Pair& p,ULONGLONG now){
-            if(p.retired||!p.vehicle||!p.driver||!p.base)return trafficpair::Bad::None;
-            FvoTrafficRef v{},d{};if(!Info(p.vehicle,v)||!Info(p.driver,d))return trafficpair::Bad::None;
-            if(g_api->pairHealth&&engineport::Forward<&FvoTrafficApi::pairHealth>(g_api,"pairHealth","generator",0u,p.vehicle)==int(trafficpair::PairHealth::Broken))return trafficpair::Bad::Unrecoverable;
-            if(BirthFailed(p))return trafficpair::Bad::GaveUp;
-            if(!Driving(p)||(p.bornAt&&now-p.bornAt<=10000))return trafficpair::Bad::None;
-            if(d.disabled&&!p.reloadAt)return trafficpair::Bad::DriverOut;  // the driver watch hid them: nobody is flying this vehicle
-            const bool holds=g_api->pilotHolds&&engineport::Forward<&FvoTrafficApi::pilotHolds>(g_api,"pilotHolds","generator",0u,p.vehicle),aboard=engineport::Forward<&FvoTrafficApi::vehicleOf>(g_api,"vehicleOf","generator",0u,p.driver)==p.vehicle;
-            // Got out and standing on the ground: pulled out, a fight, a wreck. That is the world working, not a broken pair (the record says Healthy for it). The vehicle stays.
-            if(!aboard&&!d.dead&&g_api->pairHealth&&engineport::Forward<&FvoTrafficApi::pairHealth>(g_api,"pairHealth","generator",0u,p.vehicle)==int(trafficpair::PairHealth::Healthy))return trafficpair::Bad::None;
-            const double distance=std::hypot(std::hypot(v.x-d.x,v.y-d.y),v.z-d.z);
-            // A flying driver's reference lags behind the vehicle while the game has them in the seat (2026-10-29 21:27 run): not bad on that alone.
-            if(aboard&&distance<=(holds?kFlyingLagReach:8.0)&&trafficpair::Sitting(engineport::Forward<&FvoTrafficApi::sitState>(g_api,"sitState","generator",0u,p.driver)))return trafficpair::Bad::None;
-            return trafficpair::JudgePair(v.has3D!=0,d.has3D!=0,d.dead!=0,aboard,distance,holds,Grounded({v.x,v.y,v.z}));
-        }
-        // Before a pair's models load nothing of it can be seen (2026-10-30, the user's predictive cleaning). A pair with no pilot whose driver has drifted from its vehicle
-        // is put right then: it does not take a look at the ground, or at why (unloaded actors move along their AI package). What cannot be checked yet is the pair health
-        // record's job once the models are there: recover, and if not, the removal rule (UnseenPair). Nothing is placed on the ground: a vehicle there is noticed on foot.
-        constexpr double kWindowFar = 1500.0;
-        void PrecheckPair(int i, Pair& p, const Pos& pp, ULONGLONG now) {
-            if (!p.vehicle || !p.driver || p.retired || now - p.precheckAt < 2000) return;
-            p.precheckAt = now;
-            FvoTrafficRef v{}, d{};
-            if (!Info(p.vehicle, v) || !Info(p.driver, d) || v.has3D || d.has3D || !v.usable || !d.usable || d.dead) return;
-            if (std::hypot(v.x - pp.x, v.y - pp.y) > kWindowFar) return;
-            const double apart = std::hypot(std::hypot(v.x - d.x, v.y - d.y), v.z - d.z);
-            if (apart <= trafficpair::kSnapReach || engineport::Forward<&FvoTrafficApi::usesVehicle>(g_api,"usesVehicle","generator",0u,p.vehicle)) return;  // a pilot's job keeps its own driver on the vehicle
-            // Never the mover (2026-10-31 11:02 run: 35 of these through moveTo, 18 pairs then failed with the seat link gone; FUN_142062F50 releases the seat).
-            if (g_api->holdDriver) {
-                engineport::Forward<&FvoTrafficApi::holdDriver>(g_api,"holdDriver","generator",0u,p.driver, p.vehicle);
-                if (!p.precheckTold) {
-                    p.precheckTold = true;
-                    Log("Traffic precheck: spot %d: driver %08X was %.1f m from vehicle %08X, both with no model: put back on it unseen", i, p.driver, apart, p.vehicle);
-                }
-            }
-        }
         // A pair is one unit (2026-10-30, the user: "when you disband one you can easily disband its vehicle too"; hiding only the driver
         // left empty vehicles scattered along the routes). Both are hidden, never deleted (deleting traffic has crashed the game), and the
         // position is filled again, at its next lane alternative if it has one, so a spot that keeps failing varies. A pair that already
@@ -691,6 +662,8 @@ namespace generator
         ULONGLONG g_clock=0;  // this update's time
         // Step 9, Retirement: the only remover. Every removal in the addon comes here with its reason; each caller has already waited for a cover
         // or for the pair to be out of sight (spawnflow::MayRemove). Never a vehicle the world owns: one the player took is refused here.
+        // A spot barred by "FVO was here" opens again only for a car FVO itself removes: spot name -> the car last seen on it.
+        std::set<std::string> g_barred;std::map<unsigned,std::string> g_heldBy;
         struct RetirementOrder {
             unsigned vehicle,driver;
             const char* why;
@@ -703,6 +676,10 @@ namespace generator
             const auto [vehicle,driver,why,rule,decision]=order;
             if (vehicle && g_fleetRelease) g_fleetRelease(vehicle);
             Log("OBS system=traffic.retirement vehicle=%08X driver=%08X event=grant speaker=arbiter reason=%s rule=%s",vehicle,driver,why,rule);
+            if(const auto was=g_heldBy.find(vehicle);vehicle&&was!=g_heldBy.end()){
+                if(g_barred.erase(was->second))Log("OBS system=traffic.saved vehicle=%08X event=spot_reopened reason=fvo_removed_its_car why=%s",vehicle,why);
+                g_heldBy.erase(was);
+            }
             CensusRetiringSave(vehicle,driver,why);  // SW-1: kept in the Census until gone, across loads
             ++g_tally.retired;if(vehicle&&g_censusForget)g_censusForget(vehicle);  // Census: gone from traffic; the core copy forgets only traffic metadata
             Log("OBS system=traffic.retirement vehicle=%08X driver=%08X event=request already_retiring=%d reason=%s",vehicle,driver,Retiring(vehicle),why);
@@ -803,80 +780,38 @@ namespace generator
         // Never where it can be noticed (the FVO Traffic mandate: no unexplained disappearances; the user, 2026-10-30: "needs to be far and out of sight"): under a cover,
         // or each half with no model, or far AND out of sight. Far alone proves nothing: the Full LOD pass exists to keep far vehicles visible (53 held, out to 1378 m, in the
         // 11:57 run), and someone on the ground can have a clear view. A pair given up on goes at the first such moment; any other bad pair after 10 s of being bad.
-        trustzone::PlayerPath g_path;
-        ULONGLONG g_coverEndedAt=0,g_zoneReportAt=0;unsigned g_zoneLostChecks=0;double g_zoneRadius=0;
-        // Card CP-1: the core's camera prediction (FVO_CameraAheadV1) and the user's switch.
-        int (*g_cameraAhead)(double,double,double,double,double*)=nullptr;
-        int (*g_cameraEnvelopeAhead)(double,double,double,double,double)=nullptr;
-        cameravisibility::Reader g_cameraEvidence=nullptr;
-        cameravisibility::ForecastReader g_lookForecast=nullptr;
-        struct HealthAhead { unsigned id=0; int eta=0; };
-        std::array<HealthAhead,cameravisibility::rules::healthBudget> g_healthAhead{};
+        // Simple traffic step 2 (E2): the core's answer from the engine's visibility mask on the pair's driver. null: an older core (rays only).
+        double (*g_lodWindow)(unsigned*)=nullptr;
+        int (*g_driverSeen)(unsigned)=nullptr;
         int (*g_healthSample)(unsigned,FvoPairHealthSampleV1*)=nullptr;  // CH-1: core FVO_PairHealthSampleV1; null: an older core
         void (*g_spotRequest)(unsigned)=nullptr;                          // CH-4: core FVO_SpotTestRequestV1; null: an older core
         unsigned (*g_playClock)()=nullptr;  // W1: core FVO_PlayClockV1 (0 = play time runs)
         // W1 (spawn one-place cards): every play-time clock here reads this one answer.
         bool PlayTime(){return g_playClock&&g_playClock()==0u;}
-        void PrioritizeHealth(const Snap& snap,ULONGLONG now,int screen){
-            g_healthAhead={};
-            cameravisibility::Forecast look;
-            if(screen!=1||!g_lookForecast||!PlayTime()||!g_lookForecast(&look))return;
-            const auto projection=cameravisibility::Project(look,cameravisibility::rules::healthMs);
-            for(const auto& v:snap){
-                if(!v.id)continue;
-                const double radius=std::hypot(v.radius>0?v.radius:8,v.halfHeight>0?v.halfHeight:6);
-                const int eta=cameravisibility::EntryMs(projection,v.x,v.y,v.z,radius);
-                if(eta<=0)continue;
-                auto candidate=std::max_element(g_healthAhead.begin(),g_healthAhead.end(),[](const auto& a,const auto& b){
-                    return a.id!=0&&(b.id==0||a.eta<b.eta);
-                });
-                if(candidate->id&&candidate->eta<=eta)continue;
-                const auto pair=std::find_if(g_pairs.begin(),g_pairs.end(),[&](const Pair& p){
-                    return p.vehicle==v.id&&!p.retired&&!p.fallRetirementPending&&!p.vehiclePending&&!p.reloadAt;
-                });
-                if(pair!=g_pairs.end()&&cameravisibility::AdvanceHealth(eta,now-pair->judgedAt,spawnflow::rules::judgeEveryMs))
-                    *candidate={v.id,eta};
-            }
-        }
-        bool g_predictOn=false;
         bool FellThroughWorld(const Pair& p){return p.fault&&std::strcmp(p.fault,"fell_through_world")==0;}
-        spawnflow::Unseen ConfirmCameraUnseen(spawnflow::Unseen unseen,unsigned id,const FvoTrafficRef& ref,bool driver){
-            if(!unseen.yes||!ref.has3D||!g_cameraEvidence)return unseen;
-            const auto evidence=g_cameraEvidence(id,ref.baseId,ref.x,ref.y,ref.z,driver);
-            if(const char* why=cameravisibility::HoldReason(evidence))return {false,why};
-            return unseen;
-        }
         const char* g_unseenRule="";  // which rule cleared (or held) the last UnseenPair answer, for the Retirement trace
         bool UnseenPair(const Pair& p){
             g_unseenRule="no_presentation";
             if(!g_api->presentation)return false;
             const int screen=engineport::Forward<&FvoTrafficApi::presentation>(g_api,"presentation","generator",0u);
-            if(screen>=2){g_unseenRule="covered";return true;}
+            if(spawnrule::ProvenCover(screen,screen==2&&g_panelCover&&XPanelCovered())){g_unseenRule="covered";return true;}
             g_unseenRule="not_in_play";
             if(screen!=1)return false;
-            // A half with no model cannot be seen. So a broken pair denied the far pass unloads past the loaded cells and goes without anyone seeing it go.
-            // Far is worked out per thing (trafficpair::NoticeFar). Out of sight: behind the camera's view, or the line of sight is blocked (a ray that hits nothing counts as seen,
-            // and far terrain often has no physics to hit, so the rays alone hardly ever clear a far pair).
-            // Range gates retirement independently of confirmed occlusion. CP-1 is a separate, explicitly enabled camera rule.
+            // A half with no model cannot be seen. Past the notice distance (trafficpair::NoticeFar, per thing) the rays decide, as before, and
+            // the engine's visibility mask on the pair's driver (E2) vetoes: a seen driver keeps the pair. Simple traffic step 2 (2026-12-19).
             const bool fell=FellThroughWorld(p);
-            const bool predict=g_predictOn&&g_cameraAhead;
-            const auto half=[&](unsigned id,const FvoTrafficRef& r,bool driver){
-                if(!r.has3D)return spawnflow::HalfUnseen(false,false,predict,3);
+            const int driverSeen=g_driverSeen?g_driverSeen(p.driver?p.driver:p.vehicle):-1;
+            const auto half=[&](unsigned,const FvoTrafficRef& r,bool driver){
+                if(!r.has3D)return spawnflow::HalfUnseen(false,false,-1,0);
                 auto s=SightAt(r.x,r.y,r.z,r.baseId,driver);
-                if(p.uncontrolledFall&&spawnflow::DeepFallCandidate(fell,g_playerAt.z-r.z,s.Notice())){
-                    if(p.fallRetirementPending&&g_api->ground){
-                        double terrain=0;
-                        const int known=engineport::Forward<&FvoTrafficApi::ground>(g_api,"ground","generator",p.vehicle,r.x,r.y,r.z,nullptr,&terrain);
-                        if(spawnflow::BelowBakedTerrain((known&2)!=0,terrain,r.z))
-                            return spawnflow::Unseen{true,"deep_below_terrain"};
-                    }
-                    if(g_cameraEnvelopeAhead)
-                        return ConfirmCameraUnseen(spawnflow::DeepFallUnseen(g_cameraEnvelopeAhead(r.x,r.y,r.z,spawnflow::rules::predictSeconds,spawnflow::rules::fallVisibilityRadius)),id,r,driver);
+                if(p.uncontrolledFall&&p.fallRetirementPending&&g_api->ground&&spawnflow::DeepFallCandidate(fell,g_playerAt.z-r.z,s.Notice())){
+                    double terrain=0;
+                    const int known=engineport::Forward<&FvoTrafficApi::ground>(g_api,"ground","generator",p.vehicle,r.x,r.y,r.z,nullptr,&terrain);
+                    if(spawnflow::BelowBakedTerrain((known&2)!=0,terrain,r.z))
+                        return spawnflow::Unseen{true,"deep_below_terrain"};
                 }
-                const bool beyondNotice=s.Far(fell);
-                const bool standing=spawnflow::RetirementConcealed(beyondNotice,beyondNotice?s.Exposure():0);
-                const int ahead=predict&&!standing?g_cameraAhead(r.x,r.y,r.z,spawnflow::rules::predictSeconds,nullptr):3;
-                return ConfirmCameraUnseen(spawnflow::HalfUnseen(true,standing,predict,ahead),id,r,driver);};
+                const bool beyond=s.Far(fell);
+                return spawnflow::HalfUnseen(true,beyond,driverSeen,beyond&&driverSeen!=1?s.Exposure():0);};
             FvoTrafficRef v{},d{};
             g_unseenRule="no_reference";
             if(!p.vehicle&&Info(p.driver,d)){
@@ -892,12 +827,11 @@ namespace generator
                 return true;
             }
             const auto hd=half(p.driver,d,true);
-            g_unseenRule=hd.yes?(std::strcmp(hv.rule,"camera_prediction")==0||std::strcmp(hd.rule,"camera_prediction")==0?"camera_prediction":hv.rule):hd.rule;
+            g_unseenRule=hd.yes?hv.rule:hd.rule;
             if(hd.yes&&(std::strcmp(hv.rule,"deep_below_terrain")==0||std::strcmp(hd.rule,"deep_below_terrain")==0))
                 g_unseenRule="deep_below_terrain_pair_unseen";
-            else if(hd.yes&&fell&&std::strcmp(g_unseenRule,"camera_prediction")!=0)
-                g_unseenRule=std::strcmp(hv.rule,"deep_fall_out_of_view")==0||std::strcmp(hd.rule,"deep_fall_out_of_view")==0
-                    ?"deep_fall_pair_out_of_view":"fell_through_world_pair_unseen";
+            else if(hd.yes&&fell)
+                g_unseenRule="fell_through_world_pair_unseen";
             return hd.yes;
         }
         // R1 (spawn one-place cards, strip build 3): Retirement is the only remover. Every other step asks here with its reason; Retirement
@@ -916,16 +850,11 @@ namespace generator
             const bool cover=SightAt(0,0,0).Covered();
             bool unseen=false;
             const char* rule=owned?"world_owns_it":cover?"covered":"waiting_unseen";
-            if(!owned&&!cover){
+            if(!owned&&!cover&&!pair.restoreCleanup){
                 if(pair.faultConcealed){
                     FvoTrafficRef v{};unseen=Info(pair.vehicle,v)&&Concealed({v.x,v.y,v.z,0},pair);
                     rule="concealed";
-                    if(unseen&&g_cameraEvidence){
-                        auto view=ConfirmCameraUnseen({true,rule},pair.vehicle,v,false);
-                        FvoTrafficRef d{};
-                        if(view.yes&&Info(driver,d))view=ConfirmCameraUnseen(view,driver,d,true);
-                        unseen=view.yes;rule=view.rule;
-                    }
+                    if(unseen&&g_driverSeen&&g_driverSeen(driver?driver:pair.vehicle)==1){unseen=false;rule="driver_seen";}  // E2 veto
                 }else{
                     unseen=UnseenPair(pair);rule=g_unseenRule;
                 }
@@ -979,29 +908,27 @@ namespace generator
             p=Pair{};p.st=St::Empty;p.retired=surplus;p.at=g_clock+5000;
         }
         void JudgeSeat(int i,Pair& p,bool sat);
-        // Step 7, Health: the only judge. Gathers the pair's facts (PairVerdict stays as the reading of the core's record and the pair's
-        // state), asks spawnflow::Judge, and records the verdict. Never removes. true: the slot was let go (the world owns the pair now).
-        // cover: under the loading screen a bad pair has waited long enough (it is replaced there, never seen).
-        bool HealthJudge(int i,Pair& p,const Snap& snap,ULONGLONG now,bool cover=false,bool closing=false){  // CC-2: closing = the cover owner says the cover is closing now
-            // EV-1: a handed-off pair whose driver id is gone is still judged (its vehicle would otherwise stand empty on the route).
-            if(p.retired||p.fallRetirementPending||!p.vehicle||(!p.driver&&(p.proving||(!Driving(p)&&p.life!=spawnflow::Life::World))))return false;
-            if(!cover&&now-p.judgedAt<spawnflow::rules::judgeEveryMs){
-                const auto ahead=std::find_if(g_healthAhead.begin(),g_healthAhead.end(),[&](const auto& entry){return entry.id==p.vehicle;});
-                if(ahead==g_healthAhead.end())return false;
-                observations::Record(g_logFn,now,"traffic.health-lookahead",p.vehicle,1,
-                    "event=advanced eta_ms=%d regular_due_ms=%llu",ahead->eta,spawnflow::rules::judgeEveryMs-(now-p.judgedAt));
-            }
+        // Step 7, Health: the only judge, and what it judges is the car (rail-first, 2026-12-24): a driver that is missing, late or not
+        // seated is never a fault. Records the verdict; never removes. true: the slot was let go.
+        bool HealthJudge(int i,Pair& p,const Snap& snap,ULONGLONG now,bool cover=false){
+            if(p.retired||p.fallRetirementPending||!p.vehicle)return false;
+            if(!cover&&!p.restoreProof.at&&now-p.judgedAt<spawnflow::rules::judgeEveryMs)return false;
             p.judgedAt=now;
-            if(p.fault&&!p.faultConcealed&&!p.floatingSince&&std::strcmp(p.fault,"fell_through_world")!=0)p.fault=nullptr;  // floating ended by itself
-            const auto bad=PairVerdict(p,now);
-            FvoTrafficRef v{},d{};const bool haveV=Info(p.vehicle,v),haveD=Info(p.driver,d);
+            if(p.fault&&!p.faultConcealed&&std::strcmp(p.fault,"fell_through_world")!=0)p.fault=nullptr;
+            FvoPairHealthSampleV1 hs{};
+            const bool sampled=g_healthSample&&g_healthSample(p.vehicle,&hs)==1;
+            p.floorSampleAt=sampled&&hs.onRail&&hs.floorKnown?hs.at:0;
+            p.floorSampleGap=hs.floorGap;
+            FvoTrafficRef v{},d{};const bool haveV=Info(p.vehicle,v),haveD=p.driver&&Info(p.driver,d);
             const bool aboard=Aboard(p.driver,p.vehicle);
-            const int sit=g_api->sitState?engineport::Forward<&FvoTrafficApi::sitState>(g_api,"sitState","generator",0u,p.driver):-1;
+            const int sit=p.driver&&g_api->sitState?engineport::Forward<&FvoTrafficApi::sitState>(g_api,"sitState","generator",0u,p.driver):-1;
             const double apart=haveV&&haveD?std::hypot(std::hypot(v.x-d.x,v.y-d.y),v.z-d.z):-1;
             const bool play=PlayTime();
             const bool body=HasBody(p.vehicle,snap);
             const bool models=haveV&&haveD&&v.has3D&&d.has3D&&v.usable&&d.usable&&!d.dead;
             const bool sitting=models&&SeatedPair(true,true,aboard,sit,apart);
+            // A far driver can legitimately lose 3D. A posted transfer still needs
+            // a result on the existing active-play clock, even if its body leaves the census.
             p.handoffWait.Observe(p.handoffPending&&models&&body,play&&!cover,now);
             // Relocation: while the core says this pair is being relocated nothing about distance, descent or the handoff clock is judged;
             // a receipt that says applied re-bases the fall baseline to the destination (once per serial); anything else is only recorded.
@@ -1012,34 +939,22 @@ namespace generator
                 if(reloc.result==1){p.relocToZ=reloc.to[2];p.relocBase=true;p.hHave=false;p.hPosAt=0;p.uncontrolledFall=false;}
                 Log("OBS system=traffic.health vehicle=%08X event=rebased slot=%d reason=relocation_receipt serial=%llu result=%d fall_baseline_z=%.2f was_birth_z=%.2f",
                     p.vehicle,i,(unsigned long long)reloc.serial,reloc.result,reloc.to[2],p.birth.z);}
-            const bool handoffExpired=!relocating&&p.handoffWait.elapsed>=spawnflow::rules::seatedNoTripMs;
-            const bool bodyExpected=p.proving&&p.staged&&models&&
-                std::hypot(v.x-g_playerAt.x,v.y-g_playerAt.y)<kDriver3DNear;
-            p.provingBodyWait.Observe(bodyExpected&&!body,play&&!cover,now);
-            const bool provingBodyFailed=p.provingBodyWait.elapsed>=spawnflow::rules::noBodyMs;
-            if(provingBodyFailed&&!p.bodyJudged&&p.bornAt)
-                Log("OBS system=traffic.health vehicle=%08X event=body_proof_failed slot=%d play_ms=%llu",p.vehicle,i,p.provingBodyWait.elapsed);
-            const bool restoringSeat=p.st==St::Created&&p.seatAt!=0;
-            p.provingSeatWait.Observe(spawnflow::ObserveSeatProof(p.proving,restoringSeat,models,body,sitting),play&&!cover,now);
-            const bool seatProofExpired=p.provingSeatWait.elapsed>=trafficpair::kProveLimitMs;
-            // A loaded seat only counts as a failed trial after an actual retry and a live chassis.
-            if(!p.seatJudged&&models&&body&&p.tries>0&&!sitting&&play&&!cover){
-                if(p.seatCheckAt)p.seatPlayMs+=std::min<ULONGLONG>(now-p.seatCheckAt,spawnflow::rules::maxObservedWaitMs);
-                if(p.seatPlayMs>=spawnflow::rules::seatProveMs)p.seatTested=true;
-                p.seatCheckAt=now;
-            }else p.seatCheckAt=0;
+            // A handoff that never proves itself is given up; the car drives on and the pilot is asked again.
+            if(!relocating&&p.handoffPending&&p.handoffWait.elapsed>=spawnflow::rules::seatedNoTripMs){
+                Log("OBS system=traffic.handoff vehicle=%08X driver=%08X event=given_up slot=%d waited_ms=%llu car=unchanged",p.vehicle,p.driver,i,p.handoffWait.elapsed);
+                p.handoffPending=false;p.handoff={};p.handoffWait={};}
+            if(sitting)JudgeSeat(i,p,true);
             // Card HR1, the other stages. Body: the vehicle's model is loaded, so a body is due (fail: the no_physics_body fact). Drive: released
             // and has driven spawnhealth::rules::driveProof m. Release fails are reported where Health's Broken verdict is acted on.
             if(haveV&&haveD&&v.has3D&&d.has3D)p.bothLoadedOnce=true;
-            if(!p.bodyJudged&&p.bornAt&&haveV&&v.has3D){
-                if(body){p.bodyJudged=true;Evidence(i,p,spawnhealth::Stage::Body,true,"physics_body");}
-                else if(provingBodyFailed||(p.fault&&!std::strcmp(p.fault,"no_physics_body"))){p.bodyJudged=true;Evidence(i,p,spawnhealth::Stage::Body,false,"no_physics_body");}}
+            if(!p.bodyJudged&&p.bornAt&&haveV&&v.has3D&&body){p.bodyJudged=true;Evidence(i,p,spawnhealth::Stage::Body,true,"physics_body");}
             if(p.releaseJudged&&!p.driveJudged&&haveV&&spawnhealth::DriveProved(v.x-p.relX,v.y-p.relY)){
                 p.driveJudged=true;Evidence(i,p,spawnhealth::Stage::Drive,true,"drove_from_release");}
             const int record=g_api->pairHealth?engineport::Forward<&FvoTrafficApi::pairHealth>(g_api,"pairHealth","generator",0u,p.vehicle):0;
             spawnflow::Facts f;
-            f.dead=haveD&&d.dead!=0;
-            f.outOnGround=Driving(p)&&haveD&&!aboard&&!d.dead&&record==int(trafficpair::PairHealth::Healthy);
+            // The world's facts need a driver who was in the car: one still being loaded is not the world's doing.
+            f.dead=haveD&&d.dead!=0&&(aboard||p.st==St::Started);
+            f.outOnGround=p.st==St::Started&&haveD&&!aboard&&!d.dead&&record==int(trafficpair::PairHealth::Healthy);
             // Through the world: past the loaded cells nothing holds a car up (2026-11-07: FF10002F at z -6054, falling at 104 m/s).
             double navFloor=0,bakedFloor=0;const int floorKnown=haveV&&g_api->ground?engineport::Forward<&FvoTrafficApi::ground>(g_api,"ground","generator",0u,v.x,v.y,v.z,&navFloor,&bakedFloor):0;
             const double floorZ=floorKnown&2?bakedFloor:navFloor;
@@ -1049,6 +964,26 @@ namespace generator
             const auto sampleMs=p.hPosAt&&now>=p.hPosAt?now-p.hPosAt:0ull;
             const double drop=sampleMs?p.hz-v.z:0;
             const bool descending=haveV&&spawnflow::UncontrolledDescent(std::hypot(v.x-p.hx,v.y-p.hy),drop,sampleMs);
+            if(p.restorePending){
+                const bool covered=SightAt(0,0,0).Covered();
+                double xy=0,dz=0;
+                const bool linked=std::any_of(snap.begin(),snap.end(),[&](const auto& c){return c.id==p.vehicle&&c.driver==p.driver;});
+                const bool eligible=covered&&!p.fault&&!p.brokenSticky&&!p.adopted&&!p.Staged()&&!relocating&&
+                    !p.handoffPending&&!p.handoffForeign&&p.life!=spawnflow::Life::World&&
+                    (!IsFactorySlot(i)||p.factory==FactoryPhase::Road)&&models&&body&&aboard&&sitting&&linked&&
+                    v.baseId==p.base&&!v.isActor&&d.isActor&&g_savedLane&&
+                    g_savedLane(p.vehicle,p.base,g_world.c_str(),v.x,v.y,v.z,xy,dz)&&
+                    g_api->playerTook&&!engineport::Forward<&FvoTrafficApi::playerTook>(g_api,"playerTook","generator",p.vehicle,p.vehicle)&&
+                    g_api->usesVehicle&&!engineport::Forward<&FvoTrafficApi::usesVehicle>(g_api,"usesVehicle","generator",p.vehicle,p.vehicle);
+                const bool confirmed=p.restoreProof.Observe(eligible,now,v.x,v.y,v.z,xy,dz,floorKnown,navFloor,bakedFloor);
+                if(p.restoreProof.at){
+                    if(confirmed){
+                        p.restoreCleanup=true;
+                        Log("OBS system=traffic.cleanup vehicle=%08X event=buried_confirmed lane_dz=%.2f nav=%.2f baked=%.2f z=%.2f",p.vehicle,dz,navFloor,bakedFloor,v.z);
+                        return false; // one-shot referral, never latch a sticky failure
+                    }else return true; // defer handoff only while the screen is covered
+                }else if(!covered||eligible)p.restorePending=false;
+            }
             if(!p.fault&&haveV){
                 if(relocating)observations::Record(g_logFn,now,"traffic.health",p.vehicle,1u,"slot=%d event=held reason=relocating_no_fall_verdict z=%.2f",i,v.z);
                 else if(spawnflow::JudgeFall(relocating,underFloor,deepBelowBirth,descending)){
@@ -1063,57 +998,22 @@ namespace generator
             if(falling!=p.uncontrolledFall){
                 p.uncontrolledFall=falling;
                 Log("OBS system=traffic.health vehicle=%08X event=uncontrolled_fall slot=%d active=%d",p.vehicle,i,int(falling));}
-            f.unrecoverable=bad==trafficpair::Bad::Unrecoverable&&!p.proving;f.gaveUp=bad==trafficpair::Bad::GaveUp||BirthFailed(p);
-            f.fault=p.fault?p.fault:handoffExpired?"handoff_unproved":provingBodyFailed?"no_physics_body":
-                !p.proving&&restoringSeat&&seatProofExpired?"restored_seat_unproven":nullptr;
+            f.gaveUp=BirthFailed(p);  // the car itself could not be made or found
+            f.fault=p.fault;
             bool spotFailure=false;
             {static bool told=false;if(!told){told=true;Log("OBS system=traffic.health vehicle=00000000 event=spot_test_source available=%d reason=%s",int(g_spotTest!=nullptr),g_spotTest?"core_exports_FVO_SpotTestV1":"older_core_no_spot_test");}
-             const int spot=g_spotTest?g_spotTest(p.vehicle):0;spotFailure=spot==3&&!p.proving;f.misplaced=spot==5&&!p.proving;}
-            f.seated=sitting;
-            // SR-2: how long it has sat while still being proved (waiting for its trip / release), play time only.
-            if(p.proving&&f.seated){
-                if(!p.seatedCheckAt){int on=-1,want=-1;const char* why=g_tripRefusal?g_tripRefusal(p.vehicle,&on,&want):nullptr;
-                    Log("OBS system=traffic.health vehicle=%08X driver=%08X event=seated_waiting state=start slot=%d trip_refusal=%s on=%d want=%d",p.vehicle,p.driver,i,why?why:"none",on,want);}
-                if(PlayTime()&&p.seatedCheckAt)p.seatedPlayMs+=std::min<ULONGLONG>(now-p.seatedCheckAt,1500);
-                p.seatedCheckAt=now;
-            }else{p.seatedPlayMs=0;p.seatedCheckAt=0;}
-            f.seatedWaitMs=p.seatedPlayMs;
-            f.proving=p.proving;f.proveExpired=seatProofExpired;
-            f.coverClosing=closing;  // CC-2
-            f.seatTriable=haveV&&haveD&&v.has3D&&d.has3D;  // CC-2a: a seat could be tried (both models loaded)
-            f.bad=bad!=trafficpair::Bad::None&&!f.unrecoverable&&!f.gaveUp&&!f.dead;
-            // EV-1 (2026-11-07, user: "empty vehicles need clearing ... cleanup should make sure it works on both"): after handoff, a traffic
-            // vehicle with nobody of its pair aboard (driver dead, out, or gone) for emptyConfirmMs of play is broken, and Retirement removes
-            // vehicle and driver together, out of sight. Someone else in the seat (player, companion, a job) is not traffic's to judge.
-            // EV-2: a pair still being proved counts too, but only for a dead or gone driver (not aboard yet is the seat check's).
-            if(haveV&&(Driving(p)||p.proving||p.life==spawnflow::Life::World||p.life==spawnflow::Life::Broken)){
-                unsigned occupant=0;for(const auto& s:snap)if(s.id==p.vehicle){occupant=s.driver;break;}
-                const char* cause=spawnflow::EmptyCause(haveD,haveD&&d.dead!=0,aboard,occupant,p.driver);
-                if(p.proving&&cause&&!std::strcmp(cause,"driver_out"))cause=nullptr;  // EV-2
-                if(cause){
-                    if(!p.emptyCause)Log("OBS system=traffic.health vehicle=%08X driver=%08X event=empty_vehicle state=start slot=%d cause=%s life=%s occupant=%08X",p.vehicle,p.driver,i,cause,spawnflow::Name(p.life),occupant);
-                    else if(std::strcmp(cause,p.emptyCause)!=0)Log("OBS system=traffic.health vehicle=%08X driver=%08X event=empty_vehicle state=cause_changed slot=%d cause=%s was=%s",p.vehicle,p.driver,i,cause,p.emptyCause);
-                    if(PlayTime()&&p.emptyCheckAt)p.emptyPlayMs+=std::min<ULONGLONG>(now-p.emptyCheckAt,1500);
-                    p.emptyCheckAt=now;p.emptyCause=cause;
-                    f.empty=cause;f.emptyConfirmed=cover||p.emptyPlayMs>=spawnflow::rules::emptyConfirmMs;  // under cover nobody sees the swap: no wait
-                }else if(p.emptyCause){
-                    Log("OBS system=traffic.health vehicle=%08X driver=%08X event=empty_vehicle state=cleared slot=%d was=%s empty_ms=%llu occupant=%08X",p.vehicle,p.driver,i,p.emptyCause,p.emptyPlayMs,occupant);
-                    p.emptyCause=nullptr;p.emptyPlayMs=0;p.emptyCheckAt=0;}
-            }
+             const int spot=g_spotTest?g_spotTest(p.vehicle):0;
+             spotFailure=spot==3;f.misplaced=spot==5;}
             // CH-3/CH-5 (strip build 2): one continuous account replaces the self-report holds (PF-1), PairVerdict's own wait and the 20 s
             // no-physics clock. Facts in (the core's raw sample, what this step sees), the account decides; Judge reads its answer.
-            {   healthscore::Input hi;hi.play=PlayTime();hi.driving=Driving(p)&&haveV&&haveD&&!f.dead&&!f.unrecoverable&&!f.gaveUp;
-                FvoPairHealthSampleV1 hs{};hi.sample=g_healthSample&&g_healthSample(p.vehicle,&hs)==1;
+            {   healthscore::Input hi;hi.play=PlayTime();hi.driving=Driving(p)&&haveV&&!f.dead&&!f.gaveUp;
+                hi.sample=sampled;
                 if(hi.sample){hi.askedKnown=true;hi.asked=hs.asked;hi.actual=hs.actual;hi.steps=hs.steps!=0;hi.lateral=hs.lateral;hi.halfWidth=hs.halfWidth;
                     hi.fieldShare=hs.fieldShare;hi.floorGap=hs.floorGap;hi.floorKnown=hs.floorKnown!=0;hi.onRail=hs.onRail!=0;hi.upZ=hs.upZ;}
-                else hi.steps=!g_api->pilotLive||engineport::Forward<&FvoTrafficApi::pilotLive>(g_api,"pilotLive","generator",0u,p.vehicle)!=0;
-                hi.aboard=aboard;hi.sitting=trafficpair::Sitting(sit);
-                hi.driverOut=bad==trafficpair::Bad::DriverOut||bad==trafficpair::Bad::NoPilotInAir;hi.driverFar=bad==trafficpair::Bad::DriverFar;
+                else hi.steps=!g_api->pilotLive||!engineport::Forward<&FvoTrafficApi::usesVehicle>(g_api,"usesVehicle","generator",0u,p.vehicle)||  // no pilot: the rail has it
+                    engineport::Forward<&FvoTrafficApi::pilotLive>(g_api,"pilotLive","generator",0u,p.vehicle)!=0;
                 hi.fell=f.fault&&!std::strcmp(f.fault,"fell_through_world");hi.noBody=f.fault&&!std::strcmp(f.fault,"no_physics_body");
                 hi.spotDead=spotFailure;hi.misplaced=f.misplaced;
-                // Strip build 4 (M1): what the removed in-play fixes patched is Health's fact now.
-                hi.noJob=hi.driving&&aboard&&!engineport::Forward<&FvoTrafficApi::usesVehicle>(g_api,"usesVehicle","generator",0u,p.vehicle);
-                hi.driverNoModel=hi.driving&&haveV&&haveD&&v.has3D&&!d.has3D&&aboard&&std::hypot(v.x-g_playerAt.x,v.y-g_playerAt.y)<kDriver3DNear;
                 if(haveV){if(p.hHave)hi.moved=std::hypot(std::hypot(v.x-p.hx,v.y-p.hy),v.z-p.hz);p.hx=v.x;p.hy=v.y;p.hz=v.z;p.hHave=true;p.hPosAt=now;}
                 const auto was=p.health.state;const auto st=healthscore::Step(p.health,hi,now);
                 f.spotFailed=p.health.decisive==healthscore::Kind::SpotDead;
@@ -1121,7 +1021,6 @@ namespace generator
                     Log("OBS system=traffic.health vehicle=%08X driver=%08X event=account slot=%d state=%s score=%.1f top=%s decisive=%s sample=%d play=%d asked=%.1f actual=%.1f steps=%d lateral=%.1f field=%.2f floor_gap=%.1f up_z=%.2f",
                         p.vehicle,p.driver,i,healthscore::Name(st),p.health.score,*p.health.top?p.health.top:"-",healthscore::Name(p.health.decisive),int(hi.sample),int(hi.play),hi.asked,hi.actual,int(hi.steps),hi.lateral,hi.fieldShare,hi.floorGap,hi.upZ);}
                 if(st!=healthscore::State::Healthy&&hi.driving){f.bad=true;f.badWhy=p.health.why;f.badWaitOver=st==healthscore::State::Broken;}
-                else if(bad!=trafficpair::Bad::None&&!f.unrecoverable&&!f.gaveUp&&!f.dead)f.bad=false;  // the record's driver facts went into the account
                 // CH-4: a doubtful pair is spot-tested again, any number of times (the core paces and hides it).
                 if(st==healthscore::State::Doubtful&&g_spotRequest&&now-p.spotAskAt>=3000){p.spotAskAt=now;g_spotRequest(p.vehicle);
                     Log("OBS system=traffic.health vehicle=%08X event=spot_test_requested slot=%d score=%.1f top=%s",p.vehicle,i,p.health.score,*p.health.top?p.health.top:"-");}
@@ -1135,41 +1034,27 @@ namespace generator
             const bool changed=j.verdict!=p.verdict||std::strcmp(j.why,p.verdictWhy)!=0;
             const bool newlyBroken=j.verdict==spawnflow::Verdict::Broken&&p.verdict!=spawnflow::Verdict::Broken;
             if(newlyBroken)p.brokenAt=now;
-            if(!p.seatJudged){
-                const bool seatFailed=j.verdict==spawnflow::Verdict::Broken&&p.proving&&
-                    (std::strcmp(j.why,"never_seated_in_time")==0||(f.gaveUp&&models&&body&&p.tries>=kSeatTries));
-                const auto evidence=spawnhealth::JudgeSeatEvidence(sitting,seatFailed,p.seatTested);
-                if(evidence!=spawnhealth::SeatResult::Pending)JudgeSeat(i,p,evidence==spawnhealth::SeatResult::Pass);
-            }
             if(p.brokenSticky&&j.verdict==spawnflow::Verdict::Broken&&!p.brokenEvidenceJudged){p.brokenEvidenceJudged=true;BrokenEvidence(i,p,j.why);}
-            if(changed&&j.verdict==spawnflow::Verdict::Broken&&!std::strcmp(j.why,"seated_no_trip")){int on=-1,want=-1;const char* why=g_tripRefusal?g_tripRefusal(p.vehicle,&on,&want):nullptr;
-                Log("OBS system=traffic.health vehicle=%08X driver=%08X event=seated_no_trip slot=%d seated_ms=%llu trip_refusal=%s on=%d want=%d",p.vehicle,p.driver,i,p.seatedPlayMs,why?why:"none",on,want);}
             p.verdict=j.verdict;p.verdictWhy=j.why;
-            const char* waiting=spawnflow::Waiting(haveV&&v.has3D,haveD&&d.has3D,HasBody(p.vehicle,snap),aboard,sit==3);
-            if(changed)Log("OBS system=traffic.health vehicle=%08X driver=%08X event=verdict slot=%d verdict=%s reason=%s life=%s bad=%s record=%d waiting=%s aboard=%d sit=%d apart=%.1f",
-                p.vehicle,p.driver,i,spawnflow::Name(j.verdict),j.why,spawnflow::Name(p.life),trafficpair::BadName(bad),record,waiting,int(aboard),sit,apart);
-            else if(p.proving&&now-p.readyAt>=spawnflow::rules::readinessEveryMs){p.readyAt=now;
-                Log("OBS system=traffic.health vehicle=%08X driver=%08X event=readiness slot=%d phase=%d staged=%d waiting=%s aboard=%d sit=%d apart=%.1f proving_ms=%llu",
-                    p.vehicle,p.driver,i,int(p.st),int(p.staged),waiting,int(aboard),sit,apart,now-p.proveSince);}
-            if(j.verdict==spawnflow::Verdict::World){
-                SetLife(i,p,spawnflow::Life::World,j.why);
-                // EV-1: a dead driver no longer lets go of the pair (that left the vehicle standing empty on the route for good). The pair
-                // stays in its slot; once its vehicle is confirmed empty, Retirement removes vehicle and body together out of sight.
-                if(f.dead&&!p.deadTold){p.deadTold=true;
-                    Log("Traffic pool: spot %d: driver %08X of vehicle %08X is dead: the pair is kept; it is retired as an empty vehicle out of sight, then the position is filled again",i,p.driver,p.vehicle);}
-            }
-            else if(j.verdict==spawnflow::Verdict::Broken&&f.empty&&f.emptyConfirmed&&p.life==spawnflow::Life::World){
-                SetLife(i,p,spawnflow::Life::Broken,"empty_vehicle");  // EV-1: out of the world's hands, so Retirement may remove it
-                Log("OBS system=traffic.health vehicle=%08X driver=%08X event=empty_vehicle state=confirmed slot=%d cause=%s empty_ms=%llu cover=%d",p.vehicle,p.driver,i,f.empty,p.emptyPlayMs,int(cover));}
-            else if(j.verdict==spawnflow::Verdict::Broken&&f.empty&&f.emptyConfirmed&&changed)
-                Log("OBS system=traffic.health vehicle=%08X driver=%08X event=empty_vehicle state=confirmed slot=%d cause=%s empty_ms=%llu cover=%d",p.vehicle,p.driver,i,f.empty,p.emptyPlayMs,int(cover));
+            if(changed)Log("OBS system=traffic.health vehicle=%08X driver=%08X event=verdict slot=%d verdict=%s reason=%s life=%s record=%d occupant=%s aboard=%d sit=%d apart=%.1f",
+                p.vehicle,p.driver,i,spawnflow::Name(j.verdict),j.why,spawnflow::Name(p.life),record,
+                p.driverPending?"being_made":!p.driver?"none":sitting?"seated":spawnflow::Waiting(haveV&&v.has3D,haveD&&d.has3D,body,aboard,sit==3),int(aboard),sit,apart);
+            if(j.verdict==spawnflow::Verdict::World)SetLife(i,p,spawnflow::Life::World,j.why);
             else if(j.verdict==spawnflow::Verdict::Recovering)SetLife(i,p,spawnflow::Life::Recovering,j.why);
             else if(j.verdict==spawnflow::Verdict::Healthy&&p.life==spawnflow::Life::Recovering&&!p.handoffPending)SetLife(i,p,spawnflow::Life::Driving,"recovered");
             return false;
         }
         // Step 9, Retirement: the only remover of a pair Health called broken. Only under cover or out of sight. true: the slot is empty.
         bool RetireTick(int i,Pair& p,ULONGLONG now){
-            if(!p.vehicle||p.verdict!=spawnflow::Verdict::Broken)return false;
+            if(!p.vehicle||(!p.restoreCleanup&&p.verdict!=spawnflow::Verdict::Broken))return false;
+            if(p.restoreCleanup){
+                const auto order=DecideRetirement(p,p.driver,"restored_below_route_and_floors");
+                p.restoreCleanup=false;
+                p.restoreProof.at=0;
+                if(!order.decision.now||std::strcmp(order.rule,"covered")!=0)return false;
+                ShelveBadPair(i,p,order,"under cover");
+                return true;
+            }
             if(p.adopted){
                 ReleaseAdoption(i,p,p.verdictWhy,true);
                 return true;
@@ -1189,15 +1074,10 @@ namespace generator
             const char* why=p.fallRetirementPending?"fell_through_world":p.verdictWhy;
             const auto order=DecideRetirement(p,p.driver,why);
             const auto may=order.decision;const char* rule=order.rule;
-            if(!may.now){observations::Record(g_logFn,now,"traffic.zone.fault",p.vehicle,std::uint64_t(int(p.verdict)),"driver=%08X event=%s slot=%d reason=%s rule=%s prediction=%d",p.driver,may.why,i,p.verdictWhy,rule,int(g_predictOn));return false;}
-            Log("OBS system=traffic.retirement vehicle=%08X driver=%08X event=retired slot=%d reason=%s how=%s rule=%s prediction=%d waited_ms=%llu",p.vehicle,p.driver,i,why,may.why,rule,int(g_predictOn),p.brokenAt?now-p.brokenAt:0ull);
-            if(p.proving){
-                // (HR1: the seat verdict is Health's own tick now; Retirement only reads it.)
-                SetLife(i,p,spawnflow::Life::Broken,why);SetLife(i,p,spawnflow::Life::Retiring,may.why);
-                ApplyRetirement(order);
-                p=Pair{};p.st=St::Empty;p.at=now+5000;SaveIds(i,p);g_initialRejected.insert(i);
-                return true;
-            }
+            if(!may.now){observations::Record(g_logFn,now,"traffic.zone.fault",p.vehicle,std::uint64_t(int(p.verdict)),"driver=%08X event=%s slot=%d reason=%s rule=%s",p.driver,may.why,i,p.verdictWhy,rule);return false;}
+            Log("OBS system=traffic.retirement vehicle=%08X driver=%08X event=retired slot=%d reason=%s how=%s rule=%s waited_ms=%llu",p.vehicle,p.driver,i,why,may.why,rule,p.brokenAt?now-p.brokenAt:0ull);
+            Log("OBS system=traffic.simple step=retire vehicle=%08X driver=%08X slot=%d rule=%s driver_seen=%d reason=%s",p.vehicle,p.driver,i,rule,g_driverSeen?g_driverSeen(p.driver?p.driver:p.vehicle):-1,why);
+            if(g_fleetRelease)g_fleetRelease(p.vehicle);
             ShelveBadPair(i,p,order,!std::strcmp(rule,"covered")?"under cover":"where it cannot be noticed");
             return true;
         }
@@ -1212,7 +1092,8 @@ namespace generator
             if(engineport::Forward<&FvoTrafficApi::usesVehicle>(g_api,"usesVehicle","generator",p.vehicle,p.vehicle)||
                (g_api->tripActive&&engineport::Forward<&FvoTrafficApi::tripActive>(g_api,"tripActive","generator",p.vehicle,p.vehicle)))return false;
 
-            const unsigned driver=(p.proving||Aboard(p.driver,p.vehicle))?p.driver:0;
+            // A driver still being seated is ours and goes with the car; one who got out of a driven car is the world's.
+            const unsigned driver=(p.st==St::Created||Aboard(p.driver,p.vehicle))?p.driver:0;
             const auto order=DecideRetirement(p.vehicle,driver,"fleet_target_reduced");
             if(!order.decision.now){
                 observations::Record(g_logFn,now,"traffic.surplus",p.vehicle,0,
@@ -1221,32 +1102,12 @@ namespace generator
             }
             const auto key=p.storedKey.empty()?PairKey(i):p.storedKey;
             SetLife(i,p,spawnflow::Life::Retiring,"fleet_target_reduced");
+            if(g_fleetRelease)g_fleetRelease(p.vehicle);
             ApplyRetirement(order);
             if(IsFactorySlot(i))SaveIds(i,Pair{});
             else WriteRegistry(Wide(g_world).c_str(),key.c_str(),nullptr);
             p=Pair{};p.retired=true;p.st=St::Empty;
             return true;
-        }
-        bool TakeSpare(unsigned base,Spare& out,bool* waiting=nullptr){
-            if(waiting)*waiting=false;
-            LoadSpares();
-            auto retiring=g_spares.end();
-            // Disabled flags precede asynchronous model/physics retirement. Do not move or rebuild either half while its old
-            // model is still present, or while a visibility command can arrive after reuse (map-refill review, 2026-11-01).
-            for(auto it=g_spares.begin();it!=g_spares.end();++it){
-                FvoTrafficRef v{},d{};
-                if(it->base!=base||Retiring(it->vehicle)||Retiring(it->driver)||!Info(it->vehicle,v)||!Info(it->driver,d)||v.baseId!=base||!d.isActor||d.dead)continue;
-                if(!v.disabled||!d.disabled||v.has3D||d.has3D||
-                    (g_api->mutationPending&&(engineport::Forward<&FvoTrafficApi::mutationPending>(g_api,"mutationPending","generator",0u,it->vehicle,"enable")||engineport::Forward<&FvoTrafficApi::mutationPending>(g_api,"mutationPending","generator",0u,it->vehicle,"disable")||
-                    engineport::Forward<&FvoTrafficApi::mutationPending>(g_api,"mutationPending","generator",0u,it->driver,"enable")||engineport::Forward<&FvoTrafficApi::mutationPending>(g_api,"mutationPending","generator",0u,it->driver,"disable")))){
-                    if(retiring==g_spares.end())retiring=it;continue;
-                }
-                out=*it;g_spares.erase(it);SaveSpares();return true;
-            }
-            // Reserve waiting stock in the slot as well: this releases the map's fill panel without creating another pair.
-            // FinishBirth drains its old models/visibility before issuing either move, including after the map closes.
-            if(waiting&&retiring!=g_spares.end()){*waiting=true;out=*retiring;g_spares.erase(retiring);SaveSpares();return true;}
-            return false;
         }
 
 		// Traffic NPCs: pool vehicles and their drivers are a fixed pool, made once and reused: both persistent (moved into the
@@ -1255,11 +1116,24 @@ namespace generator
 		void MakeTrafficPair(int i, const Pair& p)
 		{
 			if(p.adopted)return;  // temporary pair has no recovery record
-			const bool v = engineport::Forward<&FvoTrafficApi::makeTraffic>(g_api,"makeTraffic","generator",0u,p.vehicle, 0) != 0, d = engineport::Forward<&FvoTrafficApi::makeTraffic>(g_api,"makeTraffic","generator",0u,p.driver, 1) != 0;
+			const bool v = engineport::Forward<&FvoTrafficApi::makeTraffic>(g_api,"makeTraffic","generator",0u,p.vehicle, 0) != 0, d = p.driver && engineport::Forward<&FvoTrafficApi::makeTraffic>(g_api,"makeTraffic","generator",0u,p.driver, 1) != 0;
 			Log("Traffic pool: spot %d: vehicle %08X %s, driver %08X %s", i, p.vehicle, v ? "persistent" : "NOT persistent",
 				p.driver, d ? "persistent" : "NOT persistent");
 		}
 
+        // The car is the unit: a driver that will not be made, loaded or seated is let go and asked for again later. The car keeps
+        // its place, its route and its motion.
+        void DropOccupant(int i,Pair& p,const char* why){
+            const auto driver=p.driver;
+            p.driver=0;p.driverPending=false;p.st=St::Created;p.tries=0;p.seatAt=0;p.floatingSince=p.missingSince=0;p.reloads=0;p.reloadAt=0;
+            p.fault=nullptr;p.handoff={};p.handoffWait={};p.handoffPending=false;
+            p.driverFails=std::min(p.driverFails+1,6);
+            p.driverAfter=g_clock+std::min<ULONGLONG>(kDriverRetryMs<<(p.driverFails-1),kDriverRetryMaxMs);
+            if(driver)RetireRequest(0,driver,why);
+            SaveIds(i,p);
+            Log("OBS system=traffic.occupant vehicle=%08X driver=%08X event=let_go slot=%d reason=%s fails=%d retry_ms=%llu car=unchanged",
+                p.vehicle,driver,i,why,p.driverFails,p.driverAfter-g_clock);
+        }
         void Fail(int i, Pair& p, const char* why){
             Log("Traffic pool: spot %d (%s): pair %08X/%08X parked/deferred: %s (no visible deletion or replacement)",i,g_world.c_str(),p.vehicle,p.driver,why);
             p.st=St::Failed;
@@ -1275,24 +1149,24 @@ namespace generator
         int UnprovenUnderPanel(const char** first=nullptr){
             int c=0;const int n=std::min(int(g_initialScene.size()),int(g_pairs.size()));
             for(int i=0;i<n;++i){const auto& p=g_pairs[std::size_t(i)];
-                if(p.retired||!p.vehicle)continue;
-                const bool broken=p.verdict==spawnflow::Verdict::Broken&&p.life!=spawnflow::Life::World;
-                const bool unseated=p.verdict==spawnflow::Verdict::Proving&&std::strcmp(p.verdictWhy,"seated_waiting")!=0;
-                if(broken||unseated){if(first&&!c)*first=broken?"broken_not_removed":"proving_not_seated";++c;}}
+                if(p.retired)continue;
+                const bool broken=p.vehicle&&p.verdict==spawnflow::Verdict::Broken&&p.life!=spawnflow::Life::World;
+                const bool pending=p.vehiclePending||p.driverPending;  // a birth still in the service queue
+                if(broken||pending){if(first&&!c)*first=broken?"broken_not_removed":"birth_pending";++c;}}
             return c;
         }
         // CC-2 + CC-3: the cover is closing (kind 3: the cover owner's report on the loading screen's close frame; kind 2: the X panel
-        // about to close). Health judges every pair with the closing fact (step 7, the one judge), then Retirement removes what it
+        // about to close). Health judges every car (step 7, the one judge), then Retirement removes what it
         // called broken under its own rule; the cover still holds on this frame, so that rule is "covered". Returns pairs removed.
         int CoverClosing(const Snap& snap,ULONGLONG now,int kind){
             int judged=0,broken=0,removed=0;
             const int total=std::min(int(g_initialScene.size()),int(g_pairs.size()));
             for(int i=0;i<total;++i){auto& p=g_pairs[std::size_t(i)];
                 if(p.retired||!p.vehicle)continue;
-                if(p.proving||p.vehiclePending||p.driverPending||
+                if(p.vehiclePending||p.driverPending||
                    (g_fleetState&&g_fleetState(p.vehicle)>=2))continue;
                 ++judged;
-                if(HealthJudge(i,p,snap,now,true,true))continue;
+                if(HealthJudge(i,p,snap,now,true))continue;
                 if(p.verdict==spawnflow::Verdict::Broken)++broken;
                 if(RetireTick(i,p,now))++removed;
             }
@@ -1389,16 +1263,11 @@ namespace generator
         }
 
         bool MutationPending(unsigned id,const char* operation){return g_api->mutationPending&&engineport::Forward<&FvoTrafficApi::mutationPending>(g_api,"mutationPending","generator",id,id,operation);}
-        FvoBirthWindow BirthWindow(int screen,const spawnflow::Window& window,FvoBirthSource source) {
-            if(!window.open||(source==FvoBirthSource::DriverRepair&&!window.cover))return FvoBirthWindow::Closed;
-            if(screen==1&&source==FvoBirthSource::Fleet&&g_roadCheck&&g_roadBirth)
-                return FvoBirthWindow::FleetShortfall;
-            return screen==3?FvoBirthWindow::Loading:screen==2?FvoBirthWindow::Panel:FvoBirthWindow::Diagnostic;
-        }
-        FvoBirthWindow StockBirthWindow(int slot,int screen,const spawnflow::Window& window){
-            if(IsRuntimeStock(slot)&&StockDispatchAvailable()&&screen==1&&window.open&&!window.cover)
-                return FvoBirthWindow::FactoryConcealed;
-            return BirthWindow(screen,window,FvoBirthSource::DriverRepair);
+        FvoBirthWindow BirthWindow(int screen,const spawnflow::Window& window) {
+            if(window.emptyCar)return FvoBirthWindow::EmptyCar;
+            if(!window.open||!window.cover)return FvoBirthWindow::Closed;
+            if(screen==3)return FvoBirthWindow::Loading;
+            return screen==2?FvoBirthWindow::Panel:FvoBirthWindow::Closed;
         }
         std::uint64_t SpeakBirth(spawnflow::BirthBudget& budget,const spawnflow::PopulationRequest& request,FvoBirthSource source,int slot,unsigned base,unsigned vehicle,const FvoPoolSpot& at) {
             const auto decision=spawnflow::ArbitratePopulation(request,&budget);
@@ -1498,10 +1367,6 @@ namespace generator
                 count,resolved,models,bodies,std::size_t(runtime),requested,resident);
             return changed;
         }
-        int ResidentCount(){
-            int n=FleetCount();
-            for(const auto& l:g_landings)if(l.vehicle||l.pending)++n;return n;
-        }
         // A request returning zero is not a failed birth while its owned command
         // or completion is outstanding. Poll the exact same request before any
         // health check, alternate model selection, or retry counter.
@@ -1519,13 +1384,6 @@ namespace generator
         }
         bool FinishBirth(int i,Pair& p,ULONGLONG now,int screen,const spawnflow::Window& window){
             if(p.factoryDriverWriteAt&&!SaveFactoryDriverResult(i,p,now))return false;
-            if(p.relocating==4){
-                FvoTrafficRef v{},d{};
-                if(!Info(p.vehicle,v)||!Info(p.driver,d)||!v.disabled||!d.disabled||v.has3D||d.has3D||
-                    MutationPending(p.vehicle,"enable")||MutationPending(p.vehicle,"disable")||
-                    MutationPending(p.driver,"enable")||MutationPending(p.driver,"disable"))return false;
-                p.relocating=1;
-            }
             if(p.vehiclePending){
                 if(!p.vehicleIssued&&p.retired){
                     p.vehiclePending=p.driverPending=false;
@@ -1533,7 +1391,7 @@ namespace generator
                     p=Pair{};p.st=St::Empty;SaveIds(i,p);
                     return false;
                 }
-                const auto reply=ListenBirth(p.birthGrant,FvoBirthSource::Fleet,BirthWindow(screen,window,FvoBirthSource::Fleet),i,p.base,0,p.birth,p.vehicleIssued,
+                const auto reply=ListenBirth(p.birthGrant,FvoBirthSource::Fleet,BirthWindow(screen,window),i,p.base,0,p.birth,p.vehicleIssued,
                     p.roadProof.epoch?&p.roadProof:nullptr);
                 if(reply.pending)return false;
                 p.vehicle=reply.id;
@@ -1544,7 +1402,8 @@ namespace generator
                     p=Pair{};p.st=St::Empty;p.at=now+5000;SaveIds(i,p);g_initialRejected.insert(i);return false;}
                 Log("OBS system=traffic.birth event=completed slot=%d vehicle=%08X driver_pending=%d",i,p.vehicle,int(!p.retired));
                 Log("OBS system=traffic.live vehicle=%08X event=chassis_created slot=%d create_ms=%llu screen=%d",p.vehicle,i,p.bornAt?now-p.bornAt:0ull,screen);
-                p.driverPending=!p.retired;SaveIds(i,p);CensusPublish(i,p);
+                p.driverPending=IsFactorySlot(i)&&!p.retired;SaveIds(i,p);CensusPublish(i,p);
+                if(!IsFactorySlot(i))MakeTrafficPair(i,p);  // the car is kept whether or not it ever has a driver
             }
             if(p.driverPending){
                 if(!p.driverIssued&&(p.retired||PlayerTook(p))){
@@ -1555,8 +1414,10 @@ namespace generator
                     }
                     return true;
                 }
-                const auto driverWindow=IsFactorySlot(i)?StockBirthWindow(i,screen,window):BirthWindow(screen,window,p.driverSource);
+                // In play a driver is seated onto a car that is already there (core window EmptyCar).
+                const auto driverWindow=screen==1&&!IsFactorySlot(i)?FvoBirthWindow::EmptyCar:BirthWindow(screen,window);
                 if(g_handoffFacts&&screen&&p.vehicle&&!p.driverIssued&&driverWindow==FvoBirthWindow::Closed){
+                    if(!IsFactorySlot(i)){p.driverPending=false;return true;}  // asked again by LoadOccupants
                     p.driverPending=false;p.st=St::Failed;p.at=now;
                     p.factoryDriverUnsettled=false;
                     Log("OBS system=traffic.birth vehicle=%08X event=partial_pair slot=%d reason=cover_closed_before_driver",p.vehicle,i);
@@ -1567,8 +1428,9 @@ namespace generator
                     return true;
                 }
                 const auto reply=ListenBirth(p.birthGrant,p.driverSource,driverWindow,i,kDriverBase,p.vehicle,p.driverAt,p.driverIssued);
-                if(reply.pending)return false;
+                if(reply.pending)return !IsFactorySlot(i);  // the car does not wait for its driver
                 p.driver=reply.id;
+                if(!p.driver&&!IsFactorySlot(i)){DropOccupant(i,p,"driver_birth_failed");return true;}
                 p.driverPending=false;p.st=p.driver?St::Created:St::Failed;p.at=now;
                 if(!IsFactorySlot(i)){Log("OBS system=traffic.live vehicle=%08X event=driver_created slot=%d driver=%08X create_ms=%llu screen=%d",p.vehicle,i,p.driver,p.bornAt?now-p.bornAt:0ull,screen);}
                 p.factoryDriverUnsettled=reply.ambiguous&&IsFactorySlot(i);
@@ -1578,28 +1440,6 @@ namespace generator
                     p.factoryDriverWriteAt=now;
                     if(!SaveFactoryDriverResult(i,p,now))return false;
                 }else{SaveIds(i,p);MakeTrafficPair(i,p);}
-            }
-            if(p.relocating==1||p.relocating==2){
-                const unsigned id=p.relocating==1?p.vehicle:p.driver;
-                if(!engineport::Forward<&FvoTrafficApi::moveTo>(g_api,"moveTo","generator",0u,id,p.birth.x,p.birth.y,p.birth.z,p.birth.heading)){
-                    if(MutationPending(id,"move"))return false;
-                    SetLife(i,p,spawnflow::Life::Retiring,"spare_move_refused");RetireRequest(p.vehicle,p.driver,"spare_move_refused");  // R1p=Pair{};p.st=St::Empty;SaveIds(i,p);return false;
-                }
-                if(p.relocating++==1)return false;
-                p.relocating=3;engineport::Forward<&FvoTrafficApi::show>(g_api,"show","generator",0u,p.vehicle,1);engineport::Forward<&FvoTrafficApi::show>(g_api,"show","generator",0u,p.driver,1);
-            }
-            if(p.relocating==3){
-                FvoTrafficRef v{},d{};
-                if(!Info(p.vehicle,v)||!Info(p.driver,d)||!v.usable||!d.usable||v.disabled||d.disabled)return false;
-                p.relocating=0;if(g_api->holdBirth)engineport::Forward<&FvoTrafficApi::holdBirth>(g_api,"holdBirth","generator",0u,p.vehicle);p.at=now;
-                // A reused spare (2026-11-04 14:01: spots 38/43/49): the move left the disabled driver behind (44-117 m away), the seat
-                // snap could not reach and the 30 s check deleted the pair. Now enabled, the driver is moved to the vehicle and seated,
-                // and the check's clock starts from here.
-                {const double apart=std::hypot(std::hypot(v.x-d.x,v.y-d.y),v.z-d.z);
-                 if(apart>3.0&&g_api->moveTo)engineport::Forward<&FvoTrafficApi::moveTo>(g_api,"moveTo","generator",0u,p.driver,v.x,v.y,v.z,p.birth.heading);
-                 if(g_api->snapSeat)engineport::Forward<&FvoTrafficApi::snapSeat>(g_api,"snapSeat","generator",0u,p.driver,p.vehicle);
-                 if(p.proving){p.proveSince=p.proveTick=now;p.seatedSince=0;}p.tries=0;p.seatAt=0;
-                 Log("OBS system=traffic.spare vehicle=%08X event=relocated slot=%d driver=%08X apart=%.1f driver_moved=%d",p.vehicle,i,p.driver,apart,apart>3.0?1:0);}
             }
             return true;
         }
@@ -1634,7 +1474,7 @@ namespace generator
             const auto at=FactoryOrigin(p.factoryOrigin);
             const auto now=GetTickCount64();
             if(!p.factoryChassisWriteAt){
-            const auto birthWindow=StockBirthWindow(slot,screen,window);
+            const auto birthWindow=BirthWindow(screen,window);
                 const FvoTrafficBirthV1 request{FvoBirthSource::FactoryStock,birthWindow,!p.vehicleIssued,
                     p.birthGrant,slot,p.base,0,at.x,at.y,at.z,at.heading};
                 FvoBirthState state{};
@@ -1726,7 +1566,7 @@ namespace generator
             }
             g_factoryCandidateAt=0;
             if(window.open&&window.cover)g_factoryCoverWorkUntil=now+300;
-            if(StockBirthWindow(slot,screen,window)==FvoBirthWindow::Closed){
+            if(BirthWindow(screen,window)==FvoBirthWindow::Closed){
                 FactoryState(slot,p,FactoryPhase::Standby,"factory_site_ready_wait_cover");return;
             }
             const auto birthGap=StockDispatchAvailable()?factorybirth::rules::stockBirthGapMs:kCreateGapMs;
@@ -1751,7 +1591,7 @@ namespace generator
         // Birth uses the original DriverRepair grant and collects its exact receipt through FinishBirth.
         void FactoryPrepare(int slot,Pair& p,const FactoryBay& bay,const Snap& snap,ULONGLONG now,int screen,
           const spawnflow::Window& window,spawnflow::BirthBudget& budget){
-            if(StockBirthWindow(slot,screen,window)==FvoBirthWindow::Closed){FactoryState(slot,p,FactoryPhase::Standby,"factory_wait_concealed_birth_window");return;}
+            if(BirthWindow(screen,window)==FvoBirthWindow::Closed){FactoryState(slot,p,FactoryPhase::Standby,"factory_wait_concealed_birth_window");return;}
             if(!bay.driverOriginReady){FactoryState(slot,p,FactoryPhase::Standby,"factory_driver_birth_origin_not_in_player_cell");return;}
             const bool privateStock=IsRuntimeStock(slot)||bay.key.starts_with(kBelowStockPrefix);
             if(privateStock?g_factoryAnchors.empty():g_initialClockPending){
@@ -2049,7 +1889,7 @@ namespace generator
             }
             if(p.factoryCommitted){
                 if(g_savedFleetJourney&&g_savedFleetJourney(p.vehicle,p.base,g_world.c_str())){
-                    p.st=St::Unknown;FactoryState(slot,p,FactoryPhase::Road,"factory_restored_public_journey");return false;
+                    p.restorePending=true;p.st=St::Unknown;FactoryState(slot,p,FactoryPhase::Road,"factory_restored_public_journey");return false;
                 }
                 FactoryState(slot,p,FactoryPhase::Suspended,"factory_interrupted_departure_needs_reconciliation");return true;
             }
@@ -2214,7 +2054,7 @@ namespace generator
             FactoryState(slot,p,FactoryPhase::Departure,"factory_departure_admitted");
             return true;
         }
-		void Step(int i, Pair& p, const FvoPoolSpot& s, const Pos& pp, const Snap& snap, ULONGLONG now,
+		void Step(int i, Pair& p, const Pos& pp, const Snap& snap, ULONGLONG now,
             int screen,const spawnflow::Window& window,spawnflow::BirthBudget& budget)
 		{
 			g_clock=now;
@@ -2225,7 +2065,7 @@ namespace generator
                 ReleaseAdoption(i,p,"adoption_authority_revoked",false,false);
                 return;
             }
-            if(p.staged&&p.vehicle&&!p.takeoverQueued&&PlayerTook(p)){
+            if(p.Staged()&&p.vehicle&&!p.takeoverQueued&&PlayerTook(p)){
                 p.takeoverQueued=true;g_takenRelease.insert(p.vehicle);
                 Log("OBS system=traffic.handoff vehicle=%08X event=release_requested slot=%d reason=taken_by_the_player",p.vehicle,i);
             }
@@ -2233,18 +2073,16 @@ namespace generator
                 observations::Record(g_logFn,now,"traffic.mutation-wait",p.vehicle,(std::uint64_t(p.vehiclePending)<<8)|(std::uint64_t(p.driverPending)<<9),
                     "slot=%d driver=%08X base=%08X vehicle_pending=%d driver_pending=%d",i,p.driver,p.base,p.vehiclePending,p.driverPending);return;
             }
-            if(p.adopted){
+            if(p.adopted&&!p.driverPending){  // a driver ticket is drained first, so its actor is never lost
                 const bool owns=AdoptionStillOurs(p);
                 if(p.st==St::Failed||!owns){
-                    // Drain the original ticket once even if control was reclaimed.
-                    // Its driver can go to retirement without touching the chassis or new owner.
-                    ReleaseAdoption(i,p,owns?"adopted_driver_refused":"adoption_authority_revoked",
+                    ReleaseAdoption(i,p,owns?"adopted_chassis_refused":"adoption_authority_revoked",
                         owns||awaitingAdoptedDriver,owns);
                     return;
                 }
             }
-            observations::Record(g_logFn,now,"traffic.slot",p.vehicle,unsigned(p.st)|(std::uint64_t(p.staged)<<8)|(std::uint64_t(p.proving)<<9)|(std::uint64_t(p.retired)<<10),
-                "slot=%d driver=%08X base=%08X phase=%d staged=%d proving=%d reserved=%d retired=%d seat_tries=%d birth=%.2f,%.2f,%.2f target_slots=%zu",i,p.driver,p.base,int(p.st),p.staged,p.proving,p.reserved,p.retired,p.tries,p.birth.x,p.birth.y,p.birth.z,g_pairs.size());
+            observations::Record(g_logFn,now,"traffic.slot",p.vehicle,unsigned(p.st)|(std::uint64_t(p.Staged())<<8)|(std::uint64_t(p.retired)<<10),
+                "slot=%d driver=%08X base=%08X phase=%d staged=%d reserved=%d retired=%d seat_tries=%d birth=%.2f,%.2f,%.2f target_slots=%zu",i,p.driver,p.base,int(p.st),p.Staged(),p.reserved,p.retired,p.tries,p.birth.x,p.birth.y,p.birth.z,g_pairs.size());
 			if (p.reloadAt) {  // the driver's 3D reload: enabled again after the gap, then seated by Created
 				if (now - p.reloadAt < kReloadGapMs) return;
 				p.reloadAt = 0;
@@ -2256,10 +2094,11 @@ namespace generator
 			g_playerAt=pp;
 			// The player took it: it is theirs, and the position is filled again. Never hidden or moved, and its driver is a person in the world now.
 			if(!p.adopted&&PlayerTook(p)){
+                if(p.driverPending){g_fleetRelease(p.vehicle);return;}  // let go of the car now; the slot empties once the ticket is in
 				Log("Traffic pool: spot %d: the player took vehicle %08X: traffic lets go of it (driver %08X), the position is filled again",i,p.vehicle,p.driver);
                 if(p.fallRetirementPending)CensusRetiringClear(p.vehicle,"taken_by_the_player",p.driver);
                 // A receipt can supply a chassis after the first ownership check.
-                if(p.staged&&!p.takeoverQueued)g_takenRelease.insert(p.vehicle);
+                if(p.Staged()&&!p.takeoverQueued)g_takenRelease.insert(p.vehicle);
                 g_fleetRelease(p.vehicle);
 				SetLife(i,p,spawnflow::Life::World,"taken_by_the_player");  // Health: the world's now; never on the retire list
 				p=Pair{};p.st=St::Empty;SaveIds(i,p);g_initialRejected.erase(i);g_initialAttempt.erase(i);g_initialFails.erase(i);
@@ -2270,139 +2109,86 @@ namespace generator
                 p.handoffForeign=false;p.st=St::Created;p.at=now;
                 SetLife(i,p,spawnflow::Life::Proving,"previous_job_released");
             }
-			// A managed rail may legitimately lack ground physics or a fresh pilot step. The
-            // core owns mode transitions, so those facts cannot trigger legacy road recovery.
-            if(p.vehicle&&!p.retired){
+            // A car under its own pilot's journey is the core's to move; nothing else is asked of it. Every other car is the rail's.
+            if(p.vehicle&&!p.retired&&p.driver&&!p.handoffPending){
                 const int mode=g_fleetState(p.vehicle);
-                if(mode==2||mode==3){
-                    const bool activeTrip=engineport::Forward<&FvoTrafficApi::usesVehicle>(g_api,"usesVehicle","generator",p.vehicle,p.vehicle)!=0;
+                if((mode==2||mode==3)&&engineport::Forward<&FvoTrafficApi::usesVehicle>(g_api,"usesVehicle","generator",p.vehicle,p.vehicle)!=0){
                     FvoTrafficRef driver{},vehicle{};
                     const bool dead=Info(p.driver,driver)&&driver.dead;
                     const bool dismounted=driver.has3D&&Info(p.vehicle,vehicle)&&vehicle.has3D&&!Aboard(p.driver,p.vehicle);
-                    if(activeTrip&&!dead&&!dismounted)return;
-                    // A completed/abandoned journey releases the controller before this
-                    // same physical pair is offered another existing route.
-                    g_fleetRelease(p.vehicle);
+                    if(!dead&&!dismounted)return;
                 }
             }
-			// Step 7 then step 9: every pair judged once, and only Retirement removes.
-			if(RetireSurplus(i,p,snap,now)||HealthJudge(i,p,snap,now)||RetireTick(i,p,now))return;
+            if(p.vehicle&&!IsFactorySlot(i)&&p.life==spawnflow::Life::None&&p.st!=St::Unknown&&p.st!=St::Empty)
+                SetLife(i,p,spawnflow::Life::Driving,"car_on_the_road");
+			// Step 7 then step 9: every car judged once, and only Retirement removes. A slot with a birth ticket out is not emptied.
+			if((!p.driverPending&&RetireSurplus(i,p,snap,now))||HealthJudge(i,p,snap,now)||(!p.driverPending&&RetireTick(i,p,now)))return;
             // Handoff does not offer another trip after Retirement commits a terminal fall.
             if(p.fallRetirementPending)return;
-			// Over the player nothing holds a new driver up until they sit: a made driver starts on the ground below, and one with a model falls. Kept at the vehicle until seated, every update.
-			if(p.proving&&p.staged&&p.driver&&g_api->holdDriver)engineport::Forward<&FvoTrafficApi::holdDriver>(g_api,"holdDriver","generator",0u,p.driver,p.vehicle);
-			if(p.proving&&p.vehicle){
-				// Time under the map does not count: the game is paused there and nothing can seat.
-				const int cover=g_api->presentation?engineport::Forward<&FvoTrafficApi::presentation>(g_api,"presentation","generator",0u):1;
-				if(p.proveTick&&(cover==2||now-p.proveTick>1000))p.proveSince+=now-p.proveTick;
-				p.proveTick=now;
-				// Remote pairs wait frozen for their models, rather than failing a seating test the engine cannot run yet.
-				FvoTrafficRef pendingVehicle{},pendingDriver{};
-				if(p.st!=St::Failed&&Info(p.vehicle,pendingVehicle)&&Info(p.driver,pendingDriver)&&
-				   pendingVehicle.usable&&pendingDriver.usable&&!pendingDriver.dead&&(!pendingVehicle.has3D||!pendingDriver.has3D)){
-					// The vehicle is here and its driver cannot be yet: a driver's model loads only near the player, so far pairs waited frozen for minutes (2026-10-31: median 80-150 s, 35-57 pairs never moved).
-					// It flies now on a pre-armed pilot, as the fly-on rule already lets a pair do past that reach. Its seat is checked when the driver's model comes.
-					if(pendingVehicle.has3D&&!pendingDriver.has3D&&p.staged&&g_api->startArmed&&g_trip&&Aboard(p.driver,p.vehicle)&&HasBody(p.vehicle,snap)&&
-					   std::hypot(pendingVehicle.x-pp.x,pendingVehicle.y-pp.y)>=trafficpair::kDriverModelReach&&now-p.remoteTryAt>=3000){
-						p.remoteTryAt=now;
-						FvoTripClaim claim{};
-						const bool claimed=g_trip(i,p.vehicle,pendingVehicle.x,pendingVehicle.y,pendingVehicle.z,&claim)&&claim.step;
-						const bool armed=claimed&&engineport::Forward<&FvoTrafficApi::startArmed>(g_api,"startArmed","generator",0u,p.driver,p.vehicle,&claim);
-						Log("OBS system=traffic.remote_start vehicle=%08X driver=%08X event=%s slot=%d distance=%.0f waited_ms=%llu",p.vehicle,p.driver,armed?"started":!claimed?"no_trip":"refused",i,std::hypot(pendingVehicle.x-pp.x,pendingVehicle.y-pp.y),now-p.bornAt);
-						if(armed){p.st=St::Started;p.watchAt=now;p.proving=false;
-                        p.handoff={};p.handoffWait={};p.handoffPending=true;
-                        return;}
-					}
-					p.proveSince=now;p.seatedSince=0;return;
-				}
-				// Sitting is what the limit waits for (2026-10-31 18:59 run: FF1003A3 deleted 0.3 s after it sat, inside the hold; FF1003C9 seated 26 s, waiting for route room).
-				// A seat that breaks later gets the whole limit to come back.
-				if(p.st!=St::Failed&&pendingVehicle.usable&&pendingDriver.usable&&!pendingDriver.dead&&
-				   SeatedPair(pendingVehicle.has3D!=0,pendingDriver.has3D!=0,Aboard(p.driver,p.vehicle),g_api->sitState?engineport::Forward<&FvoTrafficApi::sitState>(g_api,"sitState","generator",0u,p.driver):-1,
-				              std::hypot(std::hypot(pendingVehicle.x-pendingDriver.x,pendingVehicle.y-pendingDriver.y),pendingVehicle.z-pendingDriver.z)))p.proveSince=now;
-			}
-			PrecheckPair(i,p,pp,now);
 			switch (p.st) {
 			case St::Unknown: {
-				auto alive = [&](const Pair& q) {
-					bool v3 = false, d3 = false;
-					// A remembered id can belong to something else in another save: the vehicle must still have the base it was made
-					// with (entries from before 2026-10-29 kept no base: then a REV-8 / Creations base, as those pairs were made).
-					const unsigned base = BaseId(q.vehicle);
-					const bool sameKind=retiringrecord::RecoveryBaseMatches(q.base,base,kRev8);
-					return Exists(q.vehicle) && Exists(q.driver) && sameKind && Usable(q.vehicle, v3) && Usable(q.driver, d3) &&
-						LooksLikeActor(q.driver) && !IsDead(q.driver);
-				};
-				if (alive(p)) {
-                    if(p.staged&&g_api->holdBirth)engineport::Forward<&FvoTrafficApi::holdBirth>(g_api,"holdBirth","generator",0u,p.vehicle);
-                    // Saved while flying (2026-10-29 22:50 run: saved traffic dropped the moment physics started): frozen first, then
-                    // the pilot recovery gives it a fresh pilot; one on the ground goes the ordinary way.
-                    {FvoTrafficRef v{};
-                     if(!p.staged&&g_api->holdBirth&&Info(p.vehicle,v)&&!Grounded({v.x,v.y,v.z})){
-                         engineport::Forward<&FvoTrafficApi::holdBirth>(g_api,"holdBirth","generator",0u,p.vehicle);p.staged=true;p.st=St::Started;p.at=p.watchAt=now;p.frozenAt=now-3000;p.rearms=0;p.rearmAt=0;
-                         MakeTrafficPair(i,p);SaveIds(i,p);SetLife(i,p,spawnflow::Life::Proving,"restored_in_the_air_frozen");
-                         Log("Traffic pool: spot %d (%s): reusing vehicle %08X / driver %08X, saved in the air: frozen until a fresh pilot holds it",i,g_world.c_str(),p.vehicle,p.driver);
-                         return;}}
-					// Made in an earlier visit and still there: reuse it, never make another.
-					const bool seated = Aboard(p.driver, p.vehicle);
-					p.st = seated ? St::Created : St::Started;
-					p.at = now;
-					MakeTrafficPair(i, p);
-                    if(seated)SetLife(i,p,spawnflow::Life::Proving,"restored_pair_needs_current_handoff");
-                    else SetLife(i,p,spawnflow::Life::Driving,"restored_from_save"); // Preserve legacy and unseated recovery.
-					Log("Traffic pool: spot %d (%s): reusing vehicle %08X / driver %08X (%s)", i, g_world.c_str(), p.vehicle, p.driver,
-						seated ? "driver aboard: starting it" : "driver out: it is ordinary traffic now");
-				}
-				else if(p.vehicle&&Exists(p.vehicle)){p.st=St::Failed;}
-                else { p.vehicle = p.driver = 0; p.st = St::Empty; }
+                // The car is what was saved. Its driver, if it still has one, is loaded onto it; without one it drives all the same.
+                const unsigned base=BaseId(p.vehicle);bool v3=false,d3=false;
+                const bool car=Exists(p.vehicle)&&retiringrecord::RecoveryBaseMatches(p.base,base,kRev8)&&Usable(p.vehicle,v3);
+                if(!car){
+                    if(p.vehicle&&Exists(p.vehicle))p.st=St::Failed; else {p.vehicle=p.driver=0;p.st=St::Empty;}
+                    return;
+                }
+                if(p.driver&&Exists(p.driver)&&(!Usable(p.driver,d3)||!LooksLikeActor(p.driver)||IsDead(p.driver)))p.driver=0;
+                if(p.Staged()&&g_api->holdBirth)engineport::Forward<&FvoTrafficApi::holdBirth>(g_api,"holdBirth","generator",0u,p.vehicle);
+                // Saved in the air (2026-10-29): held still until the rail has its path, or it drops the moment physics starts.
+                bool air=false;
+                {FvoTrafficRef v{};
+                 if(!p.Staged()&&g_api->holdBirth&&Info(p.vehicle,v)&&!FloorAt(p,v,now).Grounded()){
+                     engineport::Forward<&FvoTrafficApi::holdBirth>(g_api,"holdBirth","generator",0u,p.vehicle);MovePlace(i,p,spawnflow::PlaceEvent::ReHold);air=true;}}
+                p.st=St::Created;p.at=p.watchAt=now;p.tries=0;p.seatAt=0;
+                MakeTrafficPair(i,p);SaveIds(i,p);
+                SetLife(i,p,spawnflow::Life::Driving,"restored_from_save");
+                Log("OBS system=traffic.restore vehicle=%08X driver=%08X event=restored slot=%d air=%d occupant=%s",p.vehicle,p.driver,i,int(air),
+                    !p.driver?"none":Aboard(p.driver,p.vehicle)?"aboard":"to_load");
 				return;
 			}
             case St::Empty: return;  // 2026-11-06: positions are filled only by InitialScene, behind the loading screen or the X panel
 
 			case St::Created: {
+                if(!p.driver)return;  // no occupant: the car drives without one; LoadOccupants asks when the player comes near
 				FvoTrafficRef vr{}, dr{};  // failure logging also reads a short-circuited lookup
-				if (!Info(p.vehicle, vr) || !Info(p.driver, dr) || !vr.usable || !dr.usable || dr.dead) {
-					Log("Traffic pool: spot %d: pair %08X/%08X: vehicle known %d usable %d, driver known %d usable %d dead %d",i,p.vehicle,p.driver,vr.id!=0,vr.usable,dr.id!=0,dr.usable,dr.dead);
-					Fail(i, p, "vehicle or driver gone"); return;
+				const bool haveCar = Info(p.vehicle, vr) && vr.usable, haveDriver = Info(p.driver, dr) && dr.usable;
+				// Not loaded yet is not gone (2026-12-24): a saved car or driver can arrive late. Wait; give up only on a real loss.
+				if (!haveCar || (!haveDriver && !dr.dead)) {
+					if (!p.missingSince) p.missingSince = now;
+					if (now - p.missingSince < 300000) return;
+					if (!haveCar) Fail(i, p, "vehicle gone"); else DropOccupant(i, p, "driver_gone");
+					return;
 				}
+				p.missingSince = 0;
+				if (dr.dead) { if (!Aboard(p.driver, p.vehicle)) DropOccupant(i, p, "driver_dead"); return; }  // seated: Health's (the world's)
 				const double separation=std::hypot(std::hypot(vr.x-dr.x,vr.y-dr.y),vr.z-dr.z);
-				// A driver with no job seen with no vehicle around them (2026-10-30, the people on the cliffs). The vehicle went to the ground, the driver stayed:
-				// the driver is brought to it, where the snap can seat them, every frame until they are near (the snap writes it, see the core's ApiSnapSeat).
-				// Nothing vanishes and the pair leaves from where it stands. Disbanding is only for when that does not take: the 11:21 run still had 9 pairs
-				// disbanded, too obvious (the user). A driver sitting in it is fine: a long vehicle's seat is far from its centre (SebPod: 7.9 m).
-				if(trafficpair::Floating(dr.has3D!=0,vr.has3D!=0,separation)&&!SeatedPair(vr.has3D!=0,dr.has3D!=0,Aboard(p.driver,p.vehicle),engineport::Forward<&FvoTrafficApi::sitState>(g_api,"sitState","generator",0u,p.driver),separation)){
+				const bool seated=SeatedPair(vr.has3D!=0,dr.has3D!=0,Aboard(p.driver,p.vehicle),engineport::Forward<&FvoTrafficApi::sitState>(g_api,"sitState","generator",0u,p.driver),separation);
+				// An unseated driver rides along unseen until the seat holds (the car is not braked for it).
+				if(!seated&&g_api->holdDriver)engineport::Forward<&FvoTrafficApi::holdDriver>(g_api,"holdDriver","generator",0u,p.driver,p.vehicle);
+				if(trafficpair::Floating(dr.has3D!=0,vr.has3D!=0,separation)&&!seated){
 					if(!p.floatingSince)p.floatingSince=now;
-					if(vr.has3D){
-						if(!p.broughtTold){p.broughtTold=true;Log("Traffic pool: spot %d: driver %08X was %.1f m from vehicle %08X (born at z %.1f, vehicle z %.1f, driver z %.1f): brought to it",i,p.driver,separation,p.vehicle,p.birth.z,vr.z,dr.z);}
-						if(now-p.seatAt>=250){p.seatAt=now;engineport::Forward<&FvoTrafficApi::snapSeat>(g_api,"snapSeat","generator",0u,p.driver,p.vehicle);}
-						// The snap cannot reach a driver tens of metres away: move them to the vehicle every 2 s (2026-11-04).
-						if(separation>10&&now-p.floatingAskAt>=2000&&g_api->moveTo){p.floatingAskAt=now;engineport::Forward<&FvoTrafficApi::moveTo>(g_api,"moveTo","generator",0u,p.driver,vr.x,vr.y,vr.z,p.birth.heading);
-							Log("OBS system=traffic.spare vehicle=%08X event=driver_moved slot=%d driver=%08X apart=%.1f",p.vehicle,i,p.driver,separation);}  // every frame made log lines by the hundred and asked for a keyword each time
-					}
-					if(now-p.floatingSince>=(vr.has3D?kApartMs:kNoModelMs)&&now-p.floatingAskAt>=1000){
-						p.floatingAskAt=now;
-						if(!p.fault){p.fault=vr.has3D?"driver_far_from_vehicle":"no_vehicle_model";p.faultConcealed=false;}  // a fact for Health
-					}
+					if(vr.has3D&&now-p.seatAt>=250){p.seatAt=now;engineport::Forward<&FvoTrafficApi::snapSeat>(g_api,"snapSeat","generator",0u,p.driver,p.vehicle);}
+					if(now-p.floatingSince>=(vr.has3D?kApartMs:kNoModelMs))DropOccupant(i,p,vr.has3D?"driver_far_from_vehicle":"no_vehicle_model");
 					return;
 				}
 				p.floatingSince=0;
 				if (!vr.has3D || !dr.has3D) {
-					if(vr.has3D&&!dr.has3D&&now-p.at>=kNo3DMs&&p.reloads<kMaxReloads&&std::hypot(vr.x-pp.x,vr.y-pp.y)<kDriver3DNear&&Grounded({vr.x,vr.y,vr.z})&&Concealed({vr.x,vr.y,vr.z,0},p)){
+					if(vr.has3D&&!dr.has3D&&now-p.at>=kNo3DMs&&p.reloads<kMaxReloads&&std::hypot(vr.x-pp.x,vr.y-pp.y)<kDriver3DNear&&Concealed({vr.x,vr.y,vr.z,0},p)){
 						++p.reloads;engineport::Forward<&FvoTrafficApi::show>(g_api,"show","generator",0u,p.driver,0);p.reloadAt=now;p.at=now;
-						Log("Traffic pool: spot %d: reloading driver model only after vehicle is grounded",i);return;
+						Log("Traffic pool: spot %d: reloading driver model",i);return;
 					}
-					if (std::hypot(vr.x - pp.x, vr.y - pp.y) > kSpawnNear) { p.at = now; return; }  // far: its 3D comes when the player does
-					if (now - p.at > kLoadWaitMs) Fail(i, p, "no 3D after 120 s");
+					if (std::hypot(vr.x - pp.x, vr.y - pp.y) > trafficpair::kDriverModelReach) { p.at = now; return; }  // the game loads no driver model out there
+					if (now - p.at > kLoadWaitMs) DropOccupant(i, p, "no_3d_after_120_s");
 					return;
 				}
-				if(!HasBody(p.vehicle,snap)){p.at=now;return;} // a model is not a live chassis
-				const int sit = engineport::Forward<&FvoTrafficApi::sitState>(g_api,"sitState","generator",0u,p.driver);
-				if (SeatedPair(vr.has3D!=0,dr.has3D!=0,Aboard(p.driver,p.vehicle),sit,separation) && HasBody(p.vehicle,snap)) {
-					Log("Traffic pool: spot %d: driver %08X sits in vehicle %08X (sit state %d)", i, p.driver, p.vehicle, sit);
-					p.st = St::Ready; p.tripAt = 0; return;
+				if (seated) {
+					Log("Traffic pool: spot %d: driver %08X sits in vehicle %08X", i, p.driver, p.vehicle);
+					p.st = St::Ready; p.tripAt = 0; p.driverFails = 0; return;
 				}
 				if (p.seatAt && now - p.seatAt < kSeatEveryMs) return;
-				if (p.tries >= kSeatTries) { Fail(i, p, "the driver would not sit after 6 instant seats"); return; }
+				if (p.tries >= kSeatTries) { if(HasBody(p.vehicle,snap))JudgeSeat(i,p,false); DropOccupant(i, p, "would_not_sit"); return; }
 				p.seatAt = now;
 				const int r = engineport::Forward<&FvoTrafficApi::snapSeat>(g_api,"snapSeat","generator",0u,p.driver, p.vehicle);
                 const bool pending=r==0&&MutationPending(p.driver,"seat");
@@ -2412,34 +2198,16 @@ namespace generator
                     p.vehicle,p.driver,spent?"attempt":"deferred",i,r,engineport::Forward<&FvoTrafficApi::sitState>(g_api,"sitState","generator",0u,p.driver),p.tries,int(pending));
 				return;
 			}
-			case St::Failed: {
-                // A failed actor creation must not leak a second vehicle. Retry
-                // just the missing driver, on the existing grounded chassis,
-                // under the same concealment and readiness rules as admission.
-                if(p.driver||!p.vehicle||p.retired||p.reloads>=kMaxReloads||now-g_createdAt<kCreateGapMs)return;
-                if(!window.open||!window.cover||budget.granted>=spawnflow::rules::maxCreatePerTick)return;
-                FvoTrafficRef v{};if(!Info(p.vehicle,v)||!v.usable||!v.has3D||!HasBody(p.vehicle,snap)||
-                    (p.staged?[&]{auto sv=SightAt(v.x,v.y,v.z);return !sv.Covered()&&sv.Exposure()!=2;}():(!Grounded({v.x,v.y,v.z})||!Concealed({v.x,v.y,v.z,0},p))))return;
-                FvoPoolSpot at{};at.x=v.x;at.y=v.y;at.z=v.z;at.heading=s.heading;
-                const auto grant=SpeakBirth(budget,{spawnflow::PopulationAction::DriverRepair,window},FvoBirthSource::DriverRepair,i,kDriverBase,p.vehicle,at);
-                if(!grant)return;
-                p.birthGrant=grant;
-                g_createdAt=now;++p.reloads;p.driverSource=FvoBirthSource::DriverRepair;p.driverAt=at;p.driverIssued=false;
-                const auto reply=ListenBirth(p.birthGrant,p.driverSource,BirthWindow(screen,window,p.driverSource),i,kDriverBase,p.vehicle,p.driverAt,p.driverIssued);
-                p.driver=reply.id;
-                if(p.driver){SaveIds(i,p);MakeTrafficPair(i,p);p.st=St::Created;p.at=now;p.tries=0;}
-                else p.driverPending=reply.pending;
-                return;
-            }
 			case St::Ready: {
                 if(p.retired)return;
 				if (p.tripAt && (now < p.tripAt || now - p.tripAt < kTripRetryMs)) return;  // tripAt may lie ahead (a back-off)
 				p.tripAt = now;
 				if (!Exists(p.vehicle) || !Exists(p.driver) || !Aboard(p.driver, p.vehicle)) { p.st = St::Created; p.at = now; p.tries = 0; return; }  // fell out: seat again
+                if(!HasBody(p.vehicle,snap))return;  // a pilot needs the car's physics; until then the rail drives it
 				FvoTrafficRef vr{},dr{};
 				if(!Info(p.vehicle,vr)||!Info(p.driver,dr)||!vr.usable||!dr.usable||dr.dead||
-					!SeatedPair(vr.has3D!=0,dr.has3D!=0,true,engineport::Forward<&FvoTrafficApi::sitState>(g_api,"sitState","generator",0u,p.driver),std::hypot(std::hypot(vr.x-dr.x,vr.y-dr.y),vr.z-dr.z))||!HasBody(p.vehicle,snap)){
-					p.st=St::Created;p.at=now;p.tries=0;p.seatAt=0;p.seatedSince=0;return;
+					!SeatedPair(vr.has3D!=0,dr.has3D!=0,true,engineport::Forward<&FvoTrafficApi::sitState>(g_api,"sitState","generator",0u,p.driver),std::hypot(std::hypot(vr.x-dr.x,vr.y-dr.y),vr.z-dr.z))){
+					p.st=St::Created;p.at=now;p.tries=0;p.seatAt=0;return;
 				}
 				if (!g_trip) return;
 				// Already driving under another job (e.g. reused aboard after a load): watch it, never claim a trip for it.
@@ -2448,9 +2216,8 @@ namespace generator
                     handoff::Facts facts{};
                     g_handoffFacts(p.vehicle,p.driver,&facts);
                     if(facts.package){
-                        p.proving=false;p.handoff={};p.handoff.beforeRelease=facts.step;
+                        p.handoff={};p.handoff.beforeRelease=facts.step;
                         p.handoffWait={};p.handoffPending=p.handoffEligible=true;
-                        SetLife(i,p,spawnflow::Life::Proving,"existing_traffic_job_needs_fresh_step");
                     }else{
                         p.handoffForeign=true;
                         SetLife(i,p,spawnflow::Life::World,"existing_job_without_matching_traffic_package");
@@ -2471,14 +2238,7 @@ namespace generator
 					p.tripAt = now + 8000;  // with kTripRetryMs: 10 s
 					return;
 				}
-				// The check: still sitting after the hold.
-				if(p.proving){
-					if(!p.seatedSince)p.seatedSince=now;
-					if(!trafficpair::ProveHeld(p.seatedSince,now)){p.tripAt=0;return;}
-				}
-				// One checked over the player takes its trip for where it is going.
-				const bool sendOut=p.proving&&p.staged;
-				const Pos vp = sendOut ? Pos{p.birth.x,p.birth.y,p.birth.z} : PosOf(p.vehicle);
+				const Pos vp = PosOf(p.vehicle);
 				FvoTripClaim claim{};
 				if (!g_trip(i, p.vehicle, vp.x, vp.y, vp.z, &claim) || !claim.step) {  // the route side waits (a slot, a route)
 					if(!p.routeWaitTold){p.routeWaitTold=true;Log("Traffic pool: spot %d: pair %08X / %08X is seated and waits for room on a route",i,p.vehicle,p.driver);}
@@ -2488,47 +2248,27 @@ namespace generator
                 if(!ok)engineport::Report(engineport::Event::Refused,"startTrip","generator",p.vehicle,"adapter_returned_false");
 				Log("Traffic pool: spot %d: vehicle %08X with driver %08X starts a %s -> %s", i, p.vehicle, p.driver, claim.name ? claim.name : "trip", ok ? "accepted; awaiting handoff proof" : "refused");
 				if (ok) {
-					if(p.proving)Log("Traffic pool: spot %d: pair %08X / %08X passed its check after %.1f s",i,p.vehicle,p.driver,(now-p.proveSince)/1000.0);
-					p.st = St::Started; p.watchAt = now; p.proving=false; p.sending=sendOut; p.sendSince=now;
+					p.st = St::Started; p.watchAt = now;
 					p.handoff={};p.handoffWait={};p.handoffPending=true;
 				}
 				return;
 			}
 			case St::Started: {
                 // Health has already confirmed this handoff failed. Leave the pair to Retirement.
-                if(!p.staged&&!p.proving&&p.verdict==spawnflow::Verdict::Broken&&p.uncontrolledFall)return;
+                if(!p.Staged()&&p.verdict==spawnflow::Verdict::Broken&&p.uncontrolledFall)return;
                 // (HR1, 2026-11-07: the per-model seat check moved to Health's tick, HealthJudge; it judged only started pairs, and pairs
                 // whose drivers never sit never start. Same test: both models loaded, aboard, sit state 3 within 10 s of play.)
                 // (Removed 2026-11-07, spawn flow v3: the post-load spot check moved placed vehicles a second time through mappedSpot + moveTo.
                 // Siting is the only writer of a birth position; solids in a field are F7 tile warnings while drawing, not spawn gates.)
-                // A staged pair whose chassis left the physics world never gets released and hangs frozen at its lane spot (2026-10-30
-                // 07:38 run: three pairs 340-460 m out, "chassis not in the physics world", frozen in the sky for good). After 30 s
-                // without a body, while the player has never seen that spot and cannot see it now, it goes back on the spare shelf
-                // and its route position is filled again later (when the player is near enough for physics).
-                {FvoTrafficRef bv{};
-                if(p.staged&&Info(p.vehicle,bv)&&bv.has3D&&!HasBody(p.vehicle,snap)){
-                    if(!p.noBodySince)p.noBodySince=now;
-                    else if(now-p.noBodySince>spawnflow::rules::noBodyMs&&!p.fault){p.fault="no_physics_body";p.faultConcealed=true;}  // a fact for Health
-                }else{p.noBodySince=0;if(p.fault&&!std::strcmp(p.fault,"no_physics_body"))p.fault=nullptr;}}
-                p.handoffEligible=p.staged||p.handoffPending||p.sending;
+                p.handoffEligible=p.handoffPending;
                 if(p.handoffPending)return;
-                // M1/F1/H1 (strip build 4, D-S2: retire and replace): after Handoff spawn never moves a car again. The fall guard's move home,
-                // its pilot restarts and its set-down are gone: a fall is Health's fact (fell_through_world), a pilot that let go is Health's
-                // (no pilot in the air -> driver_out), and Retirement replaces the pair once it is unseen. Kept: the in-place freeze of a car no
-                // pilot holds and the ground does not carry, so it hangs still instead of dropping in view until Retirement takes it (it never moves).
-                if(g_api->pilotHolds&&g_api->holdBirth&&now-p.fallCheckAt>=500&&!p.staged){
-                    p.fallCheckAt=now;
-                    FvoTrafficRef v{};
-                    if(Info(p.vehicle,v)&&v.has3D&&!engineport::Forward<&FvoTrafficApi::pilotHolds>(g_api,"pilotHolds","generator",0u,p.vehicle)&&KnownAirborne({v.x,v.y,v.z})){
-                        engineport::Forward<&FvoTrafficApi::holdBirth>(g_api,"holdBirth","generator",0u,p.vehicle);p.staged=true;SaveIds(i,p);p.frozenAt=now;
-                        Log("OBS system=traffic.cleanup vehicle=%08X event=held_until_retired slot=%d pos=%.0f,%.0f,%.0f reason=no_pilot_holds_it_in_the_air",p.vehicle,i,v.x,v.y,v.z);
-                    }
-                }
 				// Watch: the trip ended at its spot. After kIdleMs with no trip: a driver still aboard gets a new trip, one out of the
 				// vehicle is seated again first. kRestarts times.
 				if (now - p.watchAt < kWatchMs) return;
 				p.watchAt = now;
-				if (!Exists(p.vehicle) || !Exists(p.driver) || IsDead(p.driver)) { p.idleSince = 0; return; }
+				if (!Exists(p.vehicle)) { p.idleSince = 0; return; }
+				if (!Exists(p.driver)) { DropOccupant(i, p, "driver_gone"); return; }
+				if (IsDead(p.driver)) { p.idleSince = 0; return; }
 				if (engineport::Forward<&FvoTrafficApi::usesVehicle>(g_api,"usesVehicle","generator",0u,p.vehicle)) {
 					// Driving: a minute of it earns its restarts back.
 					p.idleSince = 0;
@@ -2539,10 +2279,14 @@ namespace generator
 				}
 				p.busySince = 0;
 				const bool aboard = Aboard(p.driver, p.vehicle);
-				// A driver aboard gets a new trip wherever the vehicle stopped (the journey goes on). M1: one who got out is no longer seated
-				// again here; that is Health's fact (driver_out) and Retirement replaces the pair once unseen.
-				// AP-1: a frozen (staged) pair waits for Retirement; a new trip on a car that cannot move pulled the driver away (FF100060).
-				if (!aboard || p.restarts >= kRestarts || p.staged) return;
+				// Out of the seat with no job. Out on the ground is the world's (Health); otherwise the car drives on and they are seated again.
+				if (!aboard) {
+					if (!g_api->pairHealth || engineport::Forward<&FvoTrafficApi::pairHealth>(g_api,"pairHealth","generator",0u,p.vehicle)!=int(trafficpair::PairHealth::Healthy)) { p.st=St::Created; p.at=now; p.tries=0; p.seatAt=0; }
+					return;
+				}
+				// A driver aboard gets a new trip wherever the vehicle stopped (the journey goes on).
+                const bool ours=p.verdict!=spawnflow::Verdict::Broken&&p.life!=spawnflow::Life::World;
+                if (p.fault || !trafficpair::MayRetryTrip(aboard,p.Staged(),false,ours,p.restarts,kRestarts)) return;
 				if (!p.idleSince) { p.idleSince = now; return; }
 				if (now - p.idleSince < kIdleMs) return;
 				p.idleSince = 0;
@@ -2570,6 +2314,11 @@ namespace generator
             g_initialMap=true;g_passRefused.clear();g_rushSettlingAt=0;
             g_initialRejected.clear();g_initialAttempt.clear();g_initialFails.clear();
             g_rosterRecoveryPending=true;
+            // The X panel is the user asking for the gaps to be filled: held places are given up; the records stay and are still taken back.
+            for(auto& r:g_deferredRegistry){
+                if(!r.released)Log("OBS system=traffic.saved vehicle=%08X driver=%08X event=hold_released reason=x_panel",r.row.vehicle,r.row.driver);
+                r.released=true;
+            }
             std::lock_guard lock(g_rushLock);
             g_rush={};g_rush.phase=int(spawnrule::Preparation::Filling);g_rush.total=int(g_pairs.size());g_rush.done=g_rush.total;
             g_rushMade=0;g_rushFill=true;g_coverPassDone=false;g_rush.active=1;
@@ -2650,13 +2399,93 @@ namespace generator
             return true;
         }
         void ClaimRecovered(int index,Pair pair,const FvoTrafficRef& v,ULONGLONG now,const char* source){
-            pair.base=v.baseId;pair.at=now;Measure(pair,pair.base);
+            pair.restorePending=true;pair.base=v.baseId;pair.at=now;Measure(pair,pair.base);
             g_pairs[index]=std::move(pair);
             auto& p=g_pairs[index];
-            if(p.staged&&g_api->holdBirth)engineport::Forward<&FvoTrafficApi::holdBirth>(g_api,"holdBirth","census",p.vehicle,p.vehicle);
+            if(p.Staged()&&g_api->holdBirth)engineport::Forward<&FvoTrafficApi::holdBirth>(g_api,"holdBirth","census",p.vehicle,p.vehicle);
             SaveIds(index,p);
             Log("OBS system=traffic.census vehicle=%08X driver=%08X event=fleet_recovered slot=%d reason=%s",
                 p.vehicle,p.driver,index,source);
+        }
+        // Saved-car log (2026-12-24, records only): every car in the saved list at load, then each change in what the
+        // game and FVO say about it for five minutes. Answers whether a saved car loads late, is missing, or is never taken back.
+        struct SavedSeen{unsigned vehicle=0,driver=0,base=0;int state=-1;};
+        std::vector<SavedSeen> g_savedSeen;
+        ULONGLONG g_savedSeenFrom=0,g_savedSeenAt=0;
+        void SavedSeenTick(ULONGLONG now){
+#ifndef FVO_RELEASE
+            if(g_savedSeen.empty()||now-g_savedSeenFrom>300000||now<g_savedSeenAt)return;
+            g_savedSeenAt=now+250;
+            for(auto& c:g_savedSeen){
+                FvoTrafficRef v{},d{};
+                const bool hv=Info(c.vehicle,v),hd=c.driver&&Info(c.driver,d);
+                const bool aboard=hv&&hd&&Aboard(c.driver,c.vehicle);
+                const bool tracked=PopulationTracks(c.vehicle,c.driver);
+                const bool deferred=std::any_of(g_deferredRegistry.begin(),g_deferredRegistry.end(),[&](const auto& r){return r.row.vehicle==c.vehicle;});
+                const int state=int(hv)|(int(hv&&v.usable)<<1)|(int(hv&&v.has3D)<<2)|(int(hd)<<3)|(int(hd&&d.has3D)<<4)|(int(aboard)<<5)|(int(tracked)<<6)|(int(deferred)<<7);
+                if(state==c.state)continue;
+                c.state=state;
+                Log("OBS system=traffic.saved vehicle=%08X driver=%08X event=state since_load_ms=%llu found=%d usable=%d model=%d driver_found=%d driver_model=%d aboard=%d tracked=%d waiting=%d base_saved=%08X base_now=%08X away_m=%.0f",
+                    c.vehicle,c.driver,now-g_savedSeenFrom,int(hv),int(hv&&v.usable),int(hv&&v.has3D),int(hd),int(hd&&d.has3D),int(aboard),int(tracked),int(deferred),
+                    c.base,hv?v.baseId:0u,hv?std::hypot(v.x-g_playerAt.x,v.y-g_playerAt.y):-1.0);
+            }
+#else
+            (void)now;
+#endif
+        }
+        std::wstring RowKey(int i){return g_pairs[i].storedKey.empty()?PairKey(i):g_pairs[i].storedKey;}
+        // Each owed record holds one place, so only the shortfall is ever created. A record's row is moved to the key of its place
+        // (or a retained key), so a later write for another pair never overwrites it.
+        // FVO was here (2026-12-24, the user: a flag that FVO was active in this save, so it never creates there again): the spot
+        // names the loaded save already had cars on (ini key `seeded`, or its saved pair rows in older saves) are never filled by
+        // creation; only a route the save never had gets new cars. g_ownBases: car models of the saved pairs, which prove a
+        // seated pair found without a record is one of FVO's.
+        std::set<std::string> g_seeded;std::set<unsigned> g_ownBases;std::wstring g_seededWritten;
+        void BarSpots(){
+            for(int i=0;i<int(g_pairs.size());++i){
+                const std::string name=i<int(g_names.size())?g_names[std::size_t(i)]:std::string();
+                auto& p=g_pairs[std::size_t(i)];
+                p.barred=!g_barred.empty()&&g_barred.count(name)!=0;
+                if(p.vehicle&&!name.empty()){g_seeded.insert(name);g_heldBy[p.vehicle]=name;}
+            }
+            std::wstring text;for(const auto& n:g_seeded)text+=(text.empty()?L"":L",")+Wide(n);
+            if(text!=g_seededWritten&&!text.empty()&&WriteRegistry(Wide(g_world).c_str(),L"seeded",text.c_str()))g_seededWritten=text;
+        }
+        void HoldOwed(){
+            BarSpots();
+            const int total=std::min(int(g_initialScene.size()),int(g_pairs.size()));
+            for(auto& p:g_pairs)p.owed=false;
+            std::vector<std::wstring> records,places;std::vector<bool> owed,free;
+            for(const auto& r:g_deferredRegistry){records.push_back(r.key);owed.push_back(!r.row.surplus&&!r.released);}
+            for(int i=0;i<total;++i){places.push_back(PairKey(i));free.push_back(!IsFactorySlot(i)&&RecoverySlot(g_pairs[i]));}
+            const auto slot=savedowed::AssignPlaces(records,owed,places,free);
+            std::set<std::wstring> used;
+            for(int i=0;i<int(g_pairs.size());++i)if(g_pairs[i].vehicle)used.insert(RowKey(i));
+            for(std::size_t r=0;r<g_deferredRegistry.size();++r){
+                auto& d=g_deferredRegistry[r];d.slot=slot[r];
+                if(d.slot>=0)g_pairs[d.slot].owed=true;
+                auto wanted=d.slot>=0?places[std::size_t(d.slot)]:d.key;
+                if(d.slot<0&&(used.count(wanted)||std::find(places.begin(),places.end(),wanted)!=places.end()))
+                    wanted=L"pair_retained."+std::to_wstring(d.row.vehicle);
+                if(wanted==d.key)continue;
+                if(!WriteRegistry(Wide(g_world).c_str(),wanted.c_str(),retiringrecord::FormatPair(d.row).c_str()))continue;
+                const bool shared=used.count(d.key)||std::any_of(g_deferredRegistry.begin(),g_deferredRegistry.end(),[&](const DeferredPair& o){return &o!=&d&&o.key==d.key;});
+                if(!shared)WriteRegistry(Wide(g_world).c_str(),d.key.c_str(),nullptr);
+                d.key=wanted;
+            }
+        }
+        // Where each saved vehicle last was: the only thing that can later prove one gone.
+        void SavedPlacesTick(ULONGLONG now){
+            if(now<g_savedAtAt)return;g_savedAtAt=now+5000;
+            savedowed::Places keep;
+            const auto last=[&](unsigned id){const auto it=g_savedAt.find(id);if(it!=g_savedAt.end())keep[id]=it->second;};
+            for(const auto& p:g_pairs)if(p.vehicle&&!p.adopted){
+                FvoTrafficRef v{};if(Info(p.vehicle,v))keep[p.vehicle]={v.x,v.y};else last(p.vehicle);
+            }
+            for(const auto& r:g_deferredRegistry)last(r.row.vehicle);
+            g_savedAt=std::move(keep);
+            const auto text=savedowed::FormatPlaces(g_savedAt);
+            if(text!=g_savedAtWritten&&WriteRegistry(Wide(g_world).c_str(),L"saved_at",text.empty()?nullptr:text.c_str()))g_savedAtWritten=text;
         }
         void RecoverRegistry(){
             g_deferredRegistry.clear();g_registryRecoveryCursor=0;g_registryRecoveryAt=0;g_linkedRecoveryAt=0;
@@ -2689,6 +2518,24 @@ namespace generator
                 if(!ambiguousFactory.count(id)&&!ambiguousPublic.count(id)&&publicRow!=publicRows.end()&&SameFactoryPair(privateRow,publicRow->second))
                     g_factoryPublicRecovery.emplace(id,publicRow->second);
             }
+            g_savedSeen.clear();g_savedSeenFrom=GetTickCount64();g_savedSeenAt=0;
+            for(const wchar_t* item=section.data();*item;item+=wcslen(item)+1){
+                if(wcsncmp(item,L"pair_",5)&&wcsncmp(item,L"spot",4))continue;
+                const auto value=wcschr(item,L'=');if(!value)continue;
+                const auto saved=retiringrecord::ParsePair(value+1);
+                if(saved.vehicle&&g_savedSeen.size()<256)g_savedSeen.push_back({saved.vehicle,saved.driver,saved.base,-1});
+            }
+            g_barred.clear();g_heldBy.clear();g_ownBases.clear();g_seededWritten.clear();
+            for(const auto& c:g_savedSeen)if(c.base)g_ownBases.insert(c.base);
+            {std::vector<wchar_t> names(65536);GetPrivateProfileStringW(Wide(g_world).c_str(),L"seeded",L"",names.data(),DWORD(names.size()),Ini().c_str());
+                std::string one;for(const wchar_t* c=names.data();;++c){if(*c&&*c!=L','){one+=char(*c);continue;}if(!one.empty())g_barred.insert(one);one.clear();if(!*c)break;}}
+            // A save from before this key: any saved car means FVO was here, on every route it now has spots for.
+            if(g_barred.empty()&&!g_savedSeen.empty())for(const auto& n:g_names)if(!n.empty())g_barred.insert(n);
+            g_seeded=g_barred;BarSpots();
+            Log("OBS system=traffic.saved vehicle=00000000 event=fvo_was_here barred_spots=%zu saved_cars=%zu car_models=%zu",g_barred.size(),g_savedSeen.size(),g_ownBases.size());
+            Log("OBS system=traffic.saved vehicle=00000000 event=list_read cars=%zu",g_savedSeen.size());
+            {std::vector<wchar_t> at(65536);GetPrivateProfileStringW(Wide(g_world).c_str(),L"saved_at",L"",at.data(),DWORD(at.size()),Ini().c_str());
+                g_savedAt=savedowed::ParsePlaces(at.data());g_savedAtWritten=at.data();g_savedAtAt=now+5000;}
             LoadRetiringSaved();
             const auto retiring=[&](const FvoTrafficRef& v){
                 return std::any_of(g_retiringSaved.begin(),g_retiringSaved.end(),[&](const auto& entry){
@@ -2714,11 +2561,10 @@ namespace generator
                 if(p.vehicle&&RecoveredFactoryOnRoad({p.vehicle,p.driver,p.base}))p.factory=FactoryPhase::Road;
                 else if(p.vehicle&&FactoryStock(p.vehicle))p={};
                 FvoTrafficRef v{},d{};
-                if(p.vehicle&&!Info(p.vehicle,v)){p={};p.st=St::Empty;p.at=now+kSavedSlotGraceMs;}
+                if(p.vehicle&&!Info(p.vehicle,v)){p={};p.st=St::Empty;}  // not built yet: the row loop below keeps it
                 if(p.vehicle&&(v.isActor||!retiringrecord::RecoveryBaseMatches(p.base,v.baseId,kRev8)||vehicles.count(p.vehicle)||retiring(v)))p={};
-                if(p.vehicle&&p.driver&&!Info(p.driver,d)){p={};p.st=St::Empty;p.at=now+kSavedSlotGraceMs;}
-                if(p.vehicle&&(!p.driver||!d.isActor||drivers.count(p.driver))){p.driver=0;p.st=St::Failed;}
-                if(p.vehicle){Measure(p,v.baseId);vehicles.insert(p.vehicle);if(p.driver)drivers.insert(p.driver);if(p.staged&&g_api->holdBirth)engineport::Forward<&FvoTrafficApi::holdBirth>(g_api,"holdBirth","generator",0u,p.vehicle);}
+                if(p.vehicle&&p.driver&&((Info(p.driver,d)&&!d.isActor)||drivers.count(p.driver)))p.driver=0;  // not ours any more: the car is
+                if(p.vehicle){Measure(p,v.baseId);vehicles.insert(p.vehicle);if(p.driver)drivers.insert(p.driver);if(p.Staged()&&g_api->holdBirth)engineport::Forward<&FvoTrafficApi::holdBirth>(g_api,"holdBirth","generator",0u,p.vehicle);}
             }
             for(const wchar_t* row=section.data();*row;row+=wcslen(row)+1){
                 if(wcsncmp(row,L"pair_",5)&&wcsncmp(row,L"spot",4))continue;
@@ -2727,23 +2573,28 @@ namespace generator
                 const bool publicFactory=RecoveredFactoryOnRoad(saved);
                 if(!saved.vehicle||(!publicFactory&&FactoryStock(saved.vehicle))||vehicles.count(saved.vehicle)||(saved.driver&&drivers.count(saved.driver)))continue;
                 Pair p;
-                p.vehicle=saved.vehicle;p.driver=saved.driver;p.base=saved.base;p.staged=saved.staged;
+                p.vehicle=saved.vehicle;p.driver=saved.driver;p.base=saved.base;MovePlace(-1,p,saved.staged?spawnflow::PlaceEvent::RestoredStaged:spawnflow::PlaceEvent::RestoredFree);
                 if(publicFactory)p.factory=FactoryPhase::Road;
                 FvoTrafficRef v{},d{};
                 const bool haveVehicle=Info(p.vehicle,v);
                 const bool haveDriver=p.driver&&Info(p.driver,d);
                 if(haveVehicle&&(!v.usable||v.isActor||!retiringrecord::RecoveryBaseMatches(p.base,v.baseId,kRev8)||retiring(v)))continue;
-                if(!haveVehicle||(!haveDriver&&p.driver&&!saved.surplus)){
-                    if(g_deferredRegistry.size()<1024)g_deferredRegistry.push_back({std::wstring(row,eq),saved});
+                const bool linked=haveDriver&&d.usable&&d.isActor&&!d.dead&&Aboard(p.driver,p.vehicle);
+                if(!haveVehicle){
+                    // Not built yet: wait for it (RecoverDeferredRegistry decides).
+                    const bool listed=std::any_of(g_deferredRegistry.begin(),g_deferredRegistry.end(),[&](const DeferredPair& o){return o.row.vehicle==saved.vehicle;});
+                    if(!listed&&g_deferredRegistry.size()<1024){g_deferredRegistry.push_back({std::wstring(row,eq),saved});
+                        Log("OBS system=traffic.saved vehicle=%08X driver=%08X event=owed found=0 driver_found=%d place_known=%d",saved.vehicle,saved.driver,int(haveDriver),int(g_savedAt.count(saved.vehicle)));}
                     continue;
                 }
-                if(!haveDriver||!d.usable||!d.isActor||d.dead||!Aboard(p.driver,p.vehicle)){
-                    if(!saved.surplus||!p.base)continue;
-                    p.driver=0;  // an unlinked actor may belong to the world now
+                // The car comes back now. An unlinked actor may belong to the world; one not built yet is waited for on the car.
+                if(!linked&&haveDriver){
+                    if(!p.base)continue;
+                    p.driver=0;
                 }
                 auto target=saved.surplus?g_pairs.end():
                     std::find_if(g_pairs.begin(),g_pairs.end(),[&](const Pair& q){
-                        return !IsFactorySlot(int(&q-g_pairs.data()))&&RecoverySlot(q)&&now>=q.at;});
+                        return !IsFactorySlot(int(&q-g_pairs.data()))&&RecoverySlot(q);});
                 if(target==g_pairs.end()){
                     if(g_pairs.size()>=1024)break; // bound legacy-cache recovery, not physical admission
                     p.storedKey.assign(row,eq);p.retired=true;
@@ -2768,35 +2619,65 @@ namespace generator
                 const auto forget=[&]{g_deferredRegistry.erase(g_deferredRegistry.begin()+index);};
                 if(PopulationTracks(row.vehicle,row.driver)||Retiring(row.vehicle)||Retiring(row.driver)||
                     (g_api->playerTook&&g_api->playerTook(row.vehicle))||
-                    std::any_of(g_spares.begin(),g_spares.end(),[&](const Spare& s){return s.vehicle==row.vehicle||s.driver==row.driver;})||
+                    std::any_of(g_spares.begin(),g_spares.end(),[&](const Spare& s){return s.vehicle==row.vehicle||(row.driver&&s.driver==row.driver);})||
                     std::any_of(g_retiringSaved.begin(),g_retiringSaved.end(),[&](const auto& r){return r.vehicle==row.vehicle;})){
                     forget();continue;
                 }
                 FvoTrafficRef v{},d{};
-                if(!Info(row.vehicle,v)){++g_registryRecoveryCursor;continue;}
-                if(v.isActor||!retiringrecord::RecoveryBaseMatches(row.base,v.baseId,kRev8)){forget();continue;}
-                const bool linked=row.driver&&Info(row.driver,d)&&d.usable&&d.isActor&&!d.dead&&Aboard(row.driver,row.vehicle);
-                if(!v.usable||(!linked&&!(row.surplus&&row.base))){++g_registryRecoveryCursor;continue;}
-                if(g_api->usesVehicle&&g_api->usesVehicle(row.vehicle)){++g_registryRecoveryCursor;continue;}
-                const auto end=g_pairs.begin()+std::min(g_pairs.size(),g_initialScene.size());
-                auto slot=end;
-                if(!row.surplus){
-                    for(auto it=g_pairs.begin();it!=end;++it)if(RecoverySlot(*it)&&PairKey(int(it-g_pairs.begin()))==candidate.key){slot=it;break;}
-                    if(slot==end)slot=std::find_if(g_pairs.begin(),end,[&](const Pair& p){return RecoverySlot(p)&&now>=p.at;});
-                    if(slot==end){++g_registryRecoveryCursor;continue;}
+                savedowed::Facts facts;
+                facts.vehicle=Info(row.vehicle,v);
+                facts.driver=row.driver&&Info(row.driver,d);
+                auto& record=g_deferredRegistry[index];
+                {const auto dt=record.checkedAt?now-record.checkedAt:0;record.checkedAt=now;
+                    double away=std::numeric_limits<double>::infinity();
+                    if(facts.vehicle)away=std::hypot(v.x-g_playerAt.x,v.y-g_playerAt.y);
+                    else if(const auto at=g_savedAt.find(row.vehicle);at!=g_savedAt.end())away=std::hypot(at->second.first-g_playerAt.x,at->second.second-g_playerAt.y);
+                    const bool play=g_api->presentation&&engineport::Forward<&FvoTrafficApi::presentation>(g_api,"presentation","generator",0u)==1&&(!g_playClock||PlayTime());
+                    facts.proven=savedowed::NearProof(play,away,dt,record.nearMs);}
+                facts.vehicleUsable=v.usable!=0;facts.vehicleActor=v.isActor!=0;
+                facts.baseOk=facts.vehicle&&retiringrecord::RecoveryBaseMatches(row.base,v.baseId,kRev8);
+                facts.busy=facts.vehicle&&g_api->usesVehicle&&g_api->usesVehicle(row.vehicle);
+                facts.driverUsable=d.usable!=0;facts.driverActor=d.isActor!=0;facts.driverDead=d.dead!=0;
+                facts.aboard=facts.vehicle&&facts.driver&&Aboard(row.driver,row.vehicle);
+                facts.surplus=row.surplus&&row.base;
+                const auto find=savedowed::Decide(facts);
+                if(find==savedowed::Find::Wait){++g_registryRecoveryCursor;continue;}
+                if(find==savedowed::Find::Forget){
+                    Log("OBS system=traffic.saved vehicle=%08X driver=%08X event=record_dropped found=%d usable=%d base_ok=%d driver_dead=%d stood_where_saved=%d",
+                        row.vehicle,row.driver,int(facts.vehicle),int(facts.vehicleUsable),int(facts.baseOk),int(facts.driverDead),int(facts.proven));
+                    bool keyInUse=false;
+                    for(int i=0;i<int(g_pairs.size());++i)if(g_pairs[i].vehicle&&RowKey(i)==candidate.key)keyInUse=true;
+                    if(!keyInUse)WriteRegistry(Wide(g_world).c_str(),candidate.key.c_str(),nullptr);
+                    forget();continue;
                 }
-                Pair pair;pair.vehicle=row.vehicle;pair.driver=linked?row.driver:0;pair.staged=row.staged;
+                Pair pair;pair.vehicle=row.vehicle;pair.driver=find==savedowed::Find::Take?row.driver:0;
+                MovePlace(-1,pair,row.staged?spawnflow::PlaceEvent::RestoredStaged:spawnflow::PlaceEvent::RestoredFree);
                 if(RecoveredFactoryOnRoad(row))pair.factory=FactoryPhase::Road;
-                int target=int(slot-g_pairs.begin());
-                if(row.surplus){
-                    if(g_pairs.size()>=1024){++g_registryRecoveryCursor;continue;}
+                const int total=std::min(int(g_initialScene.size()),int(g_pairs.size()));
+                const auto open=[&](int i){return i>=0&&i<total&&!IsFactorySlot(i)&&RecoverySlot(g_pairs[i]);};
+                int target=-1;
+                if(!row.surplus){
+                    if(open(candidate.slot))target=candidate.slot;
+                    for(int i=0;target<0&&i<total;++i)if(open(i)&&!g_pairs[i].owed)target=i;
+                }
+                if(target<0){
+                    // More saved than wanted (or an already surplus row): FVO's own by its record; Retirement removes it unseen.
+                    if(!total||g_pairs.size()>=1024){++g_registryRecoveryCursor;continue;}
                     target=int(g_pairs.size());pair.retired=true;pair.storedKey=candidate.key;
                     const auto name=candidate.key.starts_with(L"pair_")?candidate.key.substr(5):L"retained."+std::to_wstring(row.vehicle);
                     g_pairs.push_back({});g_spots.push_back({v.x,v.y,v.z,0});g_reuse.push_back(0);g_names.emplace_back(name.begin(),name.end());
+                }else if(candidate.key!=PairKey(target)){
+                    bool keyInUse=false;
+                    for(int i=0;i<int(g_pairs.size());++i)if(g_pairs[i].vehicle&&RowKey(i)==candidate.key)keyInUse=true;
+                    if(!keyInUse)WriteRegistry(Wide(g_world).c_str(),candidate.key.c_str(),nullptr);
                 }
+                pair.st=St::Created;
+                Log("OBS system=traffic.saved vehicle=%08X driver=%08X event=taken_back slot=%d surplus=%d with_driver=%d aboard=%d released=%d",
+                    row.vehicle,row.driver,target,int(pair.retired),int(pair.driver!=0),int(facts.aboard),int(candidate.released));
                 ClaimRecovered(target,std::move(pair),v,now,"late_saved_registry");
                 forget();
             }
+            HoldOwed();
         }
 
         // Census: a linked actor alone is not evidence that a pair belongs to FVO. The same
@@ -2804,8 +2685,10 @@ namespace generator
         void RecoverJourneyPairs(ULONGLONG now){
             if(!g_savedFleetJourney||!g_api->linkedPairs)return;
             const auto end=g_pairs.begin()+std::min(g_pairs.size(),g_initialScene.size());
-            const auto free=[&](const Pair& p){return RecoverySlot(p)&&now>=p.at;};
-            if(std::none_of(g_pairs.begin(),end,free))return;
+            const auto free=[&](const Pair& p){return !p.owed&&RecoverySlot(p)&&now>=p.at;};
+            // A car that is really there outranks a place held for one that has not turned up.
+            const auto room=[&](const Pair& p){return RecoverySlot(p)&&now>=p.at;};
+            if(std::none_of(g_pairs.begin(),end,room))return;
             LoadSpares();LoadRetiringSaved();
             std::set<unsigned> claimed;
             for(const auto& p:g_pairs){if(p.vehicle)claimed.insert(p.vehicle);if(p.driver)claimed.insert(p.driver);}
@@ -2819,19 +2702,24 @@ namespace generator
                 if(!vehicle||!driver||vehicle==driver||claimed.count(vehicle)||claimed.count(driver)||Retiring(vehicle)||Retiring(driver))continue;
                 FvoTrafficRef v{},d{};
                 if(!Info(vehicle,v)||!v.usable||v.isActor||!Info(driver,d)||!d.usable||!d.isActor||d.dead||!Aboard(driver,vehicle))continue;
-                if(!g_savedFleetJourney(vehicle,v.baseId,g_world.c_str())){++unmatched;continue;}
-                const auto slot=std::find_if(g_pairs.begin(),end,free);
+                if(!g_savedFleetJourney(vehicle,v.baseId,g_world.c_str())&&!g_ownBases.count(v.baseId)){++unmatched;
+                    if(g_rosterRecoveryPending)Log("OBS system=traffic.saved vehicle=%08X driver=%08X event=seated_unmatched base=%08X model=%d away_m=%.0f",vehicle,driver,v.baseId,int(v.has3D),std::hypot(v.x-g_playerAt.x,v.y-g_playerAt.y));
+                    continue;}
+                auto slot=std::find_if(g_pairs.begin(),end,free);
+                if(slot==end)slot=std::find_if(g_pairs.begin(),end,room);
                 if(slot==end){++deferred;continue;}
                 const int index=int(slot-g_pairs.begin());
                 Pair pair;pair.vehicle=vehicle;pair.driver=driver;
-                ClaimRecovered(index,std::move(pair),v,now,"same_save_journey_and_live_link");
+                ClaimRecovered(index,std::move(pair),v,now,g_ownBases.count(v.baseId)?"seated_in_a_saved_car_model":"same_save_journey_and_live_link");
                 claimed.insert(vehicle);claimed.insert(driver);++recovered;
             }
             if(recovered||g_rosterRecoveryPending)Log("OBS system=traffic.census vehicle=00000000 event=fleet_recovery recovered=%d unverified_left_alone=%d deferred_no_slot=%d",recovered,unmatched,deferred);
         }
         void RecoverSavedFleet(ULONGLONG now,int presentation){
+            SavedSeenTick(now);
             if(!presentation||g_initialClockPending)return;
             LoadSpares();LoadRetiringSaved();
+            HoldOwed();
             RecoverDeferredRegistry(now);
             const bool covered=spawnrule::Open(presentation,g_rushFill&&(presentation!=2||XPanelCovered()));
             if(g_initialScene.empty()||(!covered&&presentation!=1)||(!g_rosterRecoveryPending&&now<g_linkedRecoveryAt))return;
@@ -2893,8 +2781,8 @@ namespace generator
     void SetFlowPose(FlowPose pose){g_flowPose=pose;}
     void SetCensusPublisher(FvoTrafficCensusPublishV1 publish,FvoTrafficCensusForgetV1 forget){g_censusPublish=publish;g_censusForget=forget;}
     void SetBirthListener(FvoTrafficBirthFnV1 listener){g_birthListener=listener;}
-    void SetHandoffListeners(handoff::ReadFacts facts,handoff::Release release,handoff::RetireShow retire){
-        g_handoffFacts=release?facts:nullptr;g_handoffRelease=g_handoffFacts?release:nullptr;g_retireShowV2=retire;
+    void SetHandoffListeners(handoff::ReadFacts facts,handoff::Release release,handoff::RetireShow retire,handoff::ReadHold readHold){
+        g_readHold=readHold;g_handoffFacts=release?facts:nullptr;g_handoffRelease=g_handoffFacts?release:nullptr;g_retireShowV2=retire;
     }
     // Required with the fleet exports (every core that has those has these): without them Tick creates no traffic.
     void SetAdoptionSite(AdoptionSite site){g_adoptionSite=site;}
@@ -2957,7 +2845,9 @@ namespace generator
     void SetHealthSources(int (*sample)(unsigned,FvoPairHealthSampleV1*),void (*spot)(unsigned)){g_healthSample=sample;g_spotRequest=spot;}  // CH-1/CH-4, optional
     void SetPlayClock(unsigned (*fn)()){g_playClock=fn;Log("OBS system=traffic.window vehicle=00000000 event=play_clock_source available=%d reason=%s",int(fn!=nullptr),fn?"core_FVO_PlayClockV1":"older_core_presentation");}
     void SetBirthRefusal(FvoBirthRefusalFnV1 refusal){g_birthRefusal=refusal;}
-    void SetFarDispatch(int (*fn)(unsigned vehicle, unsigned driver, double x, double y, double z)){g_farDispatch=fn;}
+    void SetBirthHidden(int (*fn)(unsigned base, double x, double y, double z)){g_birthHidden=fn;}
+    void SetBirthInSpotCell(bool yes){g_birthInSpotCell=yes;}
+    bool HeldForPlacement(unsigned vehicle){return vehicle&&g_readHold&&g_readHold(vehicle)==1;}
     void SetPhysicalFleet(FvoFleetRailAssignV1Fn assign,FvoFleetRailReleaseV1Fn release,
                           FvoFleetRailStateV1Fn state,FleetPath path){
         const bool ready=assign&&release&&state&&path;
@@ -2967,15 +2857,8 @@ namespace generator
         g_fleetPath=ready?path:nullptr;
     }
     bool PhysicalFleetActive(){return g_fleetAssign!=nullptr;}
-    void SetCameraAhead(int (*fn)(double,double,double,double,double*)){g_cameraAhead=fn;}  // CP-1, logged when the switch is read
-    void SetCameraEnvelopeAhead(int (*fn)(double,double,double,double,double)){g_cameraEnvelopeAhead=fn;}
-    void SetCameraEvidence(cameravisibility::Reader reader,cameravisibility::ForecastReader forecast){
-        g_cameraEvidence=reader;g_lookForecast=forecast;
-    }
-    void SetRemovalPrediction(bool on){
-        Log("OBS system=traffic.retirement vehicle=00000000 event=removal_rule prediction=%d core_export=%d reason=%s",int(on),int(g_cameraAhead!=nullptr),
-            !on?"settings_traffic_removeByCameraPrediction_0":g_cameraAhead?"settings_traffic_removeByCameraPrediction_1":"older_core_no_FVO_CameraAheadV1_far_and_out_of_sight_only");
-        g_predictOn=on;}
+    void SetLodWindow(double (*read)(unsigned*)){g_lodWindow=read;}
+    void SetDriverSeen(int (*fn)(unsigned)){g_driverSeen=fn;Log("OBS system=traffic.simple step=retire event=rule driver_seen_export=%d reason=%s",int(fn!=nullptr),fn?"engine_visibility_mask":"older_core_rays_only");}
     void SetRelocation(FvoRelocationStatusFn fn){g_relocation=fn;}
     void SetSpotTest(int (*fn)(unsigned)){g_spotTest=fn;}  // logged on the first Health judgement (the log is not attached yet here)
     bool HealthModel(unsigned model,FvoTrafficHealthModelV1& out){
@@ -2998,14 +2881,12 @@ namespace generator
             std::snprintf(out.stageName,sizeof out.stageName,"%s",spawnhealth::Name(spawnhealth::Stage(s)));return true;}
         return false;}
     void SetInitialScene(const FvoPoolSpot* spots,int count){
-        g_initialRoads.clear();
-        g_initialScene.clear();if(spots&&count>0)g_initialScene.assign(spots,spots+std::min(count,kMaxSpots));g_initialRejected.clear();
+        g_slotPose.clear();g_slotPoseOk.clear();g_initialScene.clear();if(spots&&count>0)g_initialScene.assign(spots,spots+std::min(count,kMaxSpots));g_initialRejected.clear();
         g_initialAlternatives.clear();g_initialAttempt.clear();g_initialFails.clear();g_initialCursor=0;g_modelUnavailable.clear();g_fitRejected.clear();g_clearanceWaiting.clear();
     }
-    void SetInitialRoads(const std::vector<bool>& roads){g_initialRoads=roads;}
     void SetInitialAlternatives(int slot,const FvoPoolSpot* spots,int count){if(slot>=0&&slot<int(g_initialScene.size())&&spots&&count>0)g_initialAlternatives[slot].assign(spots,spots+std::min(count,16));}
     void WaitForInitialClock(bool pending){g_initialClockPending=pending;}
-    bool InitialVehicle(int spot){return spot>=0&&spot<int(g_pairs.size())&&(g_pairs[spot].staged||g_pairs[spot].adopted);}
+    bool InitialVehicle(int spot){return spot>=0&&spot<int(g_pairs.size())&&(g_pairs[spot].Staged()||g_pairs[spot].adopted);}
     bool AdoptedVehicle(unsigned vehicle){
         return std::any_of(g_pairs.begin(),g_pairs.end(),[vehicle](const Pair& p){return p.vehicle==vehicle&&p.adopted;});
     }
@@ -3037,7 +2918,7 @@ namespace generator
         // fills their positions under this same cover, and the handoff keeps a new vehicle frozen until its driver really sits.
         int replaced=0;
         for(int i=0;i<total;++i){auto& p=g_pairs[std::size_t(i)];
-            if(p.vehicle&&g_fleetState&&g_fleetState(p.vehicle)>=2)continue;
+            if(p.driverPending||(p.vehicle&&g_fleetState&&g_fleetState(p.vehicle)>=2))continue;
             if(HealthJudge(i,p,snap,now,true))continue;
             if(RetireTick(i,p,now))++replaced;
         }
@@ -3056,97 +2937,60 @@ namespace generator
             if(release(*it,true)){
                 Log("OBS system=traffic.handoff vehicle=%08X event=released reason=taken_by_the_player",*it);it=g_takenRelease.erase(it);}
             else ++it;}
+        // C5 (2026-12-19): a pair another owner claimed (Life World: foreign job, dead driver) while its birth hold still stands.
+        // The hold is released to that owner (its pilot moves it from where it is; simple traffic: every car is born at its own spot).
+        // The player's takeovers are KO-2a's (above).
+        for(int i=0;i<int(g_pairs.size());++i){
+            auto& p=g_pairs[std::size_t(i)];
+            if(p.life!=spawnflow::Life::World||!p.vehicle||p.retired||p.fallRetirementPending||PlayerTook(p)||!HeldForPlacement(p.vehicle))continue;
+            if(release(p.vehicle,false)){
+                MovePlace(i,p,spawnflow::PlaceEvent::Released);p.fault=nullptr;SaveIds(i,p);
+                Log("OBS system=traffic.handoff vehicle=%08X event=released slot=%d reason=claimed_by_world_owner why=%s",p.vehicle,i,p.lifeWhy?p.lifeWhy:"");
+            }else if(!p.worldReleaseLogged){p.worldReleaseLogged=true;
+                Log("OBS system=traffic.handoff vehicle=%08X event=wait slot=%d reason=claimed_by_world_owner_release_not_ready",p.vehicle,i);}
+        }
+        // Rail-first: a new car is held only until the rail has its path. No driver is needed to let it go.
+        for(int i=0;i<int(g_pairs.size());++i){
+            auto& p=g_pairs[std::size_t(i)];
+            if(!p.Staged()||!p.vehicle||p.retired||!p.railAt||p.fallRetirementPending||p.verdict==spawnflow::Verdict::Broken||
+                p.life==spawnflow::Life::World||PlayerTook(p))continue;
+            p.releaseAttempted=true;
+            if(!release(p.vehicle,false)){
+                if(now-p.handoffLogAt>=5000){p.handoffLogAt=now;
+                    Log("OBS system=traffic.handoff vehicle=%08X event=wait slot=%d reason=core_release_not_ready occupant=%08X",p.vehicle,i,p.driver);}
+                continue;
+            }
+            MovePlace(i,p,spawnflow::PlaceEvent::Released);p.fault=nullptr;SaveIds(i,p);
+            FvoTrafficRef v{};
+            if(p.bornAt&&!p.releaseJudged&&Info(p.vehicle,v)){p.releaseJudged=true;p.relX=v.x;p.relY=v.y;Evidence(i,p,spawnhealth::Stage::Release,true,"released");}
+            Log("OBS system=traffic.handoff vehicle=%08X event=released slot=%d reason=rail_has_path ms=%llu occupant=%08X",p.vehicle,i,p.bornAt?now-p.bornAt:0ull,p.driver);
+        }
         constexpr unsigned kReadyLimit=8;
         unsigned serviced=0;
         for(std::size_t scanned=0;scanned<g_pairs.size()&&serviced<kReadyLimit;++scanned){
             const int i=int(g_handoffCursor++%g_pairs.size());
             auto& p=g_pairs[i];
-            if(!p.handoffEligible||p.life==spawnflow::Life::World||p.fallRetirementPending||p.verdict==spawnflow::Verdict::Broken||
+            if(!p.handoffEligible||!p.handoffPending||p.life==spawnflow::Life::World||p.fallRetirementPending||p.verdict==spawnflow::Verdict::Broken||
                 PlayerTook(p))continue;
-            if(g_handoffFacts&&!HasBody(p.vehicle,snap))continue;
+            if(!HasBody(p.vehicle,snap))continue;
             ++serviced;
-            // Confirmed handoff: released only when its physics body exists, its driver sits in it and its pilot holds it.
-            FvoTrafficRef hv{};
-            const bool localRoad=p.bornAt&&i<int(g_initialRoads.size())&&g_initialRoads[i];
-            const bool handoffReady=[&]{
-                FvoTrafficRef driver{};
-                if(!Info(p.vehicle,hv)||!hv.has3D||!HasBody(p.vehicle,snap)||!Aboard(p.driver,p.vehicle))return false;
-                // Far-dispatched pairs were already proven seated with 3D inside the attached grid before DispatchFar;
-                // beyond ~240 m Starfield unloads the NPC driver's 3D (sitState -> 0) while keeping Aboard + Full-LOD vehicle.
-                if(p.farDispatched)return true;
-                return trafficpair::Sitting(engineport::Forward<&FvoTrafficApi::sitState>(g_api,"sitState","generator",0u,p.driver))&&
-                    (!localRoad||(Info(p.driver,driver)&&driver.usable&&driver.has3D&&!driver.dead));
-            }();
-            // Covered near-stage -> far-slot dispatch (2026-11-23): once built & seated inside the attached cell grid,
-            // grant Full LOD and move Havok body + ref + 3D + seated driver atomically to the far route slot.
-            if(p.hasFarTarget&&!p.farDispatched&&handoffReady&&g_farDispatch){
-                if(g_farDispatch(p.vehicle,p.driver,p.farTarget.x,p.farTarget.y,p.farTarget.z)){
-                    p.farDispatched=true;p.hasFarTarget=false;p.birth=p.farTarget;
-                    Log("OBS system=traffic.dispatch vehicle=%08X driver=%08X slot=%d to=%.1f,%.1f,%.1f",
-                        p.vehicle,p.driver,i,p.farTarget.x,p.farTarget.y,p.farTarget.z);
-                }
-                continue;  // let the async Refile land before releasing birth hold
-            }
-            const bool roadPose=!localRoad||p.farDispatched||
-                (std::isfinite(hv.x)&&std::isfinite(hv.y)&&std::isfinite(hv.z)&&std::hypot(hv.x-p.birth.x,hv.y-p.birth.y)<1.5&&hv.z-p.birth.z<1.5&&p.birth.z-hv.z<4.0);  // settling onto the road under the birth height (hull-bottom offset, 2026-11-04: -1.6 m) is on the road; deeper is a fall
-            // Load cleanup (2026-11-04): a deferral is decided after 10 s instead of holding the pair forever. Settled at its spot
-            // up to 8 m under the route = on the real road under an authored height that is off (spot 38: route 4.2 m over it):
-            // released. Anything else fell or was misplaced: deleted while out of sight, the position freed.
-            bool settledUnderRoute=false;
-            if(p.staged&&handoffReady&&!roadPose){
-                if(!p.handoffDeferSince)p.handoffDeferSince=now;
-                else if(now-p.handoffDeferSince>=10000){
-                    const bool atSpot=std::isfinite(hv.x)&&std::hypot(hv.x-p.birth.x,hv.y-p.birth.y)<1.5;
-                    if(atSpot&&p.birth.z-hv.z>=0&&p.birth.z-hv.z<8.0){settledUnderRoute=true;
-                        if(now-p.handoffLogAt>=5000){p.handoffLogAt=now;  // once per 5 s, not every frame (5,837 lines in one run)
-                            Log("OBS system=traffic.cleanup vehicle=%08X event=released slot=%d reason=settled_under_route drop=%.2f",p.vehicle,i,p.birth.z-hv.z);}}
-                    else if(!p.fault){  // a fact for Health: it judges, Retirement removes under cover
-                        Log("OBS system=traffic.cleanup vehicle=%08X event=fault slot=%d reason=%s requested=%.2f,%.2f,%.2f observed=%.2f,%.2f,%.2f",p.vehicle,i,atSpot?"fell_through_road":"moved_off_spot",p.birth.x,p.birth.y,p.birth.z,hv.x,hv.y,hv.z);
-                        p.fault=atSpot?"fell_through_road":"moved_off_spot";p.faultConcealed=true;
-                    }
-                }
-            }else p.handoffDeferSince=0;
-            if(p.staged&&handoffReady&&!roadPose&&!settledUnderRoute&&now-p.handoffLogAt>=2000&&(p.handoffLogAt=now,true))Log("OBS system=traffic.placement vehicle=%08X event=road_handoff_deferred slot=%d requested=%.3f,%.3f,%.3f observed=%.3f,%.3f,%.3f",p.vehicle,i,p.birth.x,p.birth.y,p.birth.z,hv.x,hv.y,hv.z);
-            bool authorized=handoffReady;
-            if(g_handoffFacts&&(p.staged||p.handoffPending)){
-                handoff::Facts facts{};
-                if(handoffReady)g_handoffFacts(p.vehicle,p.driver,&facts);
-                const auto previous=p.handoff.phase;
-                const auto phase=p.handoff.Observe(handoffReady,facts.package,facts.bound,p.staged,facts.sampled,facts.recentStep,facts.step);
-                if(previous!=phase)Log("OBS system=traffic.handoff vehicle=%08X driver=%08X event=phase slot=%d from=%d to=%d step=%llu",
-                    p.vehicle,p.driver,i,int(previous),int(phase),static_cast<unsigned long long>(facts.step));
-                if(phase==handoff::Phase::Driving){
-                    p.handoffPending=false;
-                    SetLife(i,p,spawnflow::Life::Driving,"fresh_physics_after_handoff");
-                    Log("OBS system=traffic.handoff vehicle=%08X driver=%08X event=driving slot=%d physics_step=%llu",
-                        p.vehicle,p.driver,i,static_cast<unsigned long long>(facts.step));
-                }
-                authorized=phase==handoff::Phase::Release;
-                if(authorized)p.handoff.beforeRelease=facts.step;
-            }
-            const bool canRelease=p.staged&&authorized&&(roadPose||settledUnderRoute)&&(g_handoffRelease||g_api->releaseBirth);
-            if(canRelease)p.releaseAttempted=true;
-            if(canRelease&&release(p.vehicle,false)){
-                p.staged=false;p.fault=nullptr;SaveIds(i,p);
-                // Step 8, Handoff: released; the driving pipeline owns its motion from here (today's start path is the adapter until the
-                // Goal Door exists). Spawn never moves it again. Health's spot record notes a good birth here.
-                if(p.bornAt&&!p.releaseJudged){p.releaseJudged=true;p.relX=hv.x;p.relY=hv.y;Evidence(i,p,spawnhealth::Stage::Release,true,"released");}
-                if(g_handoffFacts)p.handoffPending=true;
-                else SetLife(i,p,spawnflow::Life::Driving,"released_to_driving_pipeline");
-                if(p.bornAt){
-                    Log("Traffic arrival: vehicle %08X released to its pilot %.1f s after its birth (%s pilot)",p.vehicle,(now-p.bornAt)/1000.0,p.armed?"pre-armed":"ordinary");
-                    Log("OBS system=traffic.placement vehicle=%08X event=handoff slot=%d driver=%08X model=%08X requested=%.3f,%.3f,%.3f observed=%.3f,%.3f,%.3f",
-                        p.vehicle,i,p.driver,p.base,p.birth.x,p.birth.y,p.birth.z,hv.x,hv.y,hv.z);
-                }
-                p.bornAt=0;
-            }
-            // The route claim is already running. Let its pilot carry the
-            // seated pair from the proving area; synchronous cross-cell
-            // MoveReference here deadlocked actor-data/physics jobs in the
-            // 2026-10-31 12:44 dump, including while the target was unseen.
-            if(p.sending&&!p.staged&&!p.handoffPending&&(!g_api->pilotHolds||engineport::Forward<&FvoTrafficApi::pilotHolds>(g_api,"pilotHolds","generator",0u,p.vehicle))){
-                p.sending=false;
-                Log("Traffic pool: spot %d: checked pair %08X / %08X flies from its proving area to its route (no relocation)",i,p.vehicle,p.driver);
+            // Confirmed handoff: the pilot has it once its package, body binding and a fresh physics step are seen.
+            FvoTrafficRef hv{},driver{};
+            const bool handoffReady=Info(p.vehicle,hv)&&hv.has3D&&Aboard(p.driver,p.vehicle)&&
+                ((Info(p.driver,driver)&&driver.usable&&!driver.dead&&
+                  trafficpair::FarReleasable(true,true,driver.has3D!=0,std::hypot(hv.x-g_playerAt.x,hv.y-g_playerAt.y)))||
+                 trafficpair::Sitting(engineport::Forward<&FvoTrafficApi::sitState>(g_api,"sitState","generator",0u,p.driver)));
+            handoff::Facts facts{};
+            if(handoffReady)g_handoffFacts(p.vehicle,p.driver,&facts);
+            const auto previous=p.handoff.phase;
+            const auto phase=p.handoff.Observe(handoffReady,facts.package,facts.bound,p.Staged(),facts.sampled,facts.recentStep!=0&&!p.fault,facts.step);
+            if(previous!=phase)Log("OBS system=traffic.handoff vehicle=%08X driver=%08X event=phase slot=%d from=%d to=%d step=%llu",
+                p.vehicle,p.driver,i,int(previous),int(phase),static_cast<unsigned long long>(facts.step));
+            if(phase==handoff::Phase::Driving){
+                p.handoffPending=false;
+                SetLife(i,p,spawnflow::Life::Driving,"fresh_physics_after_handoff");
+                Log("OBS system=traffic.handoff vehicle=%08X driver=%08X event=driving slot=%d physics_step=%llu",
+                    p.vehicle,p.driver,i,static_cast<unsigned long long>(facts.step));
             }
         }
     }
@@ -3162,13 +3006,14 @@ namespace generator
     struct FleetViewer {
         Pos prior{};
         ULONGLONG at=0;
-        double speed=0;
+        double speed=0,vx=0,vy=0;
         trafficsight::Reach Update(const Pos& position,ULONGLONG now,bool playing){
             const auto elapsed=now-at;
-            if(!playing||!at||elapsed>1500)speed=0;
+            if(!playing||!at||elapsed>1500)speed=vx=vy=0;
             else if(elapsed>=100){
                 const double distance=std::hypot(position.x-prior.x,position.y-prior.y);
                 speed=distance<=150?std::min(150.0,distance*1000.0/double(elapsed)):0;
+                vx=speed>0?(position.x-prior.x)*1000.0/double(elapsed):0;vy=speed>0?(position.y-prior.y)*1000.0/double(elapsed):0;
             }
             if(!at||!playing||elapsed>=100){prior=position;at=now;}
             g_fleetViewerSpeed.store(speed,std::memory_order_relaxed);
@@ -3187,40 +3032,108 @@ namespace generator
         g_fleetRefreshAt=0;
     }
 
+    // Early loading: what lies ahead of the player's travel is prepared first.
+    bool BehindViewer(double dx,double dy){
+        return g_fleetViewer.speed>3&&dx*g_fleetViewer.vx+dy*g_fleetViewer.vy<0;
+    }
+
     void RefreshFleetPaths(const Pos& player,const trafficsight::Reach& reach,ULONGLONG now){
         if(g_fleetRefreshAt&&now-g_fleetRefreshAt<750)return;
         g_fleetRefreshAt=now;
-        struct Candidate { int slot; FvoTrafficRef vehicle; double distance; unsigned ring; };
+        struct Candidate { int slot; FvoTrafficRef vehicle; double distance; unsigned ring; bool behind; };
         std::vector<Candidate> ordered;
         for(int i=0;i<int(g_pairs.size());++i){
             const auto& p=g_pairs[std::size_t(i)];
-            if(IsFactorySlot(i)||p.retired||!p.vehicle||!p.driver||p.staged||p.handoffPending||!Driving(p))continue;
+            if(IsFactorySlot(i)||p.retired||!p.vehicle||p.fallRetirementPending)continue;
             const bool worldOwned=g_api->playerTook&&
                 engineport::Forward<&FvoTrafficApi::playerTook>(g_api,"playerTook","generator",p.vehicle,p.vehicle);
-            if(worldOwned){g_fleetRelease(p.vehicle);continue;}
+            if(worldOwned||p.life==spawnflow::Life::World||p.verdict==spawnflow::Verdict::Broken){
+                const int state=g_fleetState(p.vehicle);
+                if(state==2||state==3)g_fleetRelease(p.vehicle);
+                continue;
+            }
             FvoTrafficRef vehicle{};
-            if(!Info(p.vehicle,vehicle)||!vehicle.usable||!Aboard(p.driver,p.vehicle))continue;
-            const double distance=std::hypot(vehicle.x-player.x,vehicle.y-player.y);
+            if(!Driving(p)||!Info(p.vehicle,vehicle)||!vehicle.usable)continue;
+            const double dx=vehicle.x-player.x,dy=vehicle.y-player.y,distance=std::hypot(dx,dy);
             if(!std::isfinite(distance))continue;
-            ordered.push_back({i,vehicle,distance,FleetRing(distance,reach)});
+            ordered.push_back({i,vehicle,distance,FleetRing(distance,reach),BehindViewer(dx,dy)});
         }
         std::stable_sort(ordered.begin(),ordered.end(),[](const Candidate& a,const Candidate& b){
             if(a.ring!=b.ring)return a.ring<b.ring;
+            if(a.behind!=b.behind)return b.behind;
             return a.distance<b.distance;
         });
         std::vector<FvoFleetRailPoint> points;
         points.reserve(64);
         for(const auto& item:ordered){
-            const auto& p=g_pairs[std::size_t(item.slot)];
+            auto& p=g_pairs[std::size_t(item.slot)];
+            const unsigned occupant=p.driver&&Aboard(p.driver,p.vehicle)?p.driver:0;  // 0: a car with nobody in it
             double speed=0;
             points.clear();
             spawnflow::PopulationRequest request{spawnflow::PopulationAction::FleetPath};
             request.sited=g_fleetPath(p.vehicle,item.vehicle,points,speed)&&points.size()>=2;
-            if(!spawnflow::ArbitratePopulation(request).now)continue;
-            const FvoFleetRailRequest assignment{p.vehicle,p.driver,points.data(),static_cast<unsigned>(points.size()),speed};
+            if(!spawnflow::ArbitratePopulation(request).now){
+                // Release any stale/diverted FleetRail path so the car never stays pinned at an old car.path.End().
+                if(g_fleetState(p.vehicle)==2)g_fleetRelease(p.vehicle);
+                // A car with no journey (never driven, or its trip ended) takes one here; no driver is needed for it.
+                if(g_trip&&now>=p.carTripAt&&!engineport::Forward<&FvoTrafficApi::usesVehicle>(g_api,"usesVehicle","generator",0u,p.vehicle)){
+                    p.carTripAt=now+kCarTripMs;
+                    FvoTripClaim claim{};
+                    const bool claimed=g_trip(item.slot,p.vehicle,item.vehicle.x,item.vehicle.y,item.vehicle.z,&claim)!=0;
+                    observations::Record(g_logFn,now,"traffic.fleet.journey",p.vehicle,unsigned(claimed),"slot=%d event=journey_asked claimed=%d occupant=%08X",item.slot,int(claimed),occupant);
+                }
+                continue;
+            }
+            const FvoFleetRailRequest assignment{p.vehicle,occupant,points.data(),static_cast<unsigned>(points.size()),speed};
             const int accepted=g_fleetAssign(&assignment);
+            if(accepted)p.railAt=now;
             observations::Record(g_logFn,now,"traffic.fleet",p.vehicle,unsigned(accepted)|(std::uint64_t(item.ring)<<8),
-                "event=path_result driver=%08X accepted=%d ring=%u points=%zu speed=%.1f",p.driver,accepted,item.ring,points.size(),speed);
+                "event=path_result driver=%08X accepted=%d ring=%u points=%zu speed=%.1f",occupant,accepted,item.ring,points.size(),speed);
+        }
+    }
+
+    // The driver is decoration on a working car: asked for only once the car is inside the range where an empty seat could be noticed
+    // (with a lead), cars ahead of the player first. Nothing here changes the car.
+    double OccupantRange(){
+        const double notice=SightAt(0,0,0,0,true).Notice();
+        return std::max(notice,trafficpair::kDriverModelReach)+kSeatLeadM+g_fleetViewer.speed*kSeatLeadS;
+    }
+    void LoadOccupants(const Pos& player,ULONGLONG now,int screen,const spawnflow::Window& given,spawnflow::BirthBudget& budget){
+        spawnflow::Window window=given;
+        if(screen==1){if(!PlayTime())return;window.open=true;window.emptyCar=true;window.why="driver_for_a_near_car";}
+        else if(!window.open||!window.cover)return;
+        const double range=OccupantRange();
+        struct Want { int slot; FvoTrafficRef car; double distance; bool behind; };
+        std::vector<Want> wanted;
+        for(int i=0;i<int(g_pairs.size());++i){
+            const auto& p=g_pairs[std::size_t(i)];
+            if(IsFactorySlot(i)||p.retired||!p.vehicle||p.st!=St::Created||p.driver||p.driverPending||p.vehiclePending||
+               p.fallRetirementPending||now<p.driverAfter||p.verdict==spawnflow::Verdict::Broken||!Driving(p)||PlayerTook(p))continue;
+            FvoTrafficRef v{};
+            if(!Info(p.vehicle,v)||!v.usable||!v.has3D)continue;
+            const double dx=v.x-player.x,dy=v.y-player.y,distance=std::hypot(dx,dy);
+            if(!(distance<=range))continue;
+            wanted.push_back({i,v,distance,BehindViewer(dx,dy)});
+        }
+        std::sort(wanted.begin(),wanted.end(),[](const Want& a,const Want& b){
+            if(a.behind!=b.behind)return b.behind;
+            return a.distance<b.distance;
+        });
+        budget.limit=spawnflow::CreateLimit(window);
+        for(const auto& w:wanted){
+            if(screen==1&&now-g_createdAt<kDriverGapMs)break;
+            auto& p=g_pairs[std::size_t(w.slot)];
+            FvoPoolSpot at{};at.x=w.car.x;at.y=w.car.y;at.z=w.car.z;at.heading=p.birth.heading;
+            const auto grant=SpeakBirth(budget,{spawnflow::PopulationAction::DriverRepair,window},FvoBirthSource::DriverRepair,w.slot,kDriverBase,p.vehicle,at);
+            if(!grant)break;
+            g_createdAt=now;
+            p.birthGrant=grant;p.driverSource=FvoBirthSource::DriverRepair;p.driverAt=at;p.driverIssued=false;
+            const auto reply=ListenBirth(p.birthGrant,p.driverSource,screen==1?FvoBirthWindow::EmptyCar:BirthWindow(screen,window),w.slot,kDriverBase,p.vehicle,p.driverAt,p.driverIssued);
+            p.driver=reply.id;p.driverPending=reply.pending;p.at=now;p.tries=0;p.seatAt=0;
+            Log("OBS system=traffic.occupant vehicle=%08X driver=%08X event=asked slot=%d distance=%.0f range=%.0f behind=%d pending=%d",
+                p.vehicle,p.driver,w.slot,w.distance,range,int(w.behind),int(reply.pending));
+            if(p.driver){SaveIds(w.slot,p);MakeTrafficPair(w.slot,p);}
+            else if(!reply.pending)DropOccupant(w.slot,p,"driver_birth_refused");
         }
     }
 
@@ -3231,7 +3144,8 @@ namespace generator
     // a live body, and a fresh core claim before its driver can be requested.
     void AdoptCoveredChassis(const Snap& vehicles,const Snap& live,const Pos& focus,ULONGLONG now,int screen,
                              const spawnflow::Window& window,spawnflow::BirthBudget& budget,int& waiting,std::set<int>& slots){
-        if(!window.cover||!g_adoptionFacts||!g_adoptionClaim||!g_adoptionSite)return;
+        if((!window.cover&&!window.emptyCar)||!g_adoptionFacts||!g_adoptionClaim||!g_adoptionSite)return;
+        static std::set<unsigned> toldBlocked;
         constexpr int maxChecksPerTick=16;
         const int total=std::min(int(g_initialScene.size()),int(g_pairs.size()));
         int checked=0,resident=FleetCount();
@@ -3246,7 +3160,6 @@ namespace generator
         for(const auto* row:candidates){
             if(checked>=maxChecksPerTick||!spawnflow::MayCreate(window,budget.granted,waiting,budget.limit))break;
             const auto& v=*row;
-            if(distance(v)>spawnflow::rules::liveRadius)continue;
             if(PopulationTracks(v.id,0)||Retiring(v.id)||FactoryStock(v.id)||
                 std::any_of(g_retiringSaved.begin(),g_retiringSaved.end(),[&](const auto& entry){return entry.vehicle==v.id;})||
                 std::any_of(g_deferredRegistry.begin(),g_deferredRegistry.end(),[&](const auto& saved){return saved.row.vehicle==v.id;})||
@@ -3285,7 +3198,8 @@ namespace generator
                 if(SlotSkips(i,v.baseId)||(g_modelGate&&!g_modelGate(i,v.baseId,candidate.radius,candidate.halfHeight,hullKnown)))continue;
                 modelFits=true;
                 const auto& p=g_pairs[i];
-                if(!SlotFree(p)||p.vehicle||p.vehiclePending||p.driverPending||p.reserved||p.retired||now<p.at||gap>=bestDistance)continue;
+                const bool open=SlotFree(p)||(p.st==St::Empty&&!p.owed&&p.barred);  // barred stops new cars; this one is already there
+                if(!open||p.vehicle||p.vehiclePending||p.driverPending||p.reserved||p.retired||now<p.at||gap>=bestDistance)continue;
                 if(g_routeRoom){
                     int on=-1,want=-1;const char* route=nullptr;
                     const int room=g_routeRoom(i,&on,&want,&route);
@@ -3300,7 +3214,8 @@ namespace generator
             }
             g_adoptionScanned.emplace(v.id,v.baseId);
             if(best<0||!trafficadmission::Capacity(resident,0,0,total)){
-                if(onRoad&&!modelFits&&trafficadoption::MayRetireChassis(identity)){
+                if(window.emptyCar&&!toldBlocked.insert(v.id).second)continue;  // in play: tell once, never remove
+                if(!window.emptyCar&&onRoad&&!modelFits&&trafficadoption::MayRetireChassis(identity)){
                     if(RetireRequest(v.id,0,"unusable_fvo_chassis_blocks_lane"))
                         Log("OBS system=traffic.adoption vehicle=%08X event=retirement_requested reason=unusable_fvo_chassis_blocks_lane",v.id);
                 }else{
@@ -3310,29 +3225,27 @@ namespace generator
                 continue;
             }
             if(!g_adoptionClaim(v.id,v.baseId,1))continue;
-            const auto grant=SpeakBirth(budget,{spawnflow::PopulationAction::DriverRepair,window},
-                FvoBirthSource::DriverRepair,best,kDriverBase,v.id,bestPose);
-            if(!grant){g_adoptionClaim(v.id,v.baseId,0);break;}
             auto& p=g_pairs[best];
+            const bool barred=p.barred;
             p=std::move(candidate);
-            p.adopted=true;p.reserved=true;p.proving=true;p.proveSlot=best;
-            p.proveSince=p.proveTick=now;p.at=now;
+            p.barred=barred;
+            p.adopted=true;p.reserved=true;p.at=now;
             p.vehicle=v.id;p.base=v.baseId;p.birth=bestPose;
-            p.driverPending=true;p.driverSource=FvoBirthSource::DriverRepair;p.driverAt=bestPose;p.birthGrant=grant;
-            p.st=St::Unknown;
+            p.st=St::Created;
             SetLife(best,p,spawnflow::Life::Born,"covered_adoption_granted");
-            SetLife(best,p,spawnflow::Life::Proving,"adopted_chassis_await_driver");
+            SetLife(best,p,spawnflow::Life::Driving,"adopted_chassis_on_the_road");
             Log("OBS system=traffic.adoption vehicle=%08X event=claimed slot=%d owner=%u base=%08X station_gap=%.2f screen=%d",
                 v.id,best,unsigned(identity),v.baseId,bestDistance,screen);
             ++resident;++waiting;slots.insert(best);
-            FinishBirth(best,p,now,screen,window);
         }
     }
 
     void InitialScene(const Snap& snap,const Snap* occupancy,const Pos& pp,ULONGLONG now,int screen,bool panelCover,
         const spawnflow::Window& window,spawnflow::BirthBudget& budget){
-        if(!screen)return;
-        const bool covered=window.open;  // the spawn window (in play: the live road window, LV-3, or the lab test switch)
+        // Why-not-made trace (2026-12-24): logging only. One line naming what became of every slot in this update.
+        static ULONGLONG whyToldAt=0;
+        if(!screen){if(now-whyToldAt>=10000){whyToldAt=now;Log("OBS system=traffic.whynot event=skipped reason=no_screen open=%d cover=%d",int(window.open),int(window.cover));}return;}
+        const bool covered=window.open&&window.cover;
         if(covered!=g_wasCovered){g_wasCovered=covered;if(covered){g_passRefused.clear();g_clearanceWaiting.clear();g_tally.Clear();g_madeThisWindow.clear();}
             Log("OBS system=traffic.spawn vehicle=00000000 event=window state=%s screen=%d reset=%d reason=%s",covered?"open":"closed",screen,g_rushFill,window.why);
             // Step 10, Ledger: one line per window.
@@ -3351,64 +3264,104 @@ namespace generator
         }
         RetireRequestsTick(now);  // R1
         DeleteTick(now);
+        if(g_initialClockPending&&now-whyToldAt>=2000){whyToldAt=now;Log("OBS system=traffic.whynot event=skipped reason=waiting_for_game_clock screen=%d",screen);}
         if(g_initialClockPending){if(g_api->arrivalProgress)engineport::Forward<&FvoTrafficApi::arrivalProgress>(g_api,"arrivalProgress","generator",0u,std::max(1,int(g_initialScene.size())),0);return;}
         const int total=std::min(int(g_initialScene.size()),int(g_pairs.size()));
         // Arrival and X use the same gap-fill path while their cover is active. Tick runs this only with the fleet exports.
         g_coldFilling=screen==3;
-        const bool filling=covered&&(window.cover||window.live);
+        const bool filling=covered;
         const auto reach=g_fleetViewer.Update(pp,now,screen==1&&PlayTime());
         if(window.cover||(screen==1&&PlayTime()))RefreshFleetPaths(pp,reach,now);
         // One admission per update at the authored lane position. Pending operations and active model checks are paced
         // separately from the fleet target. The current handoff path budgets only observed readiness.
         int waiting=0,resident=FleetCount();std::set<int> slots;
-        for(const auto& q:g_pairs)if(q.proving){
-            FvoTrafficRef v{},d{};
-            if(!g_handoffFacts&&q.bornAt&&q.staged){++waiting;slots.insert(q.proveSlot);continue;}
-            // Throttle work that can actually run now, not the total fleet awaiting distant model loads.
-            // A pair past its seat hold only waits for route room; that must not stop other routes filling.
-            if(trafficpair::ProveHeld(q.seatedSince,now)){slots.insert(q.proveSlot);continue;}
-            // Paused-map disables may retire only after play resumes. These reservations submit no work yet and must
-            // not occupy the active-check throttle, otherwise a large reset cannot finish its loading panel.
-            if(q.vehiclePending||q.driverPending||
-               (Info(q.vehicle,v)&&Info(q.driver,d)&&v.has3D&&d.has3D&&(!g_handoffFacts||HasBody(q.vehicle,snap))))++waiting;
-            slots.insert(q.proveSlot);
+        // In flight: cars made or claimed under this cover that the rail has no path for yet.
+        for(int k=0;k<int(g_pairs.size());++k){const auto& q=g_pairs[std::size_t(k)];
+            if(q.retired||q.railAt||(!q.vehiclePending&&!q.vehicle))continue;
+            if(q.vehiclePending||(q.bornAt&&now-q.bornAt<spawnflow::rules::seatedNoTripMs)){++waiting;slots.insert(k);}
         }
         // The Arbiter's limits live in spawnflow::rules (one create per tick; 12 being proved at once: 2026-10-31 11:23 run, 79 fully simulated actors).
         const int maxLook=window.cover?spawnflow::rules::maxLookCovered:spawnflow::rules::maxLookPlay,maxWaiting=window.cover?spawnflow::rules::maxWaitingCovered:spawnflow::rules::maxWaitingPlay;
         // Why positions stay empty, every 5 s while filling (site_wait and occupied stay 0 since Siting answers at once; refusals carry the reason).
         static ULONGLONG fillToldAt=0;static int fillSiteWait=0,fillRefused=0,fillOccupied=0;
         if(filling&&now-fillToldAt>=5000){
-            int empty=0;for(int k=0;k<total;++k)if(SlotFree(g_pairs[k])&&!g_pairs[k].vehicle)++empty;
-            Log("OBS system=traffic.fill vehicle=00000000 event=state empty=%d total=%d waiting=%d max_waiting=%d site_wait=%d site_refused=%d occupied=%d doomed=%d screen=%d",empty,total,waiting,maxWaiting,fillSiteWait,fillRefused,fillOccupied,int(g_doomed.size()),screen);
+            int empty=0,held=0;for(int k=0;k<total;++k){if(SlotFree(g_pairs[k])&&!g_pairs[k].vehicle)++empty;if(g_pairs[k].owed)++held;}
+            Log("OBS system=traffic.fill vehicle=00000000 event=state empty=%d total=%d waiting=%d max_waiting=%d site_wait=%d site_refused=%d occupied=%d doomed=%d screen=%d held_for_saved=%d",empty,total,waiting,maxWaiting,fillSiteWait,fillRefused,fillOccupied,int(g_doomed.size()),screen,held);
             fillToldAt=now;fillSiteWait=fillRefused=fillOccupied=0;
         }
         // Spawn flow step 4, Arbiter: spread the first grants along each route. Distance breaks ties between equally ranked slots.
         std::vector<spawnflow::Candidate> order;
-        // In play, a direct birth waits out the pause after a refusal.
-        const bool live=!window.cover;
-        budget.limit=spawnflow::CreateLimit(window);  // a batch under cover, one at a time in play
+        budget.limit=spawnflow::CreateLimit(window);
+        struct WhyNot {
+            std::vector<const char*> slot;std::function<void()> tell;
+            ~WhyNot(){if(tell)tell();}
+        } whynot;
+        whynot.slot.assign(std::size_t(std::max(0,total)),filling?"unset":"not_filling");
+        if(now-whyToldAt>=(covered?2000u:10000u)){whyToldAt=now;whynot.tell=[&]{
+            std::map<std::string,std::pair<int,int>> tally;  // reason -> count, first slot
+            for(int i=0;i<total;++i){auto& t=tally[whynot.slot[std::size_t(i)]];if(!t.first++)t.second=i;}
+            std::string text;for(const auto& [reason,t]:tally)text+=(text.empty()?"":",")+reason+":"+std::to_string(t.first)+"@"+std::to_string(t.second);
+            Log("OBS system=traffic.whynot event=slots screen=%d open=%d cover=%d filling=%d total=%d candidates=%zu granted=%d limit=%d waiting=%d resident=%d may_create=%d traffic_on=%d slots=%s",
+                screen,int(window.open),int(window.cover),int(filling),total,order.size(),budget.granted,budget.limit,waiting,resident,
+                int(spawnflow::MayCreate(window,budget.granted,waiting,budget.limit)),g_api->trafficOn?g_api->trafficOn():-1,text.c_str());
+        };}
         if(filling&&occupancy){
             AdoptCoveredChassis(*occupancy,snap,pp,now,screen,window,budget,waiting,slots);
             resident=FleetCount();
+        }else if(screen==1&&PlayTime()&&occupancy){
+            // The same pickup in play (2026-12-24): one empty car a second.
+            static ULONGLONG pickedAt=0;
+            if(now-pickedAt>=1000){
+                pickedAt=now;g_adoptionScanned.clear();
+                spawnflow::Window play{true,false,"empty_car",true};
+                spawnflow::BirthBudget one;one.limit=1;
+                AdoptCoveredChassis(*occupancy,snap,pp,now,screen,play,one,waiting,slots);
+                resident=FleetCount();
+            }
         }
-        // Covered preparation and live shortfalls use the same physical slot order (the dot-based live fill is removed).
         if(filling){
             for(int i=0;i<total;++i){
                 const auto& q=g_pairs[i];
+                whynot.slot[std::size_t(i)]=q.barred&&q.st==St::Empty?"fvo_was_here":q.owed?"held_for_saved_car":!SlotFree(q)?"not_empty":q.vehicle?"has_vehicle":q.vehiclePending?"vehicle_pending":q.retired?"retired":
+                    now<q.at?"waiting_for_retry_time":g_passRefused.count(i)?"refused_this_pass":"outside_reservation";
                 if(!SlotFree(q)||q.vehicle||q.vehiclePending||q.retired||now<q.at||g_passRefused.count(i))continue;
-                const auto& slotAt=SlotPose(i);
+                const auto alt=g_initialAlternatives.find(i);
+                const auto attempt=g_initialAttempt[i];
+                const auto& slotAt=attempt>0&&alt!=g_initialAlternatives.end()&&std::size_t(attempt)<=alt->second.size()?
+                    alt->second[std::size_t(attempt-1)]:SlotPose(i);
                 const auto distance=std::hypot(slotAt.x-pp.x,slotAt.y-pp.y);
-                // In play only replace a real shortfall within the existing native
-                // service envelope. Ring order does not reject any candidate.
-                if(live&&(distance>spawnflow::rules::liveRadius||(g_flowPose&&distance<kFlowEdgeMinM)))continue;
-                // Under cover (loading screen / X panel), all route slots across the city are eligible (no 240 m cutoff; 2026-11-23).
                 order.push_back({i,distance,FleetRing(distance,reach)});
             }
         }
+        // Reserve the whole outer band before creating its first ticket.
+        // Local slots use native coverage. Count pending and restored slots once.
+        unsigned limited=0;
+        const double lodEdge=g_lodWindow?g_lodWindow(&limited):190.;
+        if(!order.empty()){
+            std::vector<trafficlod::Demand> outer;
+            unsigned retained=0;
+            for(int i=0;i<total;++i){
+                const auto& p=g_pairs[i];
+                if(!p.vehicle&&!p.vehiclePending)continue;
+                const auto& at=SlotPose(i);
+                if(std::hypot(at.x-pp.x,at.y-pp.y)>=lodEdge)++retained;
+            }
+            static trafficlod::Pressure pressure;
+            MEMORYSTATUSEX mem{};mem.dwLength=sizeof(mem);
+            if(GlobalMemoryStatusEx(&mem))pressure.Sample(now,mem.ullAvailPhys>>20,limited?16:0);
+            for(const auto& item:order)if(item.distance>=lodEdge)
+                outer.push_back({unsigned(item.slot),item.distance,pressure.Allow(now,item.distance)});
+            trafficlod::Reserve(outer,retained);
+            std::erase_if(order,[&](const auto& item){
+                return !std::isfinite(item.distance)||(item.distance>=lodEdge&&
+                    !trafficlod::Admitted(outer,unsigned(item.slot)));
+            });
+        }
         spawnflow::Order(order);
-        LARGE_INTEGER fillFrom{},fillHz{};QueryPerformanceFrequency(&fillHz);QueryPerformanceCounter(&fillFrom);  // PF-2: the live fill's time cap
-        for(int k=0,looked=0;k<int(order.size())&&looked<maxLook&&spawnflow::MayCreate(window,budget.granted,waiting,budget.limit)&&
-            (window.cover||[&]{LARGE_INTEGER t{};QueryPerformanceCounter(&t);return 1000.0*double(t.QuadPart-fillFrom.QuadPart)/double(fillHz.QuadPart);}()<kLiveFillMs);++k){const int i=order[std::size_t(k)].slot;auto& p=g_pairs[i];
+        for(const auto& item:order)whynot.slot[std::size_t(item.slot)]="candidate_not_reached";  // past the reservation
+        for(int k=0,looked=0;k<int(order.size())&&looked<maxLook&&
+            spawnflow::MayCreate(window,budget.granted,waiting,budget.limit);++k){const int i=order[std::size_t(k)].slot;auto& p=g_pairs[i];
+            whynot.slot[std::size_t(i)]="tried";
             g_initialRejected.erase(i);
             ++looked;g_initialCursor=(i+1)%total;
             const int attempt=g_initialAttempt[i];const auto alternatives=g_initialAlternatives.find(i);
@@ -3426,10 +3379,10 @@ namespace generator
             }
             if(!trafficadmission::ValidOrigin(at.x,at.y)) { g_initialRejected.insert(i);p.at=now+5000;g_tally.Refuse("invalid_origin");continue; }
             // SR-3 Demand: never make a pair its route has no trip room for (it would sit seated and never be released). Room's own
-            // counts (route side), less the pairs of this route still being proved here.
+            // counts (route side), less the cars of this route with no path yet.
             if(g_routeRoom){int on=-1,want=-1;const char* route=nullptr;const int left=g_routeRoom(i,&on,&want,&route);
                 if(left>=0&&route){int waitingSame=0;
-                    for(int k=0;k<total;++k){const auto& q=g_pairs[std::size_t(k)];if(k==i||(!q.vehicle&&!q.vehiclePending)||q.retired||!q.proving)continue;
+                    for(int k=0;k<total;++k){const auto& q=g_pairs[std::size_t(k)];if(k==i||(!q.vehicle&&!q.vehiclePending)||q.retired||q.railAt)continue;
                         const char* rk=nullptr;g_routeRoom(k,nullptr,nullptr,&rk);if(rk&&!std::strcmp(rk,route))++waitingSame;}
                     if(!spawnflow::RouteHasRoom(left,waitingSame)){g_initialRejected.insert(i);p.at=now+5000;g_tally.Refuse("route_has_no_trip_room");
                         static ULONGLONG toldAt=0;if(now-toldAt>=5000){toldAt=now;Log("OBS system=traffic.spawn vehicle=00000000 event=demand_skip slot=%d reason=route_has_no_trip_room route=%s on=%d want=%d proving_same_route=%d",i,route,on,want,waitingSame);}
@@ -3503,11 +3456,10 @@ namespace generator
                 if(site==1)at=pose;
             }
             if(site!=1){
-                
                 ++fillRefused;g_tally.Refuse(why);
                 Log("OBS system=traffic.spawn vehicle=00000000 event=refused slot=%d model=%08X at=%.2f,%.2f,%.2f attempt=%d reason=%s",i,base,at.x,at.y,at.z,attempt,why);
                 if(gap>=0)Log("OBS system=traffic.spawn event=road_gap_refused slot=%d station_m=%.1f conflict_gap_m=%.1f nominal_interval_m=%.1f",i,road.station,gap,road.interval);
-                if(alternatives!=g_initialAlternatives.end()&&attempt<int(alternatives->second.size())){++g_initialAttempt[i];p.at=now+(window.cover?100:kLiveRetryMs);}
+                if(alternatives!=g_initialAlternatives.end()&&attempt<int(alternatives->second.size())){++g_initialAttempt[i];p.at=now+100;}
                 else if(g_clearanceWaiting.count(i)){g_initialAttempt[i]=0;p.at=now+250;}
                 else {g_initialAttempt[i]=0;if(window.cover)g_passRefused.insert(i);g_initialRejected.insert(i);p.at=now+(window.cover?5000:10000);}  // LV-3: a covered window asks again at its next opening; play asks again in 10 s (a car that blocked the spot will have moved)
                 continue;
@@ -3515,31 +3467,29 @@ namespace generator
             g_clearanceWaiting.erase(i);
             Log("OBS system=traffic.spawn vehicle=00000000 event=sited slot=%d model=%08X at=%.2f,%.2f,%.2f heading=%.3f reason=%s",i,base,at.x,at.y,at.z,at.heading,why);
             if(road.interval>0)Log("OBS system=traffic.spawn event=road_station slot=%d station_m=%.1f nominal_interval_m=%.1f coverage_rank=%u attempt=%d",i,road.station,road.interval,order[std::size_t(k)].coverage,attempt);
-            int slot=0;while(slots.count(slot))++slot;
             // Step 6, Birth reads Siting's pose (card C1) through the core's birth listener (required with the fleet exports).
-            // Covered far slots (> 200 m from player, outside Starfield's attached cell grid): stage inside the attached cell grid
-            // so 3D + Havok + seating complete immediately, then FVO_TrafficDispatchFarV1 moves the built/seated pair to `at` with Full LOD.
-            FvoPoolSpot farTarget{};
-            bool useFarStage=false;
-            FvoPoolSpot birthPose=at;
-            if(window.cover&&std::hypot(at.x-pp.x,at.y-pp.y)>200.0){
-                if(!g_farDispatch){g_passRefused.insert(i);continue;}  // older core: never spawn dead ghosts in unloaded cells
-                farTarget=at;useFarStage=true;
-                // Stage 15 m underground (occluded by solid terrain/deck, still well inside Starfield's 30 m seating snap
-                // radius so drivers seat on try 1) with wide golden-angle spacing (22-62 m) so staged hulls never overlap.
-                const double rad=22.0+double(i%6)*8.0;
-                const double ang=double(i)*2.399963229728653;
-                birthPose={pp.x+std::cos(ang)*rad,pp.y+std::sin(ang)*rad,pp.z-15.0,at.heading};
-                clearance={};  // staged underground behind cover until DispatchFar moves the built/seated pair to farTarget
+            // Simple traffic step 1 (2026-12-19): every car is born at its own spot; the core creates it in that spot's cell (E4), and a car
+            // past the loaded cells waits there until the engine loads it. An older core makes cars in the player's cell (ghosts far away):
+            // with it, far slots stay empty, as before (K6).
+            const FvoPoolSpot birthPose=at;
+            const double fillDist=std::hypot(at.x-pp.x,at.y-pp.y);
+            if(!trafficlod::FinalSite(order[std::size_t(k)].distance,fillDist,lodEdge)){
+                g_passRefused.insert(i);
+                Log("OBS system=traffic.lod event=site_outside_reservation slot=%d booked=%.1f actual=%.1f",i,order[std::size_t(k)].distance,fillDist);
+                continue;
             }
+            if(fillDist>200.0&&!g_birthInSpotCell){
+                g_passRefused.insert(i);
+                observations::Record(g_logFn,now,"traffic.simple",0,1u,"step=fill slot=%d event=refused reason=older_core_births_in_player_cell dist=%.0f",i,fillDist);
+                continue;
+            }
+            Log("OBS system=traffic.simple step=fill slot=%d model=%08X at=%.1f,%.1f,%.1f dist=%.0f reason=%s",i,base,at.x,at.y,at.z,fillDist,why?why:"");
             request.sited=site==1;
             const auto grant=SpeakBirth(budget,request,FvoBirthSource::Fleet,i,base,0,birthPose);
-            if(!grant)break;
-            if(!window.cover){
-                Log("OBS system=traffic.live vehicle=00000000 event=grant slot=%d model=%08X distance=%.0f resident=%d cap=%d at=%.2f,%.2f,%.2f reason=%s",
-                    i,base,std::hypot(at.x-pp.x,at.y-pp.y),resident,total,at.x,at.y,at.z,"physical_fleet_shortfall");}
+            if(!grant){whynot.slot[std::size_t(i)]="no_birth_grant";break;}
+
             p.birthGrant=grant;
-            const auto birthWindow=BirthWindow(screen,window,FvoBirthSource::Fleet);
+            const auto birthWindow=BirthWindow(screen,window);
             p.vehicleIssued=false;
             const auto reserved=p.reserved;const auto previousBirth=p.birth;
             p.birth=birthPose;p.reserved=true;
@@ -3550,40 +3500,34 @@ namespace generator
                 g_initialRejected.insert(i);p.at=now+5000;
                 
                 Log("Traffic arrival: slot %d: creation not completed; still queued for the requested fleet, retry in 5 s",i);
-                if(!window.cover){FvoBirthRefusalV1 r;const bool known=CoreRefusal(grant,i,r);LogRefusal("request",i,base,grant,known?&r:nullptr);}
+                {FvoBirthRefusalV1 r;const bool known=CoreRefusal(grant,i,r);LogRefusal("request",i,base,grant,known?&r:nullptr);}
                 continue;
             }
-            p.base=base;p.birth=birthPose;p.farTarget=farTarget;p.hasFarTarget=useFarStage;p.farDispatched=false;p.reserved=p.staged=true;p.at=now;p.bornAt=now;p.armed=false;p.vehiclePending=!p.vehicle;g_madeThisWindow.insert(i);
+            p.base=base;p.birth=birthPose;MovePlace(i,p,spawnflow::PlaceEvent::BornDirect);p.reserved=true;p.at=now;p.bornAt=now;p.armed=false;p.vehiclePending=!p.vehicle;g_madeThisWindow.insert(i);
             p.roadProof=clearance;
             p.spotKey=spotKey;p.bothLoadedOnce=p.brokenEvidenceJudged=p.bodyJudged=p.releaseAttempted=p.releaseJudged=p.driveJudged=false;
             p.seatJudged=p.seatTested=false;p.seatPlayMs=p.seatCheckAt=0;
             p.hPosAt=0;p.uncontrolledFall=false;p.fallRetirementPending=false;
-            p.proving=true;p.proveSlot=slot;p.proveSince=p.proveTick=now;p.seatedSince=0;slots.insert(slot);++waiting;
+            p.worldReleaseLogged=false;  // C5: a new pair
+            slots.insert(i);++waiting;
             g_createdAt=now;
-            p.driverSource=FvoBirthSource::Fleet;p.driverAt=birthPose;p.driverIssued=false;
-            const auto driver=p.vehicle?ListenBirth(grant,p.driverSource,birthWindow,i,kDriverBase,p.vehicle,p.driverAt,p.driverIssued):BirthReply{};
-            p.driver=driver.id;p.driverPending=p.vehiclePending||driver.pending;
-            p.st=(p.driver||p.vehiclePending||p.driverPending)?St::Created:St::Failed;
+            // The car alone is born. Its driver is loaded by LoadOccupants when the player is near enough to notice an empty seat.
+            p.driver=0;p.driverPending=false;p.driverAfter=p.railAt=0;p.driverFails=0;
+            p.st=St::Created;
             SaveIds(i,p);if(!p.vehiclePending)MakeTrafficPair(i,p);++resident;
-            SetLife(i,p,spawnflow::Life::Born,"sited_and_made");SetLife(i,p,spawnflow::Life::Proving,"frozen_until_seated");++g_tally.made;
-            Log("OBS system=traffic.birth event=%s slot=%d vehicle=%08X driver=%08X stage=proving at=%.2f,%.2f,%.2f",
-                p.vehicle?"completed":"queued",i,p.vehicle,p.driver,at.x,at.y,at.z);
+            SetLife(i,p,spawnflow::Life::Born,"sited_and_made");SetLife(i,p,spawnflow::Life::Driving,"car_on_the_road");++g_tally.made;
+            Log("OBS system=traffic.birth event=%s slot=%d vehicle=%08X stage=car at=%.2f,%.2f,%.2f",
+                p.vehicle?"completed":"queued",i,p.vehicle,at.x,at.y,at.z);
             ++g_rushMade;
         }
-        // The live fill's state, every 5 s while the live window is open.
-        if(live&&filling&&now-g_liveToldAt>=5000){
-            g_liveToldAt=now;
-            // The cap is the one the Arbiter applies above (FleetTarget(true, total) = every slot), not the old 32-car live cap.
-            Log("OBS system=traffic.live vehicle=00000000 event=state resident=%d cap=%d waiting=%d waiting_cap=%d",resident,total,waiting,spawnflow::rules::maxWaitingPlay);
-        }
-        // Progress for the loading-screen log line: route positions that hold a vehicle with a living driver (placed now,
+        // Progress for the loading-screen log line: route positions that hold a vehicle (placed now,
         // or kept from an earlier visit). Staged ones stay frozen until their autopilot takes them.
         int placed=0;
-        for(int i=0;i<total;++i){const auto& p=g_pairs[i];FvoTrafficRef v{},d{};
-            if(Info(p.vehicle,v)&&Info(p.driver,d)&&!d.dead)++placed;
+        for(int i=0;i<total;++i){const auto& p=g_pairs[i];FvoTrafficRef v{};
+            if(p.vehicle&&Info(p.vehicle,v))++placed;
         }
         (void)pp;
-        if(g_api->arrivalProgress)engineport::Forward<&FvoTrafficApi::arrivalProgress>(g_api,"arrivalProgress","generator",0u,total,placed);
+        if(g_api->arrivalProgress)engineport::Forward<&FvoTrafficApi::arrivalProgress>(g_api,"arrivalProgress","generator",0u,total-int(std::count_if(g_pairs.begin(),g_pairs.begin()+std::max(0,total),[](const Pair& p){return p.owed||(p.barred&&p.st==St::Empty);})),placed);
         // Start/Swap: the editor's loading panel stays up while positions are still being filled under the map.
         if(g_rushFill){
             const bool underCover=screen>=2&&panelCover;
@@ -3592,7 +3536,7 @@ namespace generator
             const bool work=underCover&&(InitialAdmissionsPending()||unproven>0||
                 (now<g_factoryCoverWorkUntil&&elapsed<spawnrule::kSettleLimitMs));
             const bool nearbyPilot=underCover&&!work&&std::any_of(g_pairs.begin(),g_pairs.end(),[&](const Pair& p){
-                if(!p.vehicle||p.retired||(!p.staged&&!p.handoffPending))return false;
+                if(!p.vehicle||p.retired||(!p.Staged()&&!p.handoffPending))return false;
                 return std::any_of(snap.begin(),snap.end(),[&](const FvoTrafficVehicle& v){
                     return p.vehicle==v.id&&v.hasBody&&std::hypot(v.x-pp.x,v.y-pp.y)<kDriver3DNear;
                 });
@@ -3608,8 +3552,8 @@ namespace generator
             std::lock_guard lock(g_rushLock);
             g_rush.total=total;g_rush.placed=placed;g_rush.made=g_rushMade;g_rush.skipped=int(g_initialRejected.size());
             g_rush.driving=0;
-            for(const auto& p:g_pairs)if(p.vehicle&&(!g_handoffFacts||(!p.staged&&!p.handoffPending&&Driving(p)))&&
-                engineport::Forward<&FvoTrafficApi::usesVehicle>(g_api,"usesVehicle","generator",0u,p.vehicle))++g_rush.driving;
+            for(const auto& p:g_pairs)if(p.vehicle&&(!g_handoffFacts||(!p.Staged()&&!p.handoffPending&&Driving(p)))&&
+                (p.railAt||engineport::Forward<&FvoTrafficApi::usesVehicle>(g_api,"usesVehicle","generator",0u,p.vehicle)))++g_rush.driving;
             g_rush.active=pending?1:0;g_rush.phase=int(phase);
             if(!pending){g_rushFill=false;
                 Log("OBS system=traffic.window event=x_panel_closed phase=%d screen=%d panel=%d elapsed_ms=%llu",int(phase),screen,int(panelCover),elapsed);
@@ -3629,9 +3573,8 @@ namespace generator
         g_factorySearchAt=0;g_factoryCandidateAt=0;g_factorySearchCursor=0;g_factoryCoverWorkUntil=0;
         g_factoryAnchors.clear();
         g_off=false;g_createdAt=g_factoryCreatedAt=g_lastTick=0;g_admission=-1;g_cursor=0;
-        g_path={};g_coverEndedAt=g_zoneReportAt=0;g_zoneLostChecks=0;g_zoneRadius=0;
-        g_initialScene.clear();g_initialRoads.clear();g_initialRejected.clear();g_initialAlternatives.clear();g_initialAttempt.clear();g_initialFails.clear();g_initialCursor=0;g_initialMap=false;
-        g_initialClockPending=false;g_deferredRegistry.clear();g_registryRecoveryAt=0;g_linkedRecoveryAt=0;g_registryRecoveryCursor=0;g_takenRelease.clear();g_handoffCursor=0;
+        g_slotPose.clear();g_slotPoseOk.clear();g_initialScene.clear();g_initialRejected.clear();g_initialAlternatives.clear();g_initialAttempt.clear();g_initialFails.clear();g_initialCursor=0;g_initialMap=false;
+        g_initialClockPending=false;g_deferredRegistry.clear();g_savedAt.clear();g_savedAtWritten.clear();g_savedAtAt=0;g_registryRecoveryAt=0;g_linkedRecoveryAt=0;g_registryRecoveryCursor=0;g_takenRelease.clear();g_handoffCursor=0;
         g_passRefused.clear();g_clearanceWaiting.clear();g_wasCovered=false;g_coldFilling=false;g_landings.clear();g_landingAt=0;g_doomed.clear();g_retiring.clear();
         HealthSave(GetTickCount64(),true);g_tally.Clear();  // card HR2: Health's records last across loads (no Clear)
         // These clears were inside the comment above and never ran (found 2026-11-21): the model rules come back with the
@@ -3647,6 +3590,7 @@ namespace generator
         g_landings.clear();
         for(int i=0;spots&&i<count;++i){Landing l;l.at=spots[i];l.key=names&&names[i]?names[i]:std::to_string(i);g_landings.push_back(l);}
     }
+    void SetSavedLane(SavedLaneFn fn){g_savedLane=fn;}
     void SetSavedFleetJourney(bool (*matches)(unsigned,unsigned,const char*)){g_savedFleetJourney=matches;}
     void SetPanelCover(int (*covered)()){g_panelCover=covered;}
     void RushStatus(FvoRushState* out){
@@ -3661,7 +3605,7 @@ namespace generator
     }
     void Housekeeping(){if(g_api)Tick();}
     // CC-1 -> CC-2/CC-3: the core's cover owner reports the loading screen's close frame (the cover still holds on it). Same checks as
-    // Tick (traffic on, the world this pool belongs to); then Health judges with the closing fact and Retirement removes under cover.
+    // Tick (traffic on, the world this pool belongs to); then Health judges and Retirement removes under cover.
     void SetTripReaders(const char* (*refusal)(unsigned,int*,int*),int (*routeRoom)(int,int*,int*,const char**)){g_tripRefusal=refusal;g_routeRoom=routeRoom;}
     bool ReadVehicles(Snap& snap,bool includeHeld=false){
         snap.resize(kSnapMax);
@@ -3697,7 +3641,7 @@ namespace generator
             g_factoryStockAt=0;g_belowStock.clear();
             g_factorySearchAt=0;g_factoryCandidateAt=0;g_factorySearchCursor=0;g_factoryCoverWorkUntil=0;
             g_parkedGrants.clear();
-            g_admission=-1;g_lastTick=0;g_lastCoveredAt=GetTickCount64();g_coverPassDone=false;
+            g_admission=-1;g_lastTick=0;g_coverPassDone=false;
             for(auto& p:g_pairs)if(p.factoryLease)FactoryCancel(p);
             if(!g_world.empty())g_worldPools[g_world]={g_spots,g_reuse,g_names,g_pairs};
             g_world=name;auto it=g_worldPools.find(name);
@@ -3709,11 +3653,12 @@ namespace generator
         RushStep();
         const auto now=GetTickCount64();
         if(g_lastTick&&now-g_lastTick>1000){const auto gap=now-g_lastTick;
-            for(auto& p:g_pairs)for(auto* t:{&p.at,&p.seatAt,&p.tripAt,&p.watchAt,&p.idleSince,&p.askAt,&p.busySince,&p.no3DSince,&p.noBodySince})if(*t)*t+=gap;
+            for(auto& p:g_pairs)for(auto* t:{&p.at,&p.seatAt,&p.tripAt,&p.watchAt,&p.idleSince,&p.askAt,&p.busySince,&p.no3DSince})if(*t)*t+=gap;
         }g_lastTick=now;
         Snap snap;if(!ReadVehicles(snap))return;
         if(!PhysicalFleetActive()&&ObserveFactoryStock(snap,now))Reconcile();
         const int presentation=engineport::Forward<&FvoTrafficApi::presentation>(g_api,"presentation","generator",0u);
+        g_playerAt=pp;
         RecoverSavedFleet(now,presentation);
         // Remember observable origins independently of which fleet member is
         // waiting there; a new slot/route must not erase the player's knowledge.
@@ -3730,16 +3675,9 @@ namespace generator
         }
         const bool panelCover=presentation!=2||!g_rushFill||XPanelCovered();
         const bool preparing=g_rushFill&&GetTickCount64()-g_rushAt.load()<spawnrule::kResetLimitMs;
-        // Live mid-game road fill disabled (2026-11-23, user: "completely turned off"): spawning runs only behind cover (loading screen or X panel).
-        if(presentation!=1||!g_lastCoveredAt)g_lastCoveredAt=now;
-        const bool liveRoad=false;
-        const auto window=spawnflow::WindowNow(presentation,preparing,false,liveRoad,panelCover);
-        {   static bool liveWasOpen=false;
-            if(window.live!=liveWasOpen){liveWasOpen=window.live;Log("OBS system=traffic.live vehicle=00000000 event=window state=%s settle_ms=%llu fleet_cap=%d stretch_m=%.0f demand=%s",window.live?"open":"closed",spawnrule::kLiveSettleMs,int(g_initialScene.size()),spawnflow::rules::liveRadius,"physical_shortfall");}
-        }
+        const auto window=spawnflow::WindowNow(presentation,preparing,panelCover);
         spawnflow::BirthBudget budget;
-        PrioritizeHealth(snap,now,presentation);
-        for(int i=0;i<int(g_pairs.size());++i)Step(i,g_pairs[i],g_spots[i],pp,snap,now,presentation,window,budget);
+        for(int i=0;i<int(g_pairs.size());++i)Step(i,g_pairs[i],pp,snap,now,presentation,window,budget);
         ServiceHandovers(snap,now);
         Snap held;
         const Snap* occupancy=&snap;
@@ -3750,51 +3688,31 @@ namespace generator
             flowStepAt=now;
             const int slots=std::min(int(g_initialScene.size()),int(g_pairs.size()));
             g_slotPose.resize(std::size_t(slots));g_slotPoseOk.resize(std::size_t(slots));
-            int real=0,simulated=0,returned=0;
+            int real=0,simulated=0;
             for(int i=0;i<slots;++i){
                 auto& p=g_pairs[std::size_t(i)];
                 FvoTrafficRef v{};const bool haveCar=p.vehicle&&!p.retired&&Info(p.vehicle,v)&&v.usable;
                 const FvoPoolSpot car{v.x,v.y,v.z,0};
-                g_slotPoseOk[std::size_t(i)]=g_flowPose(i,haveCar?&car:nullptr,g_slotPose[std::size_t(i)])?1:0;
+                // A real car (loaded or still waiting in its unloaded cell) holds its position; otherwise the position is simulated.
+                const FvoPoolSpot* sample=haveCar?&car:nullptr;
                 if(haveCar)++real;else ++simulated;
-                // Far past the loaded area: the car goes back to the flow (retired out of sight; its position keeps moving simulated).
-                const double away=haveCar?std::hypot(v.x-pp.x,v.y-pp.y):0;
-                const int fleetMode=haveCar&&g_fleetState?g_fleetState(p.vehicle):0;
-                const bool stuck=haveCar&&away>spawnflow::rules::liveRadius&&(fleetMode==3||(p.proving&&!v.has3D));
-                if(!stuck)p.flowStuckSince=0;else if(!p.flowStuckSince)p.flowStuckSince=now;
-                const bool stuckLong=stuck&&now-p.flowStuckSince>=kFlowStuckMs;
-                if(liveRoad&&presentation==1&&haveCar&&((!p.proving&&!p.staged&&!p.handoffPending&&Driving(p)&&away>kFlowReturnM)||stuckLong)){
-                    const auto order=DecideRetirement(p,p.driver,"returned_to_flow");
-                    if(order.decision.now){
-                        if(g_fleetRelease)g_fleetRelease(p.vehicle);
-                        Log("OBS system=traffic.flow vehicle=%08X driver=%08X event=returned_to_flow slot=%d distance=%.0f reason=%s fleet_mode=%d rule=%s",p.vehicle,p.driver,i,away,
-                            stuckLong?(p.proving?"no_model_outside_loaded_area":"not_moving_outside_loaded_area"):"beyond_return_distance",fleetMode,order.rule);
-                        SetLife(i,p,spawnflow::Life::Retiring,"returned_to_flow");ApplyRetirement(order);
-                        p=Pair{};p.st=St::Empty;SaveIds(i,p);++returned;
-                    }
-                }
+                g_slotPoseOk[std::size_t(i)]=g_flowPose(i,sample,g_slotPose[std::size_t(i)])?1:0;
             }
             if(now-g_flowToldAt>=10000){g_flowToldAt=now;
-                Log("OBS system=traffic.flow vehicle=00000000 event=state positions=%d real=%d simulated=%d returned=%d edge_min_m=%.0f live_max_m=%.0f return_m=%.0f",
-                    slots,real,simulated,returned,kFlowEdgeMinM,spawnflow::rules::liveRadius,kFlowReturnM);}
+                Log("OBS system=traffic.flow vehicle=00000000 event=state positions=%d real=%d simulated=%d",
+                    slots,real,simulated);}
         }
-        LARGE_INTEGER sceneFrom{},sceneTo{},sceneHz{};QueryPerformanceFrequency(&sceneHz);QueryPerformanceCounter(&sceneFrom);
         InitialScene(snap,occupancy,pp,now,presentation,panelCover,window,budget);
-        QueryPerformanceCounter(&sceneTo);
-        if(window.live&&sceneHz.QuadPart){  // LV-3 cost: the fill's own time per tick, so the next run measures what a live fill costs the frame
-            static double worst=0,total=0;static int ticks=0;static ULONGLONG toldAt=0;
-            const double ms=1000.0*double(sceneTo.QuadPart-sceneFrom.QuadPart)/double(sceneHz.QuadPart);
-            worst=std::max(worst,ms);total+=ms;++ticks;
-            if(now-toldAt>=10000){toldAt=now;Log("OBS system=traffic.live vehicle=00000000 event=tick_cost ticks=%d average_ms=%.3f worst_ms=%.3f",ticks,total/std::max(1,ticks),worst);worst=total=0;ticks=0;}
-        }
+        LoadOccupants(pp,now,presentation,window,budget);  // after the cars: a driver never takes a car's birth grant
         std::vector<FvoPopulationInspectV1> inspected;inspected.reserve(g_pairs.size());
-        for(std::size_t i=0;i<g_pairs.size();++i){const auto& pair=g_pairs[i];FvoPopulationInspectV1 row;row.vehicle=pair.vehicle;row.driver=pair.driver;row.state=int(pair.st);row.retired=pair.retired;row.staged=pair.staged;row.armed=pair.armed;row.vehiclePending=pair.vehiclePending;row.driverPending=pair.driverPending;row.at=now;
+        for(std::size_t i=0;i<g_pairs.size();++i){const auto& pair=g_pairs[i];FvoPopulationInspectV1 row;row.vehicle=pair.vehicle;row.driver=pair.driver;row.state=int(pair.st);row.retired=pair.retired;row.staged=pair.Staged();row.armed=pair.armed;row.vehiclePending=pair.vehiclePending;row.driverPending=pair.driverPending;row.at=now;
             std::snprintf(row.name,sizeof row.name,"%s",i<g_names.size()?g_names[i].c_str():"unnamed slot");
             const int fleetMode=pair.vehicle&&g_fleetState?g_fleetState(pair.vehicle):0;
-            const char* reason=fleetMode==2?"active journey; rail owns motion":fleetMode==3?"active journey; awaiting engine evidence":IsFactorySlot(int(i))?pair.factoryWhy:pair.retired?"retiring existing identity":pair.vehiclePending?"vehicle creation pending":pair.driverPending?"driver creation pending":pair.relocating?"existing placement pending":pair.noBodySince?"waiting for physics body":pair.no3DSince?"waiting for driver model":pair.proving?"existing readiness validation":pair.handoffPending?"handoff proof pending":pair.sending?"existing departure pending":pair.staged?"staged; awaiting pilot handover":pair.st==St::Started?"active journey":pair.st==St::Ready?"ready; awaiting route assignment":pair.st==St::Created?"pair created; awaiting readiness":pair.st==St::Failed?"existing recovery pending":pair.st==St::Empty?"empty; awaiting admission":"reconciling saved identity";
+            const char* reason=fleetMode==2?"active journey; rail owns motion":fleetMode==3?"active journey; awaiting engine evidence":IsFactorySlot(int(i))?pair.factoryWhy:pair.retired?"retiring existing identity":pair.vehiclePending?"vehicle creation pending":pair.driverPending?"driver creation pending":pair.no3DSince?"waiting for driver model":pair.handoffPending?"handoff proof pending":pair.Staged()?"held; awaiting a rail path":pair.st==St::Started?"active journey":pair.st==St::Ready?"ready; awaiting route assignment":pair.st==St::Created?(pair.driver?"driver being seated":"car without a driver"):pair.st==St::Failed?"existing recovery pending":pair.st==St::Empty?"empty; awaiting admission":"reconciling saved identity";
             std::snprintf(row.reason,sizeof row.reason,"%s",reason);inspected.push_back(row);
         }
         populationinspect::Publish(std::move(inspected));
         HealthPublish();HealthSave(now,false);
+        SavedPlacesTick(now);
     }
 }

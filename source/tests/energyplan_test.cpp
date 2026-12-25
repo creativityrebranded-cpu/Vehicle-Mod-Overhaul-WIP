@@ -337,6 +337,38 @@ int main() {
         std::printf("   steep ramp: reached=%d hover %.1f s\n", int(r.reached), r.hoverSeconds);
         Check(r.reached && r.hoverSeconds > 0, "D6 both: a slope too steep for wheels is flown");
     }
+    {   // HF-1 (2026-12-17 run 26460): FF1001B3 lifted off at lc_sky_crescent_liftoff, nose 20 deg, the lane heading -62 deg, and spun on the
+        // spot for 8 min (0.6 m/s crawl, 82 turns). As in the game: no cost-to-go field on a flight-only stretch (planenergy passes nullptr for
+        // travel 2), weighted (managed) recovery, the crescent's first points with lane 0 5 m right of the line. Every start heading must leave
+        // along the lane: 100 m within 20 s, no spin (under 360 deg of turning), crawling (under 1.7 m/s) at most a fifth of the time.
+        auto crescent = [] {
+            planscene::Scene s; s.travel = 2; s.hoverPossible = true; s.flightLine = true; s.lanes = true; s.continuousRecovery = true; s.laneHalf = 5;
+            const double p[][3] = { {-178.65,2035.81,15.67},{-187.59,2040.62,19.07},{-204.98,2050.54,14.21},{-223.74,2059.64,15.08},{-244.13,2066.43,18.45},{-265.3,2071.65,25.13},{-285.82,2075.52,31.16},{-307.08,2078.57,34.9} };
+            double st = 0;
+            for (int i = 0; i < 8; ++i) { const int a = i ? i - 1 : 0, b = i ? i : 1; const double dx = p[b][0] - p[a][0], dy = p[b][1] - p[a][1], l = std::hypot(dx, dy);
+                planscene::RoutePoint q{ p[i][0] + dy / l * 5, p[i][1] - dx / l * 5 }; q.z = p[i][2];
+                if (i) st += std::hypot(q.x - s.route.back().x, q.y - s.route.back().y); q.station = st; s.route.push_back(q); }
+            s.floor = [](double, double, double& z) { z = 13; return true; }; s.Index(); return s; };
+        bool all = true;
+        for (double deg : { 19.6, -61.7, 0.0, 90.0, 118.0, 180.0 }) {
+            auto sc = crescent(); bicycle::Spec hk = k; hk.hoverTop = 22;
+            bicycle::State s; s.x = -175.83; s.y = 2035.11; s.heading = deg * kPi / 180; s.speed = 4.3; s.z = 15.7;
+            energyplan::Memory mem; double st0, st, la, ha; sc.Route(s.x, s.y, st0, la, ha);
+            double t = 0, turned = 0, crawl = 0; st = st0;
+            for (; t < 20 && st - st0 < 100; t += .1) {
+                sc.Route(s.x, s.y, st, la, ha);
+                const auto p = energyplan::Plan(s, hk, 22, sc, mem, t, {}, st, nullptr);
+                const auto a = p.traj[0], b = p.traj[1]; bicycle::State n = s;  // move the car 0.1 s along the plan's first step
+                n.x += .5 * (b.x - a.x); n.y += .5 * (b.y - a.y); n.z += .5 * (b.z - a.z); n.speed += .5 * (b.speed - a.speed); n.mode = b.mode; n.input = b.input;
+                n.heading += .5 * std::remainder(b.heading - a.heading, 2 * kPi);
+                turned += std::fabs(n.heading - s.heading); if (std::fabs(s.speed) < 1.7) crawl += .1; s = n;
+            }
+            const bool ok = st - st0 >= 100 && turned * 180 / kPi < 360 && crawl <= .2 * t;
+            std::printf("   HF-1 crescent liftoff, nose %4.0f: %.0f m along the lane in %.1f s, turned %.0f deg, crawling %.0f%%\n", deg, st - st0, t, turned * 180 / kPi, t > 0 ? 100 * crawl / t : 0);
+            all = all && ok;
+        }
+        Check(all, "HF-1 flight-only lane, no field: leaves along the lane from any heading (was: spun on the spot)");
+    }
     {   // D7 facing: on a flight-only stretch north with the nose to be kept east (a combat line): it moves north while its nose turns east.
         planscene::Scene sc; road(sc, 120, 2, true); sc.facing = 1.5708;
         bicycle::State s; s.speed = 0;

@@ -64,12 +64,6 @@ inline std::array<V3, 9> Points(const Body& c) {
     out[8] = c.centre;
     return out;
 }
-// Share of the car inside any box of the chain, 0..1. A car may span two tiles: the chain counts as one space.
-inline double Share(const Box* boxes, int count, const Body& car) {
-    int in = 0;
-    for (const V3& p : Points(car)) for (int i = 0; i < count; ++i) if (Contains(boxes[i], p, 1e-6)) { ++in; break; }
-    return in / 9.0;
-}
 
 // D13: one box per tile leaves a gap on the outside of a bend. Neighbouring boxes are lengthened to meet, so the chain reads as one space.
 // For containment only: the wanted surface still reads the boxes as drawn. kJoinMax bounds it on a very sharp corner.
@@ -116,8 +110,6 @@ struct Containment {
         if (contained && share < kLostShare) contained = false;
         return contained;
     }
-    // A planned move is refused only when contained and it leaves. Entering and moving about inside are never refused.
-    bool Refuses(double shareNow, double shareNext) const { return contained && Judge(shareNow, shareNext) == Move::Exiting; }
 };
 
 // What a box says about the surface under a point: the Touch bottom's height, or nothing to touch and the height to fly from.
@@ -138,17 +130,7 @@ inline Surface SurfaceAt(const Box& b, double x, double y, double z) {
     return s;
 }
 
-// Old tile shapes read as boxes (design section 3). Stored values are never rewritten; this is only how they read.
-// Kinds as roadplan::Kind: 0 default, 1 flat, 2 box, 3 rounded, 4 tube, 5 trapezoid, 6 open air.
-// D11 is NOT approved by the user: rounded, tube and trapezoid tiles give no box (false) and keep today's behaviour exactly. Reading them as
-// their enclosing box is a compatibility exception; flip kEnclosingOldShapes only on the user's explicit yes.
+// The old-shape reader (FromKind, design section 3, D11 not approved) was never called by the mod and was removed 2026-12-18;
+// stored tile kinds are untouched. A D11 yes would bring it back from notes/removal-pass-20261217/source-before-pass2.
 constexpr double kDefaultHeight = 5.0;
-constexpr bool kEnclosingOldShapes = false;  // D11
-inline bool FromKind(Box& b, int kind, double storedHeight) {
-    if (!kEnclosingOldShapes && (kind == 3 || kind == 4 || kind == 5)) return false;
-    b.halfHeight = (storedHeight > 0 ? storedHeight : kDefaultHeight) * 0.5;
-    b.faces = { State::Touch, State::Avoid, State::Avoid, State::Avoid, State::Avoid, State::Avoid };
-    if (kind == 6) b.faces[Bottom] = State::Avoid;  // open air: nothing to touch, the car is boxed into its corridor
-    return true;
-}
 }

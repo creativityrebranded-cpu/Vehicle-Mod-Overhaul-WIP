@@ -1,6 +1,5 @@
 #include "../handoff.h"
 #pragma once
-#include "../camera_visibility.h"
 // Stable world-owned fleet. Reconcile edits without replacing or moving healthy pairs.
 // Missing capacity is prepared under the loading screen or X panel.
 // The core enforces engine-side admission.
@@ -19,6 +18,7 @@
 
 namespace generator
 {
+    void SetLodWindow(double (*read)(unsigned*));
 	void Attach(const FvoTrafficApi* api, FvoLog_t log);
     void SetStorage(const wchar_t* registry); // bind a stable playthrough path before starting a frame
     // Optional save-profile prototype. The private and road phases share the same Route cookie.
@@ -43,7 +43,7 @@ namespace generator
     // site rays, the ramp lift and the lane-ahead check. occupied: another vehicle stands there (Other Vehicles + Census pairs).
     // Returns 1 with `at` set (x, y on the lane, z = field floor + rest height + drop margin), or 0 with *why.
     struct RoadSite { double station=0, interval=0; };
-    using SiteGate=int (*)(int slot,int attempt,unsigned base,double radius,double halfHeight,FvoPoolSpot& at,bool occupied,bool spotRejected,RoadSite& road,const char** why);
+    using SiteGate=int (*)(int slot,int attempt,unsigned base,double radius,double halfHeight,FvoPoolSpot& at,bool occupied,bool spotRejected,RoadSite& road,const char** why);  // simple traffic step 1: the spot at the slot's flow station, height from the route
     using RoadSpacingGate=bool (*)(int slot,const RoadSite& road,const FvoPoolSpot& other,double& gap);
     void SetSiteGate(SiteGate gate,RoadSpacingGate spacing);
     // Background flow (2026-11-21): the pose of a route position's car now. car: the real car of that position (its station follows it),
@@ -53,7 +53,7 @@ namespace generator
     // Census copy for core readers (trafficcensusapi.h): optional; null when the core has no such export.
     void SetCensusPublisher(FvoTrafficCensusPublishV1 publish,FvoTrafficCensusForgetV1 forget);
     void SetBirthListener(FvoTrafficBirthFnV1 listener);
-    void SetHandoffListeners(handoff::ReadFacts facts,handoff::Release release,handoff::RetireShow retire);
+    void SetHandoffListeners(handoff::ReadFacts facts,handoff::Release release,handoff::RetireShow retire,handoff::ReadHold readHold=nullptr);
     using AdoptionSite=bool (*)(int slot, const FvoTrafficVehicle&, FvoPoolSpot& pose, double& distance);
     void SetAdoptionSite(AdoptionSite site);
     void SetAdoptionSources(FvoAdoptionFactsFnV1 facts, FvoAdoptionClaimFnV1 claim);
@@ -72,12 +72,12 @@ namespace generator
                           FvoFleetRailStateV1Fn state, FleetPath path);
     bool PhysicalFleetActive();
     unsigned FleetPriority(double distance);
-    void SetCameraAhead(int (*fn)(double x,double y,double z,double seconds,double* turnDegPerS));  // CP-1: core FVO_CameraAheadV1
-    void SetCameraEnvelopeAhead(int (*fn)(double x,double y,double z,double seconds,double radius));  // optional, for deep falls
-    void SetCameraEvidence(cameravisibility::Reader reader,cameravisibility::ForecastReader forecast);
+    void SetDriverSeen(int (*fn)(unsigned id));  // simple traffic step 2 (E2): core FVO_TrafficDriverSeenV1 (null: an older core, rays only)
     void SetBirthRefusal(FvoBirthRefusalFnV1 refusal);  // core FVO_TrafficBirthRefusalV1: the core's own reason for a refused birth
-    void SetFarDispatch(int (*fn)(unsigned vehicle, unsigned driver, double x, double y, double z));  // core FVO_TrafficDispatchFarV1: Full LOD + Havok/Refile far dispatch
-    void SetRemovalPrediction(bool on);  // CP-1: settings.ini [traffic] removeByCameraPrediction (Retirement also removes by camera prediction)
+    void SetBirthHidden(int (*fn)(unsigned base, double x, double y, double z));  // core FVO_TrafficBirthHiddenV1: 0 in play (births closed), -1 covered
+    void SetBirthInSpotCell(bool yes);  // simple traffic K6: the core exports FVO_TrafficBirthInSpotCellV1 (cars made in their own spot's cell)
+    // Pair lifecycle B/C (2026-12-19), optional core exports (null on an older core):
+    bool HeldForPlacement(unsigned vehicle);                                   // C3: birth hold still stands (not released)
     void SetSpotTest(int (*fn)(unsigned vehicle));  // ST-B: the core's FVO_SpotTestV1 (null: an older core, no spot-test fact)
     void SetRelocation(FvoRelocationStatusFn fn);   // the core's FVO_TrafficRelocationV1 (null: an older core, no relocation receipts)
     bool HealthModel(unsigned model, FvoTrafficHealthModelV1& out);  // card FR1: Health's published record (any thread)
@@ -86,7 +86,6 @@ namespace generator
     bool HealthSpot(const char* route, int index, FvoTrafficHealthSpotV1& out);  // card RI-4: the index-th rejected spot of a route (any thread)
     void SetModelRules(const std::vector<std::vector<unsigned>>& skip); // per position (as SetSpots): models it may not hold (vehicle rules)
     void SetInitialScene(const FvoPoolSpot* spots,int count); // active, distributed lane positions; covered initialization only
-    void SetInitialRoads(const std::vector<bool>& roads); // same covered admission, existing grounded birthSite adapter
     void SetInitialAlternatives(int slot,const FvoPoolSpot* spots,int count);
     void WaitForInitialClock(bool pending);
     bool InitialVehicle(int spot); // callback binding may select the authored initial route/lane
@@ -98,6 +97,8 @@ namespace generator
 	void Rush(const FvoRushPlace* places, int count);  // any thread
 	void RushStatus(FvoRushState* out);                // any thread
     void SetLandingSpots(const FvoPoolSpot* spots,const char* const* names,int count); // the world's landing spots (kept in trafficpool.ini per world)
+    using SavedLaneFn=bool(*)(unsigned,unsigned,const char*,double,double,double,double&,double&);
+    void SetSavedLane(SavedLaneFn);
     void SetSavedFleetJourney(bool (*matches)(unsigned vehicle,unsigned base,const char* world));
     void SetPanelCover(int (*covered)());
 }

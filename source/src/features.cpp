@@ -11,10 +11,6 @@
 #include <mutex>
 #include <string>
 
-// The decision pipeline stays off in player releases until proven in game; test builds run it (design section 15).
-// PD-1a (user, 2026-11-12: "can you do these 4"): one driver, the plan, in every build. The old lane driver, detour and mode selector were
-// still driving flying cars (planHover off) and every car in player builds (planArbiter off). A settings.ini key still wins.
-static constexpr bool kPlanDefault = true;
 
 namespace features
 {
@@ -40,7 +36,7 @@ namespace features
 			{ Id::NativeGround, "Ground planner and native driving (experimental)", "Vehicles plan their routes on the ground first: around water, cliffs, steep slopes and buildings, on roads where there are any, flying only where driving cannot go. Vehicles with a driver use the game's own ground driving. Off: the old hover-or-drive rules.", L"nav", L"groundPlanner", false },
 			{ Id::DebugLog, "Detailed log", "Writes much more to the mod's log, for bug reports.", L"log", L"verbose", false },
 			{ Id::Traffic, "Everyday traffic", "Calm NPCs take parked vehicles near you on trips. With city traffic installed they fly the routes in Data/SFSE/Plugins/FVO_Traffic: onto a route, off at the exit nearest a landing place, or a lap and home. No vehicles are created.", L"context", L"traffic", true },
-			{ Id::RouteMarkers, "Show traffic routes", "Probes in the sky along every route in the FVO_Traffic files of the world you are in, larger ones at exits and landing places. The routes themselves are only defined in the files.", L"traffic", L"markers", true },
+			{ Id::RouteMarkers, "Show traffic routes", "Show lights along routes and at stops. Before uninstalling, switch off, visit each affected world and save in a new slot with FVO still installed.", L"traffic", L"markers", false },
 			{ Id::WallPass, "FVO vehicles pass the loaded-area wall", "The game keeps an invisible box round the loaded cells: moving bodies that touch its sides bounce back, and characters are moved back inside (this pulled traffic drivers out of their seats). On: vehicles FVO is flying and their drivers pass the side walls and are not moved back; everything else, and the floor, stay as the game made them.", L"physics", L"fvoWallPass", true },
 			{ Id::Radar, "Vehicle radar", "Test builds: each vehicle sweeps around and ahead of itself; every object a sweep hits is looked up in the game's own collision rules and given its real size, and the energy planner sees those boxes. Off: no radar.", L"traffic", L"radar", true },  // radar.h
 			{ Id::ScriptMode, "Script mode", "Vehicles follow their route paths with no object detection: only hazard boxes you place, the known positions of other vehicles and people are obstacles. For roads the normal autopilot does not handle well.", L"traffic", L"scriptMode", false },  // features.h ScriptMode
@@ -71,6 +67,8 @@ namespace features
 		{
 			std::lock_guard lk(g_lock);
 			const auto& ini = IniPath();
+#ifndef FVO_LITE
+            // A Full installer fragment must never write the shared settings during a Lite run.
             static bool installerChecked=false;
             if(!installerChecked){
                 installerChecked=true;
@@ -87,6 +85,7 @@ namespace features
                     }
                 }
             }
+#endif
             WIN32_FILE_ATTRIBUTE_DATA attributes{};
             const bool exists=!ini.empty()&&GetFileAttributesExW(ini.c_str(),GetFileExInfoStandard,&attributes);
             const auto error=exists?ERROR_SUCCESS:GetLastError();
@@ -111,7 +110,10 @@ namespace features
 
 	bool On(Id id)
 	{
-		if (!Available(id)) return false;
+		#ifdef FVO_LITE
+        if (id!=Id::PhysicalVtol && id!=Id::FreeRoll && id!=Id::FlightAssist) return false;
+#endif
+        if (!Available(id)) return false;
 		if (AlwaysOn(id)) return true;
 		if (id == Id::PhysicalAi) id = Id::PhysicalVtol;  // one Physical flight switch for the player and every pilot
 		if (!g_loaded) {

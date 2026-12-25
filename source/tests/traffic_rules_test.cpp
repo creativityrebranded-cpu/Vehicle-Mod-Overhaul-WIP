@@ -3,6 +3,7 @@
 #include "traffic/adoption_api.h"
 #include "traffic/slotcookie.h"
 #include "traffic/retiringrecord.h"
+#include "traffic/savedowed.h"
 #include <cstdio>
 #include <cstring>
 static int failed = 0, checks = 0;
@@ -84,6 +85,35 @@ int main() {
     Check(retiringrecord::DriverStillOurs(true, true, 0x001591EA, 0x001591EA) && retiringrecord::DriverStillOurs(true, true, 0x00ABCDEF, 0), "ownership (SW-2): a driver: an actor with the stored base (none stored: any actor)");
     Check(!retiringrecord::DriverStillOurs(true, false, 0x001591EA, 0x001591EA) && !retiringrecord::DriverStillOurs(true, true, 0x00ABCDEF, 0x001591EA), "ownership (SW-2): not an actor, or another base -> not touched");
 
+    {
+        using namespace savedowed;
+        unsigned long long t = 0;
+        Check(!NearProof(true, 50, 600000, t) && t == kStepCapMs, "saved: one long gap counts as one step, not as proof");
+        for (int i = 0; i < 3; ++i) NearProof(true, 50, 6000, t);
+        Check(!NearProof(false, 50, 6000, t) && t == 0, "saved: a cover starts the proof again");
+        bool proven = false; for (int i = 0; i < 6; ++i) proven = NearProof(true, 50, 6000, t);
+        Check(proven, "saved: 30 s of play near the place proves");
+        Check(!NearProof(true, kNearM + 1, 6000, t), "saved: far away proves nothing");
+        Facts f;
+        Check(Decide(f) == Find::Wait, "saved: not built yet -> wait");
+        f.proven = true; Check(Decide(f) == Find::Forget, "saved: not built where it was saved -> gone");
+        f = {}; f.vehicle = true; f.vehicleUsable = true;
+        Check(Decide(f) == Find::Forget, "saved: the id names another base -> dropped");
+        f.baseOk = true; Check(Decide(f) == Find::Take, "saved: the car comes back before its driver is built (the driver is waited for on it)");
+        f.driver = f.driverUsable = f.driverActor = f.aboard = true;
+        Check(Decide(f) == Find::Take, "saved: the seated pair is taken back");
+        f.busy = true; Check(Decide(f) == Find::Wait, "saved: another job has it -> wait"); f.busy = false;
+        f.aboard = false; Check(Decide(f) == Find::TakeVehicle, "saved: an actor out of the car may be the world's: the car comes back alone");
+        f.driver = false; f.surplus = true; Check(Decide(f) == Find::TakeVehicle, "saved: a surplus car without its driver -> the vehicle only");
+        f.surplus = false;
+        f.driver = true; f.driverDead = true; Check(Decide(f) == Find::Forget, "saved: dead driver -> the world's");
+        const auto slot = AssignPlaces({L"pair_b", L"pair_x", L"pair_a", L"pair_y"}, {true, true, true, true},
+                                       {L"pair_a", L"pair_b", L"pair_c"}, {true, true, true});
+        Check(slot == std::vector<int>({1, 2, 0, -1}), "saved: own key first, then a free place, none beyond the demand");
+        const auto places = ParsePlaces(FormatPlaces({{0xFF000010u, {-1234.4, 5678.0}}, {0xFF000011u, {1.0, 2.0}}}).c_str());
+        Check(places.size() == 2 && places.at(0xFF000010u).first == -1234 && places.at(0xFF000011u).second == 2, "saved: positions round trip");
+        Check(ParsePlaces(L"").empty() && ParsePlaces(L"junk").empty(), "saved: no or bad positions -> none");
+    }
     std::printf("traffic_rules_test: %d checks, %d failed\n%s\n", checks, failed, failed ? "FAILED" : "ALL PASS");
     return failed ? 1 : 0;
 }

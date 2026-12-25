@@ -9,6 +9,10 @@
 namespace hook
 {
 	bool Install(std::uintptr_t target, const std::uint8_t* expected, std::size_t prologueLen, void* detour, void** original);
+	// Same as Install, but if another SFSE plugin already patched the prologue with an absolute
+	// jump (FF 25 00 00 00 00 <addr>) or a near relative jump (E9 <rel32>, e.g. MinHook), chains
+	// cleanly on top of that hook so both mods run instead of refusing.
+	bool InstallOrChain(std::uintptr_t target, const std::uint8_t* expected, std::size_t prologueLen, void* detour, void** original);
 	// Startup-only redirect of one E8 call. Checks the original destination and uses a near relay;
 	// the shared callee and all other call sites remain unchanged. Successful relays live until exit.
 	bool RedirectCall(std::uintptr_t site, void* expectedTarget, void* detour);

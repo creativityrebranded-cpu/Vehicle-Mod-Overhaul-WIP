@@ -7,6 +7,7 @@
 #include "log.h"
 #include "placementenable.h"
 #include "runtimeforms.h"
+#include "trafficpool.h"
 
 #include <Windows.h>
 #include <algorithm>
@@ -165,6 +166,7 @@ namespace routeprobes
 			__except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 		}
 		uptr OurProbe(std::uint32_t id) { const uptr r = Lookup(id); return Ours(r) ? r : 0; }
+		void ReadIds(const std::string& world);
 		void LoadIds(const std::string& world)
 		{
 			g_ids.clear();
@@ -186,6 +188,10 @@ namespace routeprobes
 				if (n) logger::Write("Route markers: %d probe(s) of the old look hidden for %s; new ones are made", n, world.c_str());
 				return;
 			}
+			ReadIds(world);
+		}
+		void ReadIds(const std::string& world)
+		{
 			std::vector<wchar_t> w(4096);
 			GetPrivateProfileStringW(L"probes", Wide(world).c_str(), L"", w.data(), DWORD(w.size()), Ini().c_str());
 			std::string text;
@@ -208,6 +214,9 @@ namespace routeprobes
 			if (g_unsaved) SaveIds();
 			if (g_shown) logger::Write("Route markers: %zu probes hidden (%s)", g_ids.size(), g_world.c_str());
 			g_shown = false;
+			g_cursor = 0;
+			g_serial = ~0u;  // reapply even if the addon's marker list is unchanged
+			g_doneAt = GetTickCount64();
 		}
 	}
 
@@ -227,21 +236,43 @@ namespace routeprobes
 
 	void Tick()
 	{
-		const bool on = features::On(features::Id::RouteMarkers);
+#ifdef FVO_RELEASE
+		// Never spawn new persistent world-ref probe lights in player release builds (prevents permanent lights
+		// remaining in saves after uninstall); existing probes in older saves still run the cleanup path below.
+		const bool on = false;
+#else
+		const bool on = features::On(features::Id::RouteMarkers) && trafficpool::AddonAttached();
+#endif
 		uptr cell = 0, ws = 0;
 		char name[201];
 		const bool inWorld = PlayerWorld(cell, ws, name);
-		if (!on || !inWorld) { if (g_shown) HideAll(); return; }
+		if (!inWorld) { if (g_shown) HideAll(); return; }
+		// A save can contain enabled lights even though Reset cleared g_shown.
+		// Use only this world's recorded IDs and OurProbe model guard. Do not
+		// rewrite the saved style or create any references during cleanup.
+		if (!on) {
+			if (g_shown) HideAll();
+			if (g_world != name) {
+				if (g_unsaved) SaveIds();
+				g_world = name;
+				g_ids.clear();
+				ReadIds(g_world);
+				HideAll();
+			} else if (!g_ids.empty() && GetTickCount64() - g_doneAt >= 10000) {
+				HideAll(); // retry references that were not loaded on entry
+			}
+			return;
+		}
 		std::string world;
 		std::vector<Marker> want;
 		unsigned serial;
 		{
 			std::lock_guard lk(g_lock);
 			world = g_wantWorld; serial = g_wantSerial;
-			if (serial != g_serial) want = g_want;
+			if (serial != g_serial || world != g_world || !g_shown) want = g_want;
 		}
 		if (world != name) { if (g_shown) HideAll(); return; }  // the addon's list is for another world (or not sent yet)
-		if (world != g_world) { if (g_shown) HideAll(); if (g_unsaved) SaveIds(); g_world = world; LoadIds(world); g_serial = ~0u; }
+		if (world != g_world || !g_shown) { if (g_shown) HideAll(); if (g_unsaved) SaveIds(); g_world = world; LoadIds(world); g_serial = ~0u; }
 		if (serial != g_serial) { g_serial = serial; g_now = want; g_cursor = 0; g_made = g_moved = 0; g_shown = true; }
 		if (g_cursor > int(std::max(g_now.size(), g_ids.size()))) {
 			if (GetTickCount64() - g_doneAt < 10000) return;

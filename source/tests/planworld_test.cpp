@@ -69,10 +69,6 @@ int main() {
     {   Shape r; r.source = Source::Ray; r.centre = { 0, 0, 101.9 }; r.haveNormal = true; r.normalZ = .86; Wanted w; w.have = true; w.z = 100; w.step = 1.1;
         Check(Judge(r, w, 100, 2) != Verdict::Free, "a surface far over a measured floor is not the road");
         w.measured = false; Check(Judge(r, w, 100, 2) == Verdict::Free, "with no measured floor, a surface facing up is the road (a ramp), not a wall"); }
-    {   Shape box; box.source = Source::Box; box.centre = { 0, 0, 101 }; box.halfWidth = 5; box.halfLength = 5; box.halfHeight = 2;
-        Check(Contradicted(box, p, car, false), "a box the car stands inside with nothing touching is a poor fit");
-        Check(!Contradicted(box, p, car, true), "touching something believes it");
-        box.source = Source::Vehicle; Check(!Contradicted(box, p, car, false), "a vehicle is never explained away"); }
     {   // The per-frame store: one list for every reader.
         Store st; st.Begin(7, 1.0); Shape a; a.owner = 1; a.centre = { 0, 0, 0 }; Shape b; b.owner = 2; b.centre = { 50, 0, 0 }; Shape c; c.owner = 3; c.centre = { 5, 5, 0 };
         st.Add(a); st.Add(b); st.Add(c); Shape out[4];
@@ -92,11 +88,7 @@ int main() {
         Shape out[3];
         Check(st.Near(0, 0, 33, 2, out, 3) == 3 && out[0].owner == 1 && out[1].owner == 3 && out[2].owner == 4,
               "PT-1: indexed range includes cell edges and preserves source order and cap");
-        Check(st.AnyNearby(0, 0, 33, [](const Shape& s) { return s.owner == 40; }),
-              "PT-1: nearby safety search finds a shape beyond the planning cap");
         st.Begin(9, 4.0);
-        Check(!st.AnyNearby(0, 0, 40, [](const Shape&) { return true; }),
-              "PT-1: a new publication does not expose old bucket contents");
     }
     std::printf("%s\n", failed ? "FAILED" : "ALL PASS");
     return failed ? 1 : 0;

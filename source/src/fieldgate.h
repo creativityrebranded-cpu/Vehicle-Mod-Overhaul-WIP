@@ -66,18 +66,6 @@ template<class Test> bool FitHeight(FvoFieldPoseV1 p,double wanted,Test&& test,d
     }
     return false;
 }
-// Authored road floors are approximate: Roadrunner's points sit up to ~2 m over the real deck in places
-// (2026-11-04 13:14: authored floor 6.0, measured ground 4.04). A vehicle on or just over the real ground,
-// under the authored floor, is judged as if lifted onto it (up to 3 m) instead of being lifted into the air.
-// Returns that lift; 0 when the pose already fits, the ground is unknown, or the vehicle is not near it.
-template<class Test> double GroundLift(FvoFieldPoseV1 p,bool groundOk,double ground,Test&& test){
-    if(!groundOk||!std::isfinite(ground)||test(p))return 0;
-    const double bottom=p.z-p.originAbove;
-    if(bottom<ground-.4||bottom>ground+1.0)return 0;
-    const double z=p.z;
-    for(int k=1;k<=12;++k){p.z=z+k*.25;if(test(p))return k*.25;}
-    return 0;
-}
 inline bool Valid(const FvoFieldPoseV1& p) {
     return p.size==sizeof(p)&&p.version==1&&std::isfinite(p.x)&&std::isfinite(p.y)&&
         std::isfinite(p.z)&&std::isfinite(p.heading)&&std::isfinite(p.halfWidth)&&

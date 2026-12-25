@@ -3,6 +3,7 @@
 #define PLANENERGY_PURE
 #include "planenergy.h"
 #include "railforce.h"
+#include "wakepolicy.h"
 #include "planinput.h"
 #include "wheelguard.h"
 #include "corridor.h"
@@ -13,6 +14,17 @@ static int failed = 0;
 static void Check(bool ok, const char* what) { std::printf("%s %s\n", ok ? "PASS" : "FAIL", what); if (!ok) ++failed; }
 
 int main() {
+    {
+        const wakepolicy::Request r{1, 2, 3, 4, 500, 1000};
+        Check(wakepolicy::Current(r,1,2,4,500,1020) &&
+              !wakepolicy::Current(r,9,2,4,500,1020) &&
+              !wakepolicy::Current(r,1,9,4,500,1020) &&
+              !wakepolicy::Current(r,1,2,9,500,1020) &&
+              !wakepolicy::Current(r,1,2,4,1010,1020) &&
+              !wakepolicy::Current(r,1,2,4,500,1250) &&
+              !wakepolicy::Current({},0,0,0,0,10),
+              "wheel wake expires on handoff, resumed steps, timeout and reset");
+    }
     {
         planscene::Scene scene;
         scene.floor = [](double, double, double& z) { z = 0; return true; };
@@ -154,7 +166,6 @@ int main() {
         Check(soft >= 1, "survey prediction: kept as soft (was dropped while rays are live)");
         bicycle::Spec k; k.halfWidth = 1; k.halfLength = 2.3;
         Check(sc.Clearance(0, 8, 0, 0, k) < 0 && sc.Clearance(3, 8, 0, 0, k) > 0, "the one-ray wall blocks the body; the prediction does not");
-        Check(sc.SoftNear(3, 8, 0, 0, k) >= 1, "the prediction costs when the body is on it");
     }
     {   // RT-1 (2026-11-18): a ray hit world truth says never stops (mayStop false: the car's own road deck) is soft, never a block; the
         // same point with mayStop (a wall, unknown, an owner not yet answered) stays a hard solid.
@@ -168,7 +179,6 @@ int main() {
         shapes[0].mayStop = true;
         const auto wall = planinput::Scene(f, line, wanted, shapes.data(), 1);
         bicycle::Spec k; k.halfWidth = 1; k.halfLength = 2.3;
-        Check(road.Clearance(0, 6, 0, 0, k) > 0 && road.SoftNear(0, 6, 0, 0, k) >= 1, "RT-1: a road-deck point 1.03 m up (eases only): a cost, the body passes");
         Check(wall.Clearance(0, 6, 0, 0, k) < 0, "RT-1: the same point that may stop (a wall): blocks the body");
     }
     {   // RP-1 (2026-11-19): a 23 deg ramp (0.42 m per m, the lc_ring_road switchback). The band follows the road under the body: a deck
@@ -425,15 +435,9 @@ int main() {
         bicycle::Spec spec;
         bicycle::State current;
         energyplan::Memory memory;
-        bicycle::State prior;
-        for (int i = -7; i <= -1; ++i) {
-            prior.y = i;
-            memory.trail.Note(prior, i == -5 ? 7u : 2u, i == -5, 10 + (i + 7)*.15);
-        }
         memory.recSeen = 11;
         memory.rec.mode = recovery::Mode::Recover;
         memory.rec.step = recovery::Command::Step::BackUp;
-        Check(memory.trail.FindTarget(current) == 2, "route recovery finds the earlier three-option swept checkpoint");
         auto blockedBack = memory;
         auto held = memory;
         auto r = energyplan::Plan(current, spec, 6, scene, memory, 11.2);
@@ -486,9 +490,11 @@ int main() {
         constexpr railforce::V3 ground{0, -.4, 1};
         const auto push = railforce::TyreAssist({}, {0, 3, 0}, ground, .1);
         Check(push.y > 0 && push.z > 0 && std::fabs(railforce::Dot(push, ground)) < 1e-9 &&
-              railforce::Len(push) <= .06501, "rail assist adds bounded traction along a ramp");
+              std::fabs(railforce::Len(push) - .45) < 1e-9, "rail assist adds 4.5 m/s^2 along a ramp");
+        Check(std::fabs(railforce::Len(railforce::TyreAssist({0,3.4,0},{0,6,0},{0,0,1},.1))-.1)<1e-9,
+              "rail assist stops at 3.5 m/s even with a faster target");
         Check(railforce::TyreAssist({}, {0, -1, 0}, ground, .1).y < 0 &&
-              railforce::Len(railforce::TyreAssist({0, 2, 0}, {0, 3, 0}, ground, .1)) == 0 &&
+              railforce::Len(railforce::TyreAssist({0, 4, 0}, {0, 6, 0}, ground, .1)) == 0 &&
               railforce::Len(railforce::TyreAssist({}, {}, ground, .1)) == 0,
               "rail assist supports reverse, yields above its speed band, and stays idle with zero intent");
     }

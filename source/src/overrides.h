@@ -20,7 +20,6 @@ inline Rules For(Mode m) {
     default: return {};
     }
 }
-inline Mode OnSummon(Mode) { return Mode::Recall; }
 inline Mode OnCover(Mode m) { return m == Mode::Cover ? Mode::None : Mode::Cover; }  // guarding: U resumes covering the player
 // The player's words are only Summon, Follow and Cover (2026-10-21): N is always Summon; U is Follow out of combat and Cover in combat
 // (the same press, the same mode: only its name follows the player's combat state).

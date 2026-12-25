@@ -24,6 +24,7 @@ struct Facts {
     int package = 0, bound = 0, sampled = 0, recentStep = 0;
     std::uint64_t step = 0;
 };
+using ReadHold = int (*)(unsigned);
 using Release = int (*)(unsigned, bool);
 using ReadFacts = void (*)(unsigned, unsigned, Facts*);
 using RetireShow = void (*)(unsigned, unsigned, bool, bool);

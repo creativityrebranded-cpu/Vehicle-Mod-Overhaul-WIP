@@ -18,6 +18,8 @@
 #include "mapguard.h"
 #include "cellbake.h"
 #include "routesurvey_run.h"
+#include "worldroad.h"
+#include "roadshapes_run.h"
 #include "hazardfield.h"
 #include "disableguard.h"
 #include "realvehicles.h"
@@ -42,7 +44,7 @@
 #include "inputgate.h"
 #include "loadedarea.h"
 #include "vehiclediag.h"
-#include "native_movement_probe.h"
+#include "renderwatch.h"
 #include "mappoints.h"
 #include "secretunpause.h"
 #include "vehicleworld.h"
@@ -148,7 +150,7 @@ namespace
     {
         static const std::uint8_t prologue[15] = {0x4C,0x89,0x4C,0x24,0x20,0x4C,0x89,0x44,0x24,0x18,0x48,0x89,0x54,0x24,0x10};
         void* original = nullptr;
-        if (hook::Install(game::Base() + addr::kSaveGame, prologue, sizeof prologue, reinterpret_cast<void*>(&SaveGameDetour), &original)) {
+        if (hook::InstallOrChain(game::Base() + addr::kSaveGame, prologue, sizeof prologue, reinterpret_cast<void*>(&SaveGameDetour), &original)) {
             g_saveGameOriginal = reinterpret_cast<SaveGame_t>(original);
             trafficprofile::SaveReady(true);
             logger::Write("Save hook: native SaveGame hook installed (core per-save state; traffic snapshots while the Traffic Addon is attached)");
@@ -352,15 +354,25 @@ namespace
         vehicleflight::BeginFrame(); // decision owners must renew their commands in this frame
         npcvehicles::BeginFrame();
         world::Publish();mark(0);
+        const char* slowName[2]={"",""};double slowMs[2]={0,0};
+#ifdef FVO_LITE
+        // Retain the common sampling, world gates and frame cleanup, including EndUpdate.
+        auto& gov = framebudget::Main();
+        vehicleflight::Tick();vehiclediag::Tick();mark(5);
+        gov.NoteGameplayMs(cost[5]);
+        realvehicles::Tick();logger::Service();mark(6);
+#else
         vehiclehits::Tick();mark(1);
         // Per-part timing (the stutter pass, 2026-10-27): a spike line names the slowest part of "map+navigation" and "other".
-        const char* slowName[2]={"",""};double slowMs[2]={0,0};
+        
         auto part=[&](int bucket,const char* name,auto&& fn){LARGE_INTEGER a{},b{};QueryPerformanceCounter(&a);fn();QueryPerformanceCounter(&b);
             const double ms=1000.0*double(b.QuadPart-a.QuadPart)/frequency.QuadPart;if(ms>slowMs[bucket]){slowMs[bucket]=ms;slowName[bucket]=name;}};
         const bool isLoading = Loading(GetTickCount64());
         auto& gov = framebudget::Main();
         if(isLoading || gov.Allow(framebudget::CellBake, elapsedNow())) part(0,"cell bake",[&]{cellbake::Tick(isLoading);});
         if(isLoading || gov.Allow(framebudget::RouteSurvey, elapsedNow())) part(0,"route survey",[&]{routesurvey::Tick(isLoading);});
+        part(0,"road surface",[&]{worldroad::Tick(isLoading);});
+        part(0,"road shape",[&]{roadshapes::Tick(isLoading);});
         if(isLoading || gov.Allow(framebudget::HazardField, elapsedNow())) part(0,"hazard boxes",[&]{hazardfield::Tick(isLoading);});
         part(0,"navmesh input probe",[&]{navprobe::Tick(isLoading);});
         if(isLoading || gov.Allow(framebudget::NavMesh, elapsedNow())) part(0,"car navmesh",[&]{navmesh::Tick(isLoading);});
@@ -376,6 +388,7 @@ namespace
         part(1,"scanner target",[]{scantarget::Tick();});
         part(1,"traffic destinations",[]{traffic::Tick();});part(1,"view distance",[]{viewdist::Tick();});part(1,"keep in sight",[]{vehiclekeep::Tick();});
         part(1,"log writer",[]{logger::Service();});mark(6);
+        #endif
         bindings::EndUpdate();
         cost[7]=1000.0*double(stamp.QuadPart-start.QuadPart)/frequency.QuadPart;
         gov.EndFrame(cost[7]);
@@ -449,6 +462,10 @@ namespace
         const auto pulse=g_standalone?vehicle_probe::UpdateSerial():g_coreUpdates.Serial();
         auto work=g_schedule.Poll(now,pulse);
         const bool loading=Loading(GetTickCount64());
+        #ifdef FVO_LITE
+        trafficpool::WorldActionsAllowed(false);
+        trafficprofile::Allow(false);
+#else
         trafficpool::WorldActionsAllowed(!loading&&g_worldReady);
         const bool arrival=ArrivalWindow(g_worldReady);
         trafficprofile::Allow(((!loading && g_worldReady) || arrival) && trafficpool::AddonAttached());
@@ -458,6 +475,7 @@ namespace
             // behind the loading screen) run here; flight, AI and everything else wait for gameplay as before.
             world::Publish();navseed::Tick();trafficpool::Tick();  // the nav map is seeded before anything is placed
         }
+        #endif
         // 2026-11-15 hotfix: the full simulation runs only with a world: none at the main menu (manager state 0), while a save
         // loads, or behind the loading screen (the rewrite's rule). 1.2 ran it at the main menu after play and faulted in game
         // functions on the player and escorts (2026-11-01 run: ConditionFloat, HealthOf).
@@ -491,9 +509,12 @@ namespace
             // UI bindings/settings and logs keep working while simulation is
             // paused. Never enumerate the scene or queue placement/AI work here.
             features::Tick();bindings::Tick(false,worldSafe);logger::Service();
-            if(!loading&&g_worldReady)trafficpool::RushTick(); // never mutate a world during a save load
+            #ifndef FVO_LITE
+            if(!loading&&g_worldReady)trafficpool::RushTick();
+#endif // never mutate a world during a save load
         }
         if(work!=updateschedule::Work::Skip) {
+            #ifndef FVO_LITE
             mapguard::Tick(Loading(GetTickCount64()));  // the persistent cell report and the wheel dust cleanup
             if(worldSafe){  // 2026-11-15 hotfix (ported 2026-11-18): these reach the player, the camera or cast rays; never without a world
                 secretunpause::Tick();  // Start/Swap's running world: back to paused on combat, a closed map or the time cap
@@ -501,6 +522,7 @@ namespace
                 routeedit::GroundTick();  // the editor's ground asks (new points sit 2 m over what is under the cursor), paused or not
                 routeedit::ItemsMainTick();  // THREAD-1: F7 route items' reference scan on the main frame task (2 cells a frame), only while F7 asks
             }
+            #endif
             if(!g_scheduleBegan)g_scheduleBegan=now;
             if(now-g_scheduleBegan>=10000) {
                 const auto counts=g_schedule.TakeCounts();const auto elapsed=now-g_scheduleBegan;
@@ -544,9 +566,19 @@ namespace
 
     void InstallFeatureSystems() {
         world::SetServices({realvehicles::ForEachLoadedStep,vehicleflight::OwnRoverId,npcvehicles::VehicleDriverId,npcvehicles::UsesVehicle,vehiclekeep::ForEachHeld});
-        hoverui::Install();routeedit::Install();mapguard::Install();disableguard::Install();inputgate::Install();mappoints::Install();loadedarea::Install();
+        #ifndef FVO_LITE
+        if(!hoverui::Install())logger::Important("Vehicle UI unavailable. Edit bindings.ini for controls.");
+        routeedit::Install();mapguard::Install();disableguard::Install();
+#endif
+        if(!inputgate::Install())logger::Important("Vehicle input gate unavailable. Game controls may also respond to FVO bindings.");
+#ifndef FVO_LITE
+        mappoints::Install();loadedarea::Install();
         npcvehicles::Install();profiles::Install();vehicleaim::Install();
-        vehiclediag::Install();vehiclehits::InstallEnemyBar();flighttune::Load();
+                vehiclediag::Install();vehiclehits::InstallEnemyBar();
+#else
+        vehiclediag::Install();
+#endif
+        flighttune::Load();
     }
 	void WithCore(const seamless::CoreApi& api)
 	{
@@ -626,7 +658,7 @@ namespace
 
 extern "C" {
 __declspec(dllexport) SFSEPluginVersionData SFSEPlugin_Version = {
-	SFSEPluginVersionData::kVersion, 122, "FlyingVehicleOverhaul", "seemless",
+	SFSEPluginVersionData::kVersion, 140, "FlyingVehicleOverhaul", "seemless",
 	SFSEPluginVersionData::kAddressIndependence_Signatures,
 	SFSEPluginVersionData::kStructureIndependence_1_14_70_Layout,
 	{ addr::kRuntimeVersion, 0 }, 0, 0, 0,
@@ -649,12 +681,15 @@ __declspec(dllexport) bool SFSEPlugin_Load(const SFSEInterface* sfse)
 	// Finish fallible SFSE registration before installing any early detours.
 	// Persistent vehicle callbacks precede the game's normal listener initialization.
 	if (!vehiclediag::PrepareForDataLoad()) return false;
+#if !defined(FVO_RELEASE) && !defined(FVO_LITE)
+    renderwatch::Install();
+#endif
 	InstallLoadHook();
 	lifecycle::InstallCover();  // traffic's commands run behind the loading screen (lifecycle_cover.h)
 	// Before the game reads its plugins: FVO_CityTraffic.esm rebuilt from the recordings when they changed (citystartup.h).
 	// citystartup::Run() rebuilt FVO_CityTraffic.esm at every launch; the user removed City Traffic for its hitches (2026-10-27), so
 	// core no longer writes it back.
-	logger::Important("Flying Vehicle Overhaul (FVO) 1.3.2 loaded; core optional");
+	logger::Important("Flying Vehicle Overhaul (FVO) 1.4.0 loaded; core optional");
 	logger::Write("Autopilot revision: live-heading-air-recovery-20261028 (shared chassis heading; hover escapes use airspace)");
 	logger::Write("Boarding revision: pre-entry-actor-scope-20261028 (no late player seat teardown)");
 	return true;

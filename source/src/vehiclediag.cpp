@@ -1,4 +1,7 @@
+#include "cartrack.h"
 #include "trafficpair.h"
+#include "pairpass.h"
+#include "roadtrial.h"
 #include "trafficpool.h"
 #include "vehiclediag.h"
 #include "vehiclekeep.h"
@@ -32,6 +35,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+#include "pairlease.h"
 
 namespace vehiclediag
 {
@@ -227,9 +231,8 @@ namespace vehiclediag
 				[&] { return InspectChassis(chassis); },
 				[&](const physicssetup::Chassis& c) {
 					// Same write interface/arguments as the native builder's keyframed -> dynamic conversion.
-					using Set_t = void (*)(uptr, std::uint32_t, std::uint32_t, int, int, int, int);
-					reinterpret_cast<Set_t>((*reinterpret_cast<void***>(c.write))[0xD8 / 8])(c.write, c.id, 2, 0, 0, 0, 0);
-					if (mine) t_build.converted = true;
+					pairpass::Convert(c.write,c.id);
+                    if (mine) t_build.converted = true;
 				},
 				[&] {
 					const bool still = g_isStatic(chassis);
@@ -286,6 +289,9 @@ namespace vehiclediag
 		{
 			bool rescued = false;
 			const bool member = g_pending.Member(g_pendingHas(listener, id), static_cast<std::uint32_t>(id), rescued);
+#ifndef FVO_RELEASE
+            roadtrial::Listener(reinterpret_cast<uptr>(_ReturnAddress())-game::Base(),unsigned(id),member);
+#endif
 			logger::Observe("chassis.attach-query",static_cast<unsigned>(id),unsigned(member)|(unsigned(rescued)<<1),"member=%d rescued=%d shadow_count=%zu",member,rescued,g_pending.Size());
 			if (rescued) {
 				g_rescues.fetch_add(1, std::memory_order_relaxed);
@@ -389,6 +395,9 @@ namespace vehiclediag
 			__try { id = At<std::uint32_t>(component, 0x0C); } __except (EXCEPTION_EXECUTE_HANDLER) {}
 			float before[3] = {}, after[3] = {};
 			const bool hadPos = RefPosOf(id, before);
+#ifndef FVO_RELEASE
+            roadtrial::BeginBuild(id);
+#endif
 			logger::Write("OBS system=chassis.build vehicle=%08X event=begin component=%p position_known=%d",id,reinterpret_cast<void*>(component),hadPos);
 			g_builder(component);
 			if (hadPos && RefPosOf(id, after)) NoteBuildMove(id, before, after);
@@ -399,8 +408,12 @@ namespace vehiclediag
 			uptr instance = 0;
 			__try { instance = At<uptr>(component, 0x10); } __except (EXCEPTION_EXECUTE_HANDLER) {}
 			const BuildTrace t = t_build;
+#ifndef FVO_RELEASE
+            roadtrial::EndBuild(id,instance);
+#endif
 			t_build = saved;
 			if (id && instance) { NoteBuilt(id); NoteBuiltComponent(id, component, t.chassis.read, t.chassis.write, t.chassis.id); }
+			if (id && instance) cartrack::Born(id, t.chassis.id);
 			logger::Write("OBS system=chassis.build vehicle=%08X event=end instance=%p checked=%d rejected=%d body=%08X flags=%X converted=%d",id,reinterpret_cast<void*>(instance),t.checked,t.finalRejected,t.chassis.id,t.chassis.flags,t.converted);
 			if (g_buildLogs.fetch_add(1, std::memory_order_relaxed) >= 300) return;
 			if (!t.checked) {
@@ -820,6 +833,9 @@ namespace vehiclediag
 		void* builder = nullptr;
 		const bool bh = hook::Install(game::Base() + kBuilder, kBuilderPrologue, sizeof(kBuilderPrologue), reinterpret_cast<void*>(&BuilderDetour), &builder);
 		if (bh) g_builder = reinterpret_cast<Builder_t>(builder);
+#ifndef FVO_RELEASE
+        roadtrial::Install(bh&&g_pendingHas!=nullptr);
+#endif
 		logger::Write("Vehicle build trace: %s", bh ? "installed (every native physics-vehicle build is logged with how it ended)" : "FAILED (bytes differ)");
 		g_attachVerified = std::memcmp(reinterpret_cast<const void*>(game::Base() + 0x01314780), kAttachPrologue, sizeof(kAttachPrologue)) == 0;
 		logger::Write("Vehicle physics repair: static-chassis setup %s; deferred full attach %s", g_setupHooked ? "installed" : "OFF (signature mismatch)",
@@ -901,20 +917,17 @@ namespace vehiclediag
     int StagedLoaded(){int n=0;for(const auto& entry:g_birthHolds.All())if(entry.object)++n;return n;}
     void StageBirth(std::uint32_t id){
         if(!id)return;g_birthHolds.Add(id);
+        pairlease::BumpPlacement(id);  // pair lifecycle A6: a new placement; evidence from an earlier pose is not current
         vehiclekeep::WantFromBirth(id);
         {float at[3]={};if(RefPosOf(id,at)){std::lock_guard lock(g_builtLock);g_birthAt[id]={at[0],at[1],at[2]};}}
         ApplyBirthStage(id);
-    }
-    void ReanchorBirth(std::uint32_t id, float x, float y, float z){
-        if(!id)return;
-        std::lock_guard lock(g_builtLock);
-        g_birthAt[id]={x,y,z};
-        g_buildWatch.erase(std::remove_if(g_buildWatch.begin(),g_buildWatch.end(),[id](const BuildWatch& w){return w.id==id;}),g_buildWatch.end());
     }
     // A hidden, replaced or deleted traffic vehicle leaves the hold list at once, motion untouched (its physics object can be
     // freed and reused by something else).
     void DropBirthHold(std::uint32_t id){g_birthHolds.Remove(id);std::lock_guard lock(g_builtLock);g_birthAt.erase(id);}
     bool BirthHeld(std::uint32_t id){return id&&g_birthHolds.Get(id).has_value();}
+    std::vector<std::pair<std::uint32_t, std::uint64_t>> HeldIds(){return g_birthHolds.HeldIds();}
+    bool ReferencePosition(std::uint32_t id, float out[3]){return RefPosOf(id,out);}
     static bool HasInstance(uptr component){if(!component)return false;__try{return At<uptr>(component,0x10)!=0;}__except(EXCEPTION_EXECUTE_HANDLER){return false;}}
     // Built since the last reset, or (after a reset, for a vehicle that is not built again) its live component has an instance.
     bool Built(std::uint32_t id){
@@ -925,16 +938,36 @@ namespace vehiclediag
     bool ReleaseBirthFor(std::uint32_t id,bool playerTook);
     bool ReleaseBirth(std::uint32_t id){return ReleaseBirthFor(id,false);}
     bool ReleaseBirthToPlayer(std::uint32_t id){return g_birthHolds.Get(id)?ReleaseBirthFor(id,true):true;}
-    static void EnsureBodyDynamic(uptr read, uptr write, std::uint32_t bodyId){
-        if(!read||!write||(bodyId&0xFFFFFF)==0xFFFFFF)return;
+    static pairpass::Body LiveBinding(uptr component,unsigned id){
         __try{
-            const uptr body=reinterpret_cast<uptr (*)(uptr,std::uint32_t)>((*reinterpret_cast<void***>(read))[0x70/8])(read,bodyId);
-            if(!body||At<std::uint32_t>(body,0x50)!=bodyId)return;
-            if((At<std::uint32_t>(body,0x54)&4)!=0){  // still keyframed (flags 8E) -> convert to Havok dynamic (2)
-                using Set_t=void (*)(uptr,std::uint32_t,std::uint32_t,int,int,int,int);
-                reinterpret_cast<Set_t>((*reinterpret_cast<void***>(write))[0xD8/8])(write,bodyId,2,0,0,0,0);
+            if(component&&At<unsigned>(component,0xc)==id){
+                const auto instance=At<uptr>(component,0x10);
+                if(instance)return {instance,At<uptr>(instance,0x28),At<uptr>(instance,0x30),At<unsigned>(instance,0x20)};
             }
         }__except(EXCEPTION_EXECUTE_HANDLER){}
+        return {};
+    }
+    uptr ChassisIdentity(unsigned id){return LiveBinding(ComponentOf(id),id).instance;}
+    bool HasLiveInstance(unsigned id){
+        const auto component=ComponentOf(id);
+        if(!component)return false;
+        __try{return At<unsigned>(component,0xc)==id&&At<uptr>(component,0x10)!=0;}
+        __except(EXCEPTION_EXECUTE_HANDLER){return true;} // Unknown blocks a native entry.
+    }
+    static bool EnsureBodyDynamic(unsigned id){
+        const auto component=ComponentOf(id);
+        const auto binding=LiveBinding(component,id);
+        if(!binding)return false;
+        __try{
+            const auto read=binding.read;
+            const auto lookup=reinterpret_cast<uptr (*)(uptr,unsigned)>((*reinterpret_cast<void***>(read))[0x70/8]);
+            auto body=lookup(read,binding.id);
+            if(!body||At<unsigned>(body,0x50)!=binding.id)return false;
+            if(At<unsigned>(body,0x54)&4)pairpass::Convert(binding.write,binding.id);
+            if(!(LiveBinding(component,id)==binding))return false;
+            body=lookup(read,binding.id);
+            return body&&At<unsigned>(body,0x50)==binding.id&&(At<unsigned>(body,0x54)&7)==2;
+        }__except(EXCEPTION_EXECUTE_HANDLER){return false;}
     }
     static bool BodyIsKeyframed(uptr read, std::uint32_t bodyId){
         if(!read||(bodyId&0xFFFFFF)==0xFFFFFF)return false;
@@ -945,19 +978,16 @@ namespace vehiclediag
     }
     void EnsureDynamicFor(std::uint32_t id){
         if(!id||BirthHeld(id))return;
-        uptr r=0,w=0;std::uint32_t bid=0xFFFFFF;
-        {std::lock_guard lk(g_lock);if(const auto it=g_comps.find(id);it!=g_comps.end()){r=it->second.read;w=it->second.write;bid=it->second.bodyId;}}
-        if(!BodyIsKeyframed(r,bid))return;
+        const auto binding=LiveBinding(ComponentOf(id),id);
+        if(!binding||!BodyIsKeyframed(binding.read,binding.id))return;
+        const auto bid=binding.id;
         logger::Observe("vehicle.dynamic",id,bid,"event=converting_keyframed_body body=%08X reason=ensure_dynamic_for_driven",bid);
         // Never mutate Havok motion type from the main thread; dispatch through the physics-safe lifecycle service.
         lifecycle::Post("ensure-dynamic:"+std::to_string(id),id,[=]()->lifecycle::Work {
             const auto owned=lifecycle::Keep(runtimeforms::LookupChecked(id),id);if(!owned)return {};
             return [=]()->std::uint64_t {
-                if(!lifecycle::InService()||BirthHeld(id))return 0;
-                uptr sr=0,sw=0;std::uint32_t sbid=0xFFFFFF;
-                {std::lock_guard lk(g_lock);if(const auto it=g_comps.find(id);it!=g_comps.end()){sr=it->second.read;sw=it->second.write;sbid=it->second.bodyId;}}
-                EnsureBodyDynamic(sr,sw,sbid);
-                return 1;
+                if(!lifecycle::InService()||BirthHeld(id)||!(LiveBinding(ComponentOf(id),id)==binding))return 0;
+                return EnsureBodyDynamic(id)?1:0;
             };
         });
     }
@@ -1000,12 +1030,10 @@ namespace vehiclediag
                 if(!lifecycle::InService())return 0;
                 const auto physics=AcquirePhysics(reinterpret_cast<uptr>(owned.get()));
                 if(!physics||!g_setMotion||playerTook!=trafficpool::PlayerOwnsHandoff(id)||!g_birthHolds.BeginRelease(*held))return 0;
-                const bool released=SetSceneMotion(physics,kSceneDynamic);
-                {
-                    uptr r=0,w=0;std::uint32_t bid=0xFFFFFF;
-                    {std::lock_guard lk(g_lock);if(const auto it=g_comps.find(id);it!=g_comps.end()){r=it->second.read;w=it->second.write;bid=it->second.bodyId;}}
-                    EnsureBodyDynamic(r,w,bid);
-                }
+                const bool scene=SetSceneMotion(physics,kSceneDynamic);
+                const bool dynamic=scene&&EnsureBodyDynamic(id);
+                const bool released=scene&&(dynamic||playerTook);
+                logger::Observe("vehicle.dynamic",id,unsigned(scene)+2*unsigned(dynamic),"event=release_verified scene=%d dynamic=%d player=%d",scene,dynamic,playerTook);
                 g_birthHolds.FinishRelease(*held,released);return released?1:0;
             };
         });
@@ -1156,7 +1184,7 @@ namespace vehiclediag
 		{
 			std::lock_guard lk(g_lock);
 			comps.swap(g_comps);
-			for (const auto& [id, c] : comps) g_comps[id] = Comp{ c.component, 0, c.at };  // keep the component, restart the count
+			for (const auto& [id, c] : comps) {g_comps[id]=c;g_comps[id].updates=0;}  // keep the component, restart the count
 		}
         const auto skippedSteps=g_steps.Drain([&](uptr instance,unsigned count){steps[instance]=count;});
 		npcvehicles::JobInfo jobs[fvolimits::kVehicles]{};
@@ -1277,5 +1305,16 @@ namespace vehiclediag
 		std::lock_guard lock(g_builtLock);
 		const auto it = g_built.find(vehicle);
 		return it == g_built.end() ? 0 : it->second;
+	}
+	int KnownVehicles(std::uint32_t* out, int max)
+	{
+		if (!out || max <= 0) return 0;
+		std::lock_guard lk(g_lock);
+		int n = 0;
+		for (const auto& [id, c] : g_comps) {
+			if (n >= max) break;
+			if (id && c.component) out[n++] = id;
+		}
+		return n;
 	}
 }

@@ -8,7 +8,6 @@ int main(){int checks=0,fail=0;auto check=[&](bool yes,const char* name){++check
     check(roadvisual::TileTravel(r,0)==routepolicy::Travel::Hover,"no sections: route travel");
     r.sections.resize(2);r.sections[1].travel=routepolicy::Travel::Drive;r.sections[1].speed=12;
     check(roadvisual::TileTravel(r,1)==routepolicy::Travel::Drive&&roadvisual::TileTravel(r,0)==routepolicy::Travel::Hover,"tile travel overrides");
-    check(roadvisual::TileSpeed(r,1)==12&&roadvisual::TileSpeed(r,0)==25&&roadvisual::TileSpeed(r,9)==25,"tile speed falls back to the route");
     check(roadvisual::TileTag(r,0).empty(),"plain tile has no tag");
     check(roadvisual::TileTag(r,1)=="Drive, 12 m/s","tag names travel and speed");
     r.sections[0].speed=25;check(roadvisual::TileTag(r,0).empty(),"same speed as route: no tag");

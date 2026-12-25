@@ -54,8 +54,11 @@ inline double StationGap(double a,double b,double length,bool closed) {
 }
 // Cap minimum spawn gap at 100 m so sparse/long air routes do not reject valid spawns half a kilometre away (2026-11-23).
 inline double MinimumGap(double interval) {return std::min(interval*rules::gapFraction,100.0);}
-inline bool GapClear(double a,double b,double length,bool closed,double interval) {
-    return StationGap(a,b,length,closed)+1e-6>=MinimumGap(interval);
+// Siting: apply the full station gap to followers. Traffic in an adjacent
+// or opposing lane only needs the established stagger, plus the hull checks.
+inline bool GapClear(double a,double b,double length,bool closed,double interval,bool sameLane=true) {
+    const double minimum=MinimumGap(interval);
+    return StationGap(a,b,length,closed)+1e-6>=(sameLane?minimum:std::min(15.0,minimum));
 }
 using Blocks = std::vector<std::pair<double,double>>;
 // How far the road turns at authored point i (radians, 0 = straight on); 0 for an end or a degenerate vertex.
@@ -69,7 +72,8 @@ inline double TurnAt(const std::vector<trafficdata::Vec>& pts,std::size_t i,bool
 }
 // laneOut / distanceOut (optional): the lane the point is nearest to and its 3D distance from that lane's line (the dot simulation needs both).
 inline bool ProjectRoadStation(const trafficdata::Route& route,const trafficroute::Line& line,
-    const std::vector<double>& arc,trafficroute::Vec point,double& metres,int* laneOut=nullptr,double* distanceOut=nullptr) {
+    const std::vector<double>& arc,trafficroute::Vec point,double& metres,int* laneOut=nullptr,double* distanceOut=nullptr,
+    bool anyHeight=false) {  // anyHeight: the road's footprint alone decides (a car above or below it is still on it)
     const int tiles=tilebox::TileCount(route);
     if(tiles<=0)return false;
     double best=std::numeric_limits<double>::infinity();
@@ -82,7 +86,7 @@ inline bool ProjectRoadStation(const trafficdata::Route& route,const trafficrout
         const int tile=std::clamp(int(line.ToSource(u)),0,tiles-1);
         FvoFieldBoxV1 field;fieldbox::Box box;
         if(!tilebox::TileBox(route,line,tile,field)||!fieldboxapi::ToBox(field,box)||
-           !fieldbox::Contains(box,{point.x,point.y,point.z}))continue;
+           !fieldbox::Contains(box,{point.x,point.y,anyHeight?on.z:point.z}))continue;
         best=distance;metres=StationAt(arc,u);if(laneOut)*laneOut=lane;if(distanceOut)*distanceOut=distance;
     }
     return std::isfinite(best);
@@ -196,7 +200,9 @@ inline std::vector<Slot> RoadByKilometre(const trafficdata::Route& r,int count,c
     if(!std::isfinite(arc.back())||arc.back()<=0)return out;
     count=std::min(count,fvolimits::kVehicles);
     const double interval=arc.back()/count;
-    const double reach=std::min(rules::maxFallback,interval*rules::fallbackFraction);
+    // Allow up to 24 m (or 30% of interval, capped at maxFallback=36 m) nudge when searching for a clean
+    // BakedSpawnSafe starting point so corners/junctions/hazards never leave a slot permanently unspawnable.
+    const double reach=std::min(rules::maxFallback,std::max(interval*rules::fallbackFraction,std::min(24.0,interval*0.30)));
     const auto blocks=RoadBlocks(r,line,arc,junctions);
     std::vector<int> forward,reverse;
     for(int lane:lanes)(trafficroute::Direction(line,lane)>0?forward:reverse).push_back(lane);

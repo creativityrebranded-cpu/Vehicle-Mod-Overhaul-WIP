@@ -1,7 +1,6 @@
 #pragma once
 #include <cstdint>
 #include <array>
-namespace cameravisibility { struct Mouse; }
 
 // Switches the GAME's own action off on the controller buttons the mod uses in the situation now (2026-10-24, the user:
 // a mod button must never also do the game's thing). Every input event is resolved to the game's user event as it is
@@ -37,5 +36,4 @@ namespace inputgate
     // its own button must not also raise the camera or toggle the helmet.
     void PhotoEditor(bool editing, bool navigating);
     void TakePhotoMouse(int& dx,int& dy);
-    cameravisibility::Mouse LookMouse();
 }

@@ -7,6 +7,7 @@
 // when the pass ends. The line through them is Avoid's. Rays only: the game's hull sweep needs a live vehicle.
 #include "routesurvey.h"
 #include "routesurvey_run.h"
+#include "worldroad.h"
 #include "planworld.h"
 #include "addresses.h"
 #include "game.h"
@@ -15,6 +16,9 @@
 #include "trafficdata.h"
 #include "trafficprofile.h"
 #include "trafficroute.h"
+#include "trafficground.h"
+#include "roadshapes_run.h"
+#include "routeedit.h"
 #include "vehicle_probe.h"
 #include "vehiclediag.h"
 #include <Windows.h>
@@ -158,11 +162,16 @@ void Work() {
                 }
             }
         }
-        else if (!h.hit) ++g_pass.misses;
+        else if (!h.hit) { ++g_pass.misses; worldroad::ClearAir(j.x, j.y, to[2], from[2]); }
         else {
             ++g_pass.hits;
+            worldroad::ClearAir(j.x, j.y, h.z, from[2]);
             const bool up = !h.normalOk || h.nz > .5;  // a floor: up-facing only (MB-1: sign proven by plan.normals, falling rays 3881 up / 3 down)
-            if (up) { std::lock_guard<std::mutex> lk(g_lock); g_store.Note(h.x, h.y, h.z, h.normalOk ? std::fabs(h.nz) : -1.0, g_stamp); }
+            const bool staticLayer = h.layer < 64 && ((kStaticLayers >> h.layer) & 1ull) != 0;
+            if (up) {
+                { std::lock_guard<std::mutex> lk(g_lock); g_store.Note(h.x, h.y, h.z, h.normalOk ? std::fabs(h.nz) : -1.0, g_stamp); }
+                if (staticLayer) worldroad::Record(h.x, h.y, h.z, h.normalOk ? std::fabs(h.nz) : -1.0);
+            }
             if (j.lane >= 0) { if (j.lineStart) g_pass.haveLast = false; if (g_pass.haveLast) CountEdge(g_pass.edges, g_pass.lastZ, h.z, .35); g_pass.lastZ = h.z; g_pass.haveLast = true; }
         }
         QueryPerformanceCounter(&now);
@@ -201,15 +210,44 @@ namespace { std::atomic<unsigned long> g_mainThread{ 0 }; std::atomic<unsigned l
 unsigned long long Frame() { return g_frame.load(std::memory_order_relaxed); }
 bool OnMainThread() { const auto id = g_mainThread.load(std::memory_order_relaxed); return id && id == GetCurrentThreadId(); }
 void NoteFloor(double x, double y, double z, double nz) {
+    worldroad::Record(x, y, z, nz);
     std::lock_guard<std::mutex> lk(g_lock); g_store.Note(x, y, z, nz, g_stamp);
 }
 
+// Ground routes are laid on the surface and written back (trafficground.h): after the road shapes of this place are read,
+// never while the route editor is open (it rewrites the file from memory), at most every 10 s until nothing moves.
+void SnapGroundRoutes(const std::string& world) {
+    static ULONGLONG at = 0; const ULONGLONG now = GetTickCount64();
+    if (now < at) return;
+    at = now + 10000;
+    if (routeedit::MapOpen(2000) || routeedit::PhotoOpen() || !roadshapes::Settled()) return;
+    try {
+        const trafficground::Lookup surface = [](double x, double y, double zRef, double window, double& z) {
+            worldroad::Road road; if (!worldroad::At(x, y, zRef, window, road)) return false; z = road.z; return true; };
+        // The permanent routes are copied over the working ones, so both are solved.
+        std::vector<std::filesystem::directory_entry> files;
+        for (const auto& dir : { trafficprofile::PermanentDir(), std::wstring(trafficprofile::Routes()) })
+            if (!dir.empty()) for (const auto& e : std::filesystem::directory_iterator(dir)) files.push_back(e);
+        for (const auto& e : files) {
+            if (!e.is_regular_file() || e.path().extension() != ".ini") continue;
+            std::string text; if (!ReadText(e.path(), text)) continue;
+            const auto r = trafficground::Rewrite(text, e.path().filename().string(), world, surface);
+            if (!r.moved) continue;
+            const auto keep = std::filesystem::path(e.path().wstring() + L".before-ground");
+            std::error_code ec; if (!std::filesystem::exists(keep, ec)) std::filesystem::copy_file(e.path(), keep, ec);
+            if (ec) { logger::Write("OBS system=world.ground event=unwritten file=%s reason=no_backup", e.path().filename().string().c_str()); continue; }
+            { std::ofstream f(e.path(), std::ios::binary | std::ios::trunc); f.write(text.data(), std::streamsize(text.size())); }
+            logger::Write("OBS system=world.ground event=snapped file=%s routes=%d points=%d without_surface=%d", e.path().filename().string().c_str(), r.routes, r.moved, r.unknown);
+        }
+    } catch (const std::exception& error) { logger::Write("OBS system=world.ground event=failed reason=%s", error.what()); }
+}
 void Tick(bool loading) {
     g_mainThread.store(GetCurrentThreadId(), std::memory_order_relaxed);  // the frame task's thread: CastNow is allowed here
     g_frame.fetch_add(1, std::memory_order_relaxed);
     if (loading) { g_wasLoading = true; g_jobs.clear(); g_next = 0; return; }
     char w[256]{}; if (!FVO_WorldName(w, sizeof w)) return;  // interiors / no player
     double px = 0, py = 0; if (!PlayerAt(px, py)) return;
+    SnapGroundRoutes(w);
     const bool newWorld = g_world != w;
     if (newWorld) { std::lock_guard<std::mutex> lk(g_lock); g_store.Clear(); g_sweep.Clear(); g_noWay.clear(); g_world = w; }
     const bool retry = g_retryAt && GetTickCount64() >= g_retryAt;

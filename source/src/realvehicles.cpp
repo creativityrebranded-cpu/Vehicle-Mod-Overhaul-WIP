@@ -1,3 +1,4 @@
+#include "cartrack.h"
 #include "realvehicles.h"
 #include "trafficpool.h"
 #include "runtimeforms.h"
@@ -61,13 +62,12 @@ namespace realvehicles
 		Fn EngineFn(std::uint32_t rva) { return reinterpret_cast<Fn>(game::Base() + rva); }
 
 
-		constexpr std::uint32_t kGetOwner = 0x0050AAD0, kSetOwner = 0x0050CED0;
+		constexpr std::uint32_t kGetOwner = 0x0050AAD0;
 		constexpr std::uint32_t kPlayerVehicleBase = 0x05F04398;
 		// The vehicle keyword (DAT_145F04028): the game's vehicle test FUN_140EC72A0 is ref vtable +0x200 and HasKeyword(ref, it).
 		constexpr std::uint32_t kVehicleKeyword = 0x05F04028;
 		constexpr std::uint8_t kFormTypeFaction = 0x0D;
 		constexpr int kSwapsPerTick = 4;
-		constexpr float kCompanionRadius = 4.0f;  // m: wheels / turret of the same prop
 		// One vehicle per spot, ever (2026-10-17: the props come from a leveled pack-in, so every load makes them again
 		// with new FF ids -- FF013B72, then FF013BB2 at the same (657, 635) -- and each load added another vehicle of
 		// a different random type). A spot that already has a vehicle within kSpotRadius gets nothing new; the saved
@@ -675,6 +675,8 @@ namespace realvehicles
 		}
 	}
 
+    void VehicleCensus();                                          // main thread, each frame
+
     namespace {
         bool g_registryActive=false;
         framework::ScanCursor g_registryCursor;
@@ -693,6 +695,7 @@ namespace realvehicles
     }
 	void Tick()
 	{
+		VehicleCensus();
 		const ULONGLONG now = GetTickCount64();
         if(!g_registryActive){
             if(now-g.last<2000)return;
@@ -923,6 +926,10 @@ namespace realvehicles
 
 
 
+    // Every vehicle the game has near you (2026-12-24, the user: FVO must know them all). The attached cells hold only the placed
+    // ones; cars made at run time (traffic, spares) live in the world's persistent cell, which the road inventory reads.
+    void FeedPersistent(void (*fn)(uptr, void*), void* ctx);       // the persistent cell's vehicles, into the sweep
+
 	namespace {
         struct LoadedScan {
             uptr* refs=nullptr;
@@ -936,7 +943,7 @@ namespace realvehicles
             void Visit(unsigned index) const {
                 __try {
                     const uptr ref=refs?refs[index]:0;uptr base=0;std::uint32_t flags=0;
-                    if(ref&&RefHead(ref,flags,base)&&!(flags&0x800)&&IsVehicleBase(base))fn(ref,ctx);
+                    if(ref&&RefHead(ref,flags,base)&&!(flags&0x800)&&npcvehicles::IsVehicleRef(ref))fn(ref,ctx);
                 } __except(EXCEPTION_EXECUTE_HANDLER) {}
             }
         };
@@ -946,10 +953,12 @@ namespace realvehicles
     {
         LoadedScan source{nullptr,fn,ctx};
         LARGE_INTEGER began{},frequency{};QueryPerformanceCounter(&began);QueryPerformanceFrequency(&frequency);
-        return framework::ScanStep(cursor,source.Count(),source,[&] {
+        const bool complete=framework::ScanStep(cursor,source.Count(),source,[&] {
             LARGE_INTEGER at{};QueryPerformanceCounter(&at);
             return double(at.QuadPart-began.QuadPart)>double(frequency.QuadPart)*0.0005;
         });
+        if(complete)FeedPersistent(fn,ctx);
+        return complete;
     }
 
     bool ReadModelBounds(uptr base, double (&half)[3], double& bottom, double& top)
@@ -1010,7 +1019,7 @@ namespace realvehicles
                 if (!ref) return true;
                 uptr base = 0; std::uint32_t flags = 0;
                 if (!RefHead(ref, flags, base)) return false;
-                vehicle = std::find(g.pool.begin(),g.pool.end(),base)!=g.pool.end();
+                vehicle = npcvehicles::IsVehicleRef(ref);  // every vehicle, by the game's own test
                 return true;
             } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
         }
@@ -1026,7 +1035,7 @@ namespace realvehicles
         bool RoadPose(uptr ref, FvoTrafficVehicle& row) {
             __try {
                 uptr base = 0; std::uint32_t flags = 0;
-                if (!RefHead(ref, flags, base) || !IsVehicleBase(base)) return false;
+                if (!RefHead(ref, flags, base) || !npcvehicles::IsVehicleRef(ref)) return false;
                 const auto loaded = At<uptr>(ref, off::kRefLoadedData);
                 if ((flags & 0x20) || ((flags & 0x800) && (!loaded || !At<uptr>(loaded, off::kLoadedData3D)))) return true;
                 const auto pos = At<game::Vec3>(ref, off::kRefPosition);
@@ -1149,6 +1158,93 @@ namespace realvehicles
     void ResetRoadInventory() {
         std::lock_guard lock(g_roadInventoryLock);
         SetRoadWorld(0, 0);
+    }
+
+    static void VisitLiveVehicle(uptr ref, void (*fn)(uptr, void*), void* ctx) {  // plain data only (__try)
+        __try {
+            uptr base = 0; std::uint32_t flags = 0;
+            if (RefHead(ref, flags, base) && !(flags & 0x800) && npcvehicles::IsVehicleRef(ref)) fn(ref, ctx);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    }
+    static bool PlayerPlace(uptr& cell, uptr& world, game::Vec3& at) {
+        __try {
+            const uptr player = Ptr(addr::kPlayerCharacterPtr);
+            cell = player ? At<uptr>(player, off::kRefParentCell) : 0;
+            world = cell ? At<uptr>(cell, off::kCellWorldspace) : 0;
+            if (world) at = At<game::Vec3>(player, off::kRefPosition);
+        } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+        return cell && world;
+    }
+
+    void FeedPersistent(void (*fn)(uptr, void*), void* ctx) {
+        std::vector<uptr> found;
+        {
+            std::unique_lock lock(g_roadInventoryLock, std::try_to_lock);
+            if (!lock) return;
+            const auto now = GetTickCount64();
+            for (const auto& [cell, source] : g_roadSources) {
+                uptr* refs = nullptr;
+                if (!source.persistent || !RoadSourceCurrent(cell, source, now) || !RoadView(cell, source, refs)) continue;
+                for (const auto& vehicle : source.seen.vehicles)
+                    if (RoadSameEntry(refs, vehicle.index, vehicle.ref)) found.push_back(vehicle.ref);
+            }
+        }
+        for (const uptr ref : found) VisitLiveVehicle(ref, fn, ctx);
+    }
+
+    // Keeps the complete list fresh and records what each car did, FVO's or not: appeared, vanished, jumped, stacked.
+    void VehicleCensus() {
+        uptr cell = 0, world = 0; game::Vec3 me{};
+        if (!PlayerPlace(cell, world, me)) return;
+        RefreshRoadInventory(cell, world);
+        static std::vector<unsigned> watched;
+        cartrack::Tick(watched.data(), int(watched.size()));
+        static ULONGLONG at = 0;
+        const ULONGLONG now = GetTickCount64();
+        if (now - at < 1000) return;
+        static std::vector<FvoTrafficVehicle> rows(1024);
+        const int count = AppendRoadVehicles(rows.data(), 0, int(rows.size()));
+        if (count < 0) return;  // a source is mid-read: try next frame
+        const double seconds = at ? (now - at) / 1000.0 : 0.0;
+        at = now;
+        struct Seen { float x, y, z; int missed; };
+        static std::unordered_map<unsigned, Seen> seen;
+        static uptr seenWorld = 0;
+        if (seenWorld != world) { seen.clear(); seenWorld = world; }
+        const bool first = seen.empty();
+        const unsigned own = vehicleflight::OwnRoverId();
+        const auto owner = [&](unsigned id) {
+            return id == own ? "own" : npcvehicles::UsesVehicle(id) ? "fvo_job" : npcvehicles::VehicleDriverId(id) ? "fvo_driver" : "none";
+        };
+        for (auto& [id, car] : seen) ++car.missed;
+        for (int i = 0; i < count; ++i) {
+            const auto& r = rows[i];
+            const auto it = seen.find(r.id);
+            const bool fresh = it == seen.end();
+            const double moved = fresh ? 0.0 : std::hypot(r.x - it->second.x, r.y - it->second.y, r.z - it->second.z);
+            const bool jumped = !fresh && moved > 100.0 * seconds * (it->second.missed) + 10.0;
+            if (fresh || jumped) {
+                unsigned other = 0; double closest = 4.0;
+                for (int k = 0; k < count; ++k) {
+                    const double d = std::hypot(rows[k].x - r.x, rows[k].y - r.y, rows[k].z - r.z);
+                    if (k != i && d < closest) { closest = d; other = rows[k].id; }
+                }
+                logger::Write("OBS system=world.census event=%s vehicle=%08X base=%08X owner=%s pos=%.1f,%.1f,%.1f from_player=%.0f moved=%.0f overlaps=%08X first_pass=%d",
+                    fresh ? "appeared" : "jumped", r.id, r.baseId, owner(r.id), r.x, r.y, r.z,
+                    std::hypot(r.x - me.x, r.y - me.y), moved, other, int(first));
+            }
+            seen[r.id] = { float(r.x), float(r.y), float(r.z), 0 };
+        }
+        watched.clear();
+        for (const auto& [id, car] : seen) watched.push_back(id);
+        static int told = -1;
+        if (count != told) { told = count; logger::Write("OBS system=world.census event=count vehicles=%d", count); }
+        for (auto it = seen.begin(); it != seen.end();) {
+            if (it->second.missed < 3) { ++it; continue; }  // three passes: a re-read of one cell is not a disappearance
+            logger::Write("OBS system=world.census event=vanished vehicle=%08X owner=%s pos=%.1f,%.1f,%.1f from_player=%.0f", it->first, owner(it->first),
+                it->second.x, it->second.y, it->second.z, std::hypot(it->second.x - me.x, it->second.y - me.y));
+            it = seen.erase(it);
+        }
     }
 
     int AppendRoadVehicles(FvoTrafficVehicle* out, int count, int max) {

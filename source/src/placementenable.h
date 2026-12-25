@@ -11,9 +11,4 @@ template<class Engine> bool Restore(Engine& engine)
     return !engine.Disabled();
 }
 enum class Wait { Pending, Ready, Timeout };
-inline Wait BeforeSwap(bool disabled, bool loaded, unsigned long long elapsed)
-{
-    if (disabled && !loaded) return Wait::Ready;
-    return elapsed >= 3000 ? Wait::Timeout : Wait::Pending;
-}
 }

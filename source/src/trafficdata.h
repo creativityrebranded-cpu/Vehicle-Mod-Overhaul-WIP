@@ -45,6 +45,7 @@ struct Route {
     // The map route editor (2026-10-28): its display name, and test = 1 sends the next free vehicle round it once.
     std::string label;
     unsigned color = 0;  // its line on the map (color = RRGGBB, map route editor); 0: chosen by its place in the list
+    int air = -1;        // air = 1: an air route, air = 0: a ground route; not written: the lc_sky_ / lc_air_ names are air, all else ground
     bool test = false;
     // removed = 1 (map route editor): hides the route of this name from every other file (PreferEditor).
     bool removed = false;
@@ -56,6 +57,7 @@ struct Route {
     std::string role;
     std::string group;               // a route group (VehicleGroups.ini): its vehicle rules apply here too; empty: none
     routepolicy::Travel travel = routepolicy::Travel::Hover;
+    bool hasTravel = false;
     std::vector<routepolicy::Section> sections;
     double corridor = 7; // usable width of each lane, independent of lane spacing
     laneplan::Plan lanePlan;
@@ -67,6 +69,8 @@ struct Route {
     double trafficMetres = 0;        // derived on file load for the addon's demand readers
 
 };
+// An air route keeps its authored heights; every other route lies on the ground (trafficground.h).
+inline bool IsAir(const Route& r) { return r.air == 1 || (r.air < 0 && (r.name.rfind("lc_sky_", 0) == 0 || r.name.rfind("lc_air_", 0) == 0)); }
 template <class AuthoredRoute>
 inline double TrafficLength(const AuthoredRoute& route) {
     if (route.ring) {
@@ -339,6 +343,7 @@ inline void Read(const std::string& text, const std::string& file, Data& data, b
             Route r;
             r.name = name; r.world = Lower(get("world")); r.file = file;
             r.label = get("label"); r.test = Trim(get("test")) == "1"; r.color = unsigned(std::strtoul(Trim(get("color")).c_str(), nullptr, 16)) & 0xFFFFFF;
+            { const auto a = Trim(get("air")); r.air = a == "1" ? 1 : a == "0" ? 0 : -1; }
             if (Trim(get("removed")) == "1") { r.removed = true; r.ring = false; data.routes.push_back(r); continue; }
             if (!get("exclude").empty() && !FormIds(get("exclude"), r.exclude)) bad(sec, "exclude", "form ids in hex, comma between them");
             const std::string type = Lower(get("type"));
@@ -423,11 +428,14 @@ inline void Read(const std::string& text, const std::string& file, Data& data, b
                     }
                 }
             }
-            if (!get("travel").empty() && (!routepolicy::Parse(Lower(Trim(get("travel"))), r.travel) || r.travel == routepolicy::Travel::Inherit)) { bad(sec,"travel","drive, hover or both"); continue; }
+            if (!get("travel").empty()) {
+                if (!routepolicy::Parse(Lower(Trim(get("travel"))), r.travel) || r.travel == routepolicy::Travel::Inherit) { bad(sec,"travel","drive, hover or both"); continue; }
+                r.hasTravel = true;
+            }
             if (!get("corridor").empty() && (!Number(get("corridor"),r.corridor) || r.corridor<1 || r.corridor>200)) { bad(sec,"corridor","1..200 metres per lane"); continue; }
             r.road=roadplan::Read(get("road_tiles"));r.spacePlan=splinekit::Read(get("space_plan"));r.lanePlan=laneplan::Read(get("lane_plan"));r.lanePlan.vehicles=lanevehicles::Read(get("lane_vehicles"));r.lanePlan.transforms=lanetransform::Read(get("lane_transforms"));r.journey=journeyplan::Read(get("journey_plan"));r.restrictions=trafficconstraints::Read(get("restrictions"));
             // Field boxes and line ending (2026-11-06): text this build cannot read is kept, never a reason to skip the route.
-            roadplan::ReadBoxes(get("road_boxes"),r.road);r.end=routeend::Read(get("line_end"),get("line_arrive"));r.hazards=routehazard::Read(get("hazard_boxes"));
+            roadplan::ReadBoxes(get("road_boxes"),r.road);roadplan::ReadWidths(get("road_widths"),r.road);r.end=routeend::Read(get("line_end"),get("line_arrive"));r.hazards=routehazard::Read(get("hazard_boxes"));
             if (!get("sections").empty() && (!routepolicy::ReadIni(get("sections"),r.sections) || r.ring || r.sections.size()!=r.points.size())) { bad(sec,"sections","one valid section rule per point required"); continue; }
             r.trafficMetres = DemandLength(r);
             data.routes.push_back(r);

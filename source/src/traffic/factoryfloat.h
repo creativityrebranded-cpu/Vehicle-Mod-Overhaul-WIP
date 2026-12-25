@@ -16,9 +16,8 @@ inline constexpr double levelNormalZ = 0.7;     // as environment::CheckFootprin
 inline constexpr unsigned long long supportWaitMs = 500;  // an unanswered support ray stops blocking after this
 
 // FvoFactorySiteProofV1::flags. Tagged so an older core that never wrote the field (padding bytes) is not misread.
-inline constexpr unsigned flagsMagic = 0xF1000000u, flagsTagMask = 0xFF000000u;
+inline constexpr unsigned flagsMagic = 0xF1000000u;
 inline constexpr unsigned flagFloatSite = flagsMagic | 1u;
-inline bool IsFloatSite(unsigned flags) { return (flags & flagsTagMask) == flagsMagic && (flags & 1u) != 0; }
 
 struct Probe {
     bool answered = false, hit = false, water = false, normalOk = false;

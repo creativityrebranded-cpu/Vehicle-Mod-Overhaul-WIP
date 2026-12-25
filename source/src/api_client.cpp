@@ -103,15 +103,3 @@ namespace parking
 }
 
 
-namespace flight
-{
-	void CaptureMouse(bool on)
-	{
-		if (A()) A()->CaptureMouse(on);
-	}
-	void TakeMouse(double& x, double& y)
-	{
-		x = y = 0;
-		if (A()) A()->TakeMouse(&x, &y);
-	}
-}
