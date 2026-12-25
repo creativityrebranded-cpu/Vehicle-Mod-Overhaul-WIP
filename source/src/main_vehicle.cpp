@@ -681,6 +681,7 @@ __declspec(dllexport) bool SFSEPlugin_Load(const SFSEInterface* sfse)
 	// Finish fallible SFSE registration before installing any early detours.
 	// Persistent vehicle callbacks precede the game's normal listener initialization.
 	if (!vehiclediag::PrepareForDataLoad()) return false;
+	bindings::InstallRumbleFilter();
 #if !defined(FVO_RELEASE) && !defined(FVO_LITE)
     renderwatch::Install();
 #endif

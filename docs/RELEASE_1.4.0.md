@@ -10,10 +10,15 @@
   - Stopped ground cars from hopping into hover (`FleetPilotTick` checks `worldroad` and defaults ground routes to `Drive`).
   - Added stopped/`Mode::Auto` headway on `FleetRail`, sideways (`> 65°`) and curb-wedge handoff to `planenergy` for reverse / 3-point turns, tightened `singularWell` blow-up rejection, narrow-deck lateral queuing, and out-of-view rescue for cars knocked `> 4 m` below an elevated viaduct.
   - Eliminated `0.75 s` sliding-window `entry_blend` stutter and tightened `roadshapes` frame budgeting (`0.75 ms` / `2` meshes per frame).
-- **Compatibility & Community Fixes:**
+- **Lite Edition & Simplified 3-Page FOMOD Installer:**
+  - Added **Lite Edition (Player Flight Only)** as a Page 1 option inside the FOMOD installer and as a standalone `FlyingVehicleOverhaul-1.4.0-Lite.zip` download: player hover flight only, no ESM plugin, no NPC drivers, no city traffic, and no extra keybind swaps.
+  - Streamlined the FOMOD installer from 6 pages down to **3 pages** (`Edition` → `Optional addons` → `City traffic routes`), removing the redundant Feature Setup and Route Beacons pages (gameplay switches are managed cleanly in-game under `Settings > Gameplay Options > Flying Vehicle Overhaul`).
+- **Compatibility, Controller & UI Fixes:**
   - Chained `InstallSaveHook()` over existing plugin detours so other SFSE plugins never pause FVO traffic.
+  - Added an **Xbox/XInput idle hover-rumble filter** that suppresses continuous low-level hover vibration while preserving strong weapon, impact, and crash haptics.
   - Fixed `'G'` key inside the Scanner so Starfield's native Local Map works again (auto-migrates unmodified `bindings.ini` entries; preserves custom rebinds).
   - Fixed Gameplay Options keybind capture freezes (`ESC` cancels immediately, already-held/phantom keys no longer lock the UI, `8 s` capture timeout).
+  - Cleaned up menus: hid developer `ShipPreview` (`F10`) in player builds, hid unused `TakeWheel` from Controls, and reordered Gameplay Options switches (`Physical flight → Free roll → Flight assist → NPCs use vehicles → Everyday traffic`).
   - Removed persistent world-ref `RouteMarkers` from Gameplay Options and disabled spawning new persistent stop-light references in player release builds (automatic hide/cleanup retained for older saves).
   - Added a visible on-screen prompt when Auto Taxi is enabled without a custom map marker.
   - 100% backwards compatible with existing `1.3.x` saves, routes, Traffic profiles, and `FVO_Traffic` API 13.

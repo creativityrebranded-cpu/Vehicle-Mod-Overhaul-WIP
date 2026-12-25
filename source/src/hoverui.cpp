@@ -1152,12 +1152,33 @@ namespace hoverui
 				NeutralPeoData(movie,entry);const Value push[]={Arg(entry)};Invoke(list,"push",push,1);
 			}Release(entry);
 		}
+		bool ShowControlInMenu(bindings::Action a)
+		{
+			const auto idx = std::size_t(a);
+			if (idx >= std::size(bindings::kDefs)) return false;
+			if (bindings::kDefs[idx].layer == bindings::Layer::Placement) return false;
+			if (a == bindings::Action::TakeWheel) return false;  // unused legacy key kept for saved bindings.ini only
+#ifdef FVO_RELEASE
+			if (a == bindings::Action::ShipPreview) return false;  // dev/flavor hull preview hidden in player builds
+#endif
+			return true;
+		}
 		// Gameplay uses PEOPanel / PEOData, not the general OptionsPanel / SettingsData.
 		bool OurOptions(uptr movie, Value* out)
 		{
 			if (!NewObject(movie, out, "Array")) return false;
 			TextOption(movie,*out,kFeatureHeader,5,kCategoryName,"Vehicle gameplay and display settings.",false);
-			for (int i = 0; i < int(features::Id::Count); ++i) {
+			constexpr features::Id kMenuOrder[] = {
+				features::Id::PhysicalVtol, features::Id::FreeRoll, features::Id::FlightAssist,
+				features::Id::NpcVehicles, features::Id::Traffic
+			};
+			int order[int(features::Id::Count)]{};
+			int nOrder = 0;
+			bool used[int(features::Id::Count)]{};
+			for (auto id : kMenuOrder) { const int k = int(id); if (!used[k]) { used[k] = true; order[nOrder++] = k; } }
+			for (int k = 0; k < int(features::Id::Count); ++k) if (!used[k]) order[nOrder++] = k;
+			for (int oi = 0; oi < nOrder; ++oi) {
+				const int i = order[oi];
 				if (!features::InMenu(features::Id(i))) continue;  // the streamlined menu (features.h)
 				const auto& f = features::InfoOf(features::Id(i));
 				Value e;
@@ -1196,6 +1217,7 @@ namespace hoverui
 				TextOption(movie,*out,kControlsHeader,5,"Vehicle controls","Select an action, then press its new key or controller button.",false);
 				for(int i=0;i<int(bindings::Action::Count);++i){
 					const auto action=bindings::Action(i);
+					if(!ShowControlInMenu(action))continue;
 					const auto label=std::string(bindings::ActionName(action))+": "+bindings::MenuLabel(action);
 					const auto help=std::string(bindings::ActionDescription(action))+"\nRelease Select, then press a key, mouse button or controller button to replace the first binding. For a chord, hold one controller button and press another. Esc cancels. Delete clears the first binding on the selected device. Backspace restores this action's defaults on that device. Other devices keep their bindings.";
 					TextOption(movie,*out,kControlBase+unsigned(i),4,label.c_str(),help.c_str());
@@ -1358,8 +1380,7 @@ namespace hoverui
 						if (pad ? !anyPad : !anyKbm) continue;
 						OurControlRow(movie, all, names, -1, pad, category, sort + ++k);
 						for (int a = 0; a < int(bindings::Action::Count); ++a) {
-							// Placement mode was removed (2026-10-28, the user: "a build tool for me"): its key rows are not listed.
-							if (bindings::kDefs[a].layer == bindings::Layer::Placement) continue;
+							if (!ShowControlInMenu(bindings::Action(a))) continue;
 							OurControlRow(movie, all, names, a, pad, category, sort + ++k);
 						}
 					}

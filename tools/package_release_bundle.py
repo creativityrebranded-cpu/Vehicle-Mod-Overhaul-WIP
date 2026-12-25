@@ -52,11 +52,27 @@ When switching from FOMOD to this main ZIP, remove the previous FOMOD mod entry
 so its deployed feature profile is not left behind. Your saved settings remain.
 Do not install source ZIPs into the game.
 '''.encode()
+    lite_guide=f'''Flying Vehicle Overhaul {version} - Lite Edition (Player Flight Only)
+
+Manual installation: copy this archive's contents into Starfield/Data.
+Mod manager: install this ZIP as a normal mod, or choose Lite Edition inside {prefix}-FOMOD.zip.
+Requires Steam Starfield 1.16.244 and its matching SFSE. Start through sfse_loader.exe.
+
+This Lite Edition contains only player hover flight (no ESM plugin, no NPC drivers,
+no city traffic, and no extra keybind swaps). Press V (or L3 on controller) in a
+vehicle to toggle hover flight, Space/C (Y/X) to climb/descend, Shift (RB) to boost.
+
+Do not install both the Full main ZIP and the Lite ZIP at the same time.
+'''.encode()
     with zipfile.ZipFile(fomod) as z:
         main_entries={DLL:z.read('00 Core/'+DLL),PILOTS:z.read('00 Core/'+PILOTS),
                       'Docs/FlyingVehicleOverhaul-INSTALL.txt':main_guide}
+        lite_entries={DLL:z.read('01 Lite/'+DLL),
+                      'Docs/FlyingVehicleOverhaul-Lite-INSTALL.txt':lite_guide}
     main=output/(prefix+'.zip')
     write_zip(main,main_entries)
+    lite=output/(prefix+'-Lite.zip')
+    write_zip(lite,lite_entries)
     # 0.8.5: the optional addons as their own ZIPs too (same names as the 0.8 page), built from the same FOMOD payload.
     extra_guide=f'''Flying Vehicle Overhaul {version} - Extra Vehicles addon (optional)
 
@@ -117,8 +133,8 @@ Vehicles - Real.esm patch.
     patch=output/(prefix+'-ParkedVehiclesPatch.zip')
     write_zip(patch,patch_entries)
     source=output/(prefix+'-source.zip')
-    paths={'main':main,'traffic':traffic,'extra':extra,'patch':patch,'fomod':fomod,'source':source}
-    bundle={'version':version,'dll_sha256':manifest['dll_sha256'],'artifacts':{
+    paths={'main':main,'lite':lite,'traffic':traffic,'extra':extra,'patch':patch,'fomod':fomod,'source':source}
+    bundle={'version':version,'dll_sha256':manifest['dll_sha256'],'lite_dll_sha256':manifest['lite_dll_sha256'],'artifacts':{
         role:{'file':file.name,'sha256':hashlib.sha256(file.read_bytes()).hexdigest(),'size':file.stat().st_size}
         for role,file in paths.items()}}
     (output/'release-bundle.json').write_text(json.dumps(bundle,indent=2)+'\n')
@@ -129,18 +145,18 @@ Vehicles - Real.esm patch.
 
 Choose one installation method:
 
-1. Separate ZIPs: {main.name} (required), plus optional
+1. Separate ZIPs: {main.name} (Full) OR {lite.name} (Lite, player flight only), plus optional
    {traffic.name} (Traffic Addon {TRAFFIC_ADDON_VERSION}: traffic DLL + route files for eleven routes),
    {extra.name} (City Placements ESM) and {patch.name} (needs Parked Vehicles).
 
 2. Installer: {fomod.name}
-   Use Vortex/MO2 for grouped feature settings, the Traffic Addon route by route, City Placements and the patch.
+   Use Vortex/MO2 to choose Full or Lite Edition, the Traffic Addon route by route, City Placements and the patch.
    This replaces the separate ZIPs.
 
 Source for developers: {source.name}
 Do not install the source archive into the game.
 
-All six ZIPs belong to version {version}. Hashes are in SHA256SUMS.txt;
+All seven ZIPs belong to version {version}. Hashes are in SHA256SUMS.txt;
 artifact identities are in release-bundle.json. Automated installer/build
 validation does not establish live gameplay performance.
 ''')

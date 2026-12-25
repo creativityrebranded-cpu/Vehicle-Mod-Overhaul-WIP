@@ -12,7 +12,7 @@ from verify_fomod import verify
 def verify_bundle(folder,schema=None):
     metadata=json.loads((folder/'release-bundle.json').read_text())
     version=metadata['version'];assert folder.name==version,'Release folder must equal its version'
-    artifacts=metadata['artifacts'];assert set(artifacts)=={'main','traffic','extra','patch','fomod','source'}
+    artifacts=metadata['artifacts'];assert set(artifacts)=={'main','lite','traffic','extra','patch','fomod','source'}
     archives={}
     for role,item in artifacts.items():
         assert Path(item['file']).name==item['file'],'Artifact must be inside version folder'
@@ -23,6 +23,7 @@ def verify_bundle(folder,schema=None):
             archives[role]={name:archive.read(name) for name in archive.namelist()}
     expected={
         'main':{DLL,PILOTS,'Docs/FlyingVehicleOverhaul-INSTALL.txt'},
+        'lite':{DLL,'Docs/FlyingVehicleOverhaul-Lite-INSTALL.txt'},
         'traffic':{CITY_DLL,ROUTE_GUIDE,*ROUTE_FILES,'Docs/FlyingVehicleOverhaul-TrafficAddon.txt'},
         'extra':{CITY,'Docs/FlyingVehicleOverhaul-ExtraVehicles.txt'},
         'patch':{PATCH,'Docs/FlyingVehicleOverhaul-ParkedVehiclesPatch.txt'},
@@ -31,7 +32,9 @@ def verify_bundle(folder,schema=None):
     fomod=archives['fomod']
     assert archives['main'][DLL]==fomod['00 Core/'+DLL]
     assert archives['main'][PILOTS]==fomod['00 Core/'+PILOTS]
+    assert archives['lite'][DLL]==fomod['01 Lite/'+DLL]
     assert hashlib.sha256(archives['main'][DLL]).hexdigest()==metadata['dll_sha256']
+    assert hashlib.sha256(archives['lite'][DLL]).hexdigest()==metadata['lite_dll_sha256']
     assert archives['extra'][CITY]==fomod['10 City Placements/'+CITY]
     for name in (CITY_DLL,ROUTE_GUIDE):assert archives['traffic'][name]==fomod['11 Route Traffic/'+name]
     for name in ROUTE_FILES:assert archives['traffic'][name]==fomod['11 Route Traffic/Flying/'+name[len(TRAFFIC_DIR):]],'Traffic ZIP routes = installer flying variant'
@@ -39,7 +42,8 @@ def verify_bundle(folder,schema=None):
     assert archives['patch'][PATCH]==fomod['20 Parked Vehicles Patch/'+PATCH]
     assert ET.fromstring(fomod['fomod/info.xml']).findtext('Version')==version
     assert f'Flying Vehicle Overhaul (FVO) {version} loaded'.encode() in archives['main'][DLL]
-    for role in ('main','traffic','extra','patch','fomod'):
+    assert f'Flying Vehicle Overhaul (FVO) {version} loaded'.encode() in archives['lite'][DLL]
+    for role in ('main','lite','traffic','extra','patch','fomod'):
         assert not any(n.lower().endswith(('.exe','.pdb','.obj','.cpp','.h','.cjs','.py')) for n in archives[role]),'Developer files leaked into player ZIP'
     sums=(folder/'SHA256SUMS.txt').read_text()
     assert sums==(folder/f'FlyingVehicleOverhaul-{version}-SHA256SUMS.txt').read_text()

@@ -9,6 +9,7 @@ import xml.etree.ElementTree as ET
 import zipfile
 
 DLL = 'SFSE/Plugins/FlyingVehicleOverhaul.dll'
+LITE_DLL = 'SFSE/Plugins/FlyingVehicleOverhaul-Lite.dll'
 PILOTS = 'FVO_NPCPilots.esm'
 PATCH = 'FVO_ParkedVehiclesPatch.esm'
 CITY = 'FVO_CityPlacements.esm'
@@ -171,26 +172,47 @@ def module_config(dependencies, features, route_texts):
     ET.SubElement(root, 'moduleName').text = 'Flying Vehicle Overhaul'
     ET.SubElement(root, 'moduleImage', path=HEADER_PATH, showImage='true', showFade='true', height='-1')
     files = ET.SubElement(root, 'requiredInstallFiles')
-    for name in (DLL, PILOTS, 'Docs/FlyingVehicleOverhaul-INSTALL.txt'):
-        ET.SubElement(files, 'file', source='00 Core/'+name, destination=name, priority='0')
+    ET.SubElement(files, 'file', source='00 Core/Docs/FlyingVehicleOverhaul-INSTALL.txt',
+                  destination='Docs/FlyingVehicleOverhaul-INSTALL.txt', priority='0')
     steps = ET.SubElement(root, 'installSteps', order='Explicit')
-    step = ET.SubElement(steps, 'installStep', name='Core and feature setup')
+
+    # Page 1: Full vs Lite Edition.
+    step = ET.SubElement(steps, 'installStep', name='Edition')
     groups = ET.SubElement(step, 'optionalFileGroups', order='Explicit')
-    core = ET.SubElement(ET.SubElement(ET.SubElement(groups, 'group', name='Core (always installed)', type='SelectAll'),
-                                     'plugins', order='Explicit'), 'plugin', name='Flying Vehicle Overhaul core')
-    ET.SubElement(core, 'description').text = (
-        'Required: hover controls, autopilot, NPC vehicle support and HUD. Requires Steam Starfield 1.16.244 and its SFSE build. '
-        'It adds no parked vehicles of its own. '
-        'Choose your feature settings on the following grouped pages, or keep your current settings. '
+    editions = ET.SubElement(ET.SubElement(groups, 'group', name='Choose edition', type='SelectExactlyOne'),
+                             'plugins', order='Explicit')
+    full = ET.SubElement(editions, 'plugin', name='Full Edition')
+    ET.SubElement(full, 'description').text = (
+        'Complete mod: hover flight, physical flight (optional in Gameplay Options), autopilot, NPC vehicle pilots, '
+        'HUD, and optional Traffic Addon / City Placements on the next pages. Requires Steam Starfield 1.16.244 and its SFSE build. '
         'When upgrading, replace your old FVO installation instead of enabling two copies.')
-    ET.SubElement(core, 'image', path=HEADER_PATH)
-    ET.SubElement(ET.SubElement(core, 'typeDescriptor'), 'type', name='Required')
-    # 0.9.0: the Traffic Addon and City Placements are pre-ticked; the routes are chosen city by city on their own page.
-    addons = ET.SubElement(ET.SubElement(groups, 'group', name='Optional addons', type='SelectAny'),
+    ET.SubElement(full, 'image', path=HEADER_PATH)
+    full_files = ET.SubElement(full, 'files')
+    for name in (DLL, PILOTS):
+        ET.SubElement(full_files, 'file', source='00 Core/'+name, destination=name, priority='0')
+    ET.SubElement(ET.SubElement(full, 'conditionFlags'), 'flag', name='edition').text = 'Full'
+    ET.SubElement(ET.SubElement(full, 'typeDescriptor'), 'type', name='Recommended')
+
+    lite = ET.SubElement(editions, 'plugin', name='Lite Edition (Player Flight Only)')
+    ET.SubElement(lite, 'description').text = (
+        'Player hover flight only: no ESM plugin, no NPC drivers, no city traffic, and no extra keybind changes. '
+        'Just your vehicle flying with hover toggle, climb, descend, boost, and gears. '
+        'Skips the addon and city route pages. Requires Steam Starfield 1.16.244 and its SFSE build.')
+    ET.SubElement(lite, 'image', path=HEADER_PATH)
+    lite_files = ET.SubElement(lite, 'files')
+    ET.SubElement(lite_files, 'file', source='01 Lite/'+DLL, destination=DLL, priority='0')
+    ET.SubElement(ET.SubElement(lite, 'conditionFlags'), 'flag', name='edition').text = 'Lite'
+    ET.SubElement(ET.SubElement(lite, 'typeDescriptor'), 'type', name='Optional')
+
+    # Page 2: Optional addons (Full Edition only).
+    step = ET.SubElement(steps, 'installStep', name='Optional addons')
+    ET.SubElement(ET.SubElement(step, 'visible', operator='And'), 'flagDependency', flag='edition', value='Full')
+    addons = ET.SubElement(ET.SubElement(ET.SubElement(step, 'optionalFileGroups', order='Explicit'),
+                                         'group', name='Optional addons', type='SelectAny'),
                            'plugins', order='Explicit')
     traffic = ET.SubElement(addons, 'plugin', name='Traffic Addon')
     ET.SubElement(traffic, 'description').text = (
-        f'Traffic Addon {TRAFFIC_ADDON_VERSION}: generates air traffic along routes. Choose the included cities on the next page, or '
+        f'Traffic Addon {TRAFFIC_ADDON_VERSION}: generates air and road traffic along routes. Choose the included cities on the next page, or '
         'make routes in the Traffic Manager. These choices are defaults for new playthrough setups; existing playthroughs keep their own routes and groups. '
         'Press F7 on the local map to open the Traffic Manager; Readme beside City explains the controls. Autopilot near a traffic zone follows the same path. '
         'Uses any parked vehicles (vanilla, Carfield, Parked Vehicles or City Placements). Needs only the core. Without this addon '
@@ -213,70 +235,27 @@ def module_config(dependencies, features, route_texts):
            'Requires active: '+', '.join(dependencies[PATCH])+'. '
            'Remove the old Vehicles - Real.esm patch before selecting this replacement.',
            '20 Parked Vehicles Patch/'+PATCH, PATCH, dependencies[PATCH], ('Vehicles - Real.esm',))
-    setup = ET.SubElement(ET.SubElement(groups,'group',name='Feature configuration',type='SelectExactlyOne'),'plugins',order='Explicit')
-    for apply in (True,False):
-        plugin=ET.SubElement(setup,'plugin',name='Choose features in this installer' if apply else 'Keep existing gameplay settings')
-        ET.SubElement(plugin,'description').text=(
-            'Choose feature switches on the following pages. They apply on the next game launch. Your HUD, bindings and unrelated settings stay intact. '
-            'Later gameplay-menu changes remain saved until you change that feature in the installer.' if apply else
-            'Keep your saved gameplay settings. A fresh installation uses the standard feature defaults.')
-        files=ET.SubElement(plugin,'files')
-        ET.SubElement(files,'file',source='30 Feature Setup/'+('Apply.ini' if apply else 'Keep.ini'),destination=PROFILE+'mode.ini',priority='0')
-        if apply:
-            for feature in features:
-                if feature['configurable']:continue
-                ET.SubElement(files,'file',source=f"40 Features/{feature['id']}/{'On' if FIXED_FEATURES[feature['id']] else 'Off'}.ini",
-                              destination=PROFILE+feature['section']+'.'+feature['key']+'.ini',priority='0')
-        ET.SubElement(ET.SubElement(plugin,'conditionFlags'),'flag',name='configure_features').text='Yes' if apply else 'No'
-        ET.SubElement(ET.SubElement(plugin,'typeDescriptor'),'type',name='Recommended' if apply else 'Optional')
-    for page in FEATURE_PAGES:
-        step=ET.SubElement(steps,'installStep',name=page)
-        ET.SubElement(ET.SubElement(step,'visible',operator='And'),'flagDependency',flag='configure_features',value='Yes')
-        page_groups=ET.SubElement(step,'optionalFileGroups',order='Explicit')
-        for feature in features:
-            if not feature['configurable'] or feature['page']!=page:continue
-            options=ET.SubElement(ET.SubElement(page_groups,'group',name=feature['label'],type='SelectExactlyOne'),'plugins',order='Explicit')
-            for enabled in (True,False):
-                state='On' if enabled else 'Off'
-                plugin=ET.SubElement(options,'plugin',name='Enabled' if enabled else 'Disabled')
-                ET.SubElement(plugin,'description').text=feature['description']+' '+('Enabled.' if enabled else 'Disabled.')
-                files=ET.SubElement(plugin,'files')
-                ET.SubElement(files,'file',source=f"40 Features/{feature['id']}/{state}.ini",
-                              destination=PROFILE+feature['section']+'.'+feature['key']+'.ini',priority='0')
-                ET.SubElement(ET.SubElement(plugin,'typeDescriptor'),'type',name='Recommended' if enabled==feature['default'] else 'Optional')
-    # 0.9.0: city routes, the cold-start choice and the route beacons, shown with City Traffic.
-    step=ET.SubElement(steps,'installStep',name='City traffic routes')
-    ET.SubElement(ET.SubElement(step,'visible',operator='And'),'flagDependency',flag='city_traffic',value='Yes')
-    routes=ET.SubElement(ET.SubElement(ET.SubElement(step,'optionalFileGroups',order='Explicit'),'group',name='Routes',type='SelectAny'),'plugins',order='Explicit')
+
+    # Page 3: City traffic routes + cold-start choice (Full Edition + Traffic Addon).
+    step = ET.SubElement(steps, 'installStep', name='City traffic routes')
+    visible = ET.SubElement(step, 'visible', operator='And')
+    ET.SubElement(visible, 'flagDependency', flag='edition', value='Full')
+    ET.SubElement(visible, 'flagDependency', flag='city_traffic', value='Yes')
+    page3_groups = ET.SubElement(step, 'optionalFileGroups', order='Explicit')
+    routes = ET.SubElement(ET.SubElement(page3_groups, 'group', name='Routes', type='SelectAny'), 'plugins', order='Explicit')
     for key,label,description,names in ROUTES:
         plugin=ET.SubElement(routes,'plugin',name=label)
         ET.SubElement(plugin,'description').text=route_description(label,description,route_texts[names[0]])+' Uncheck to omit this route from new playthrough setups. Existing setups keep their own copies; use the Traffic Manager to change them.'
         ET.SubElement(ET.SubElement(plugin,'conditionFlags'),'flag',name='route_'+key).text='Yes'
         ET.SubElement(ET.SubElement(plugin,'typeDescriptor'),'type',name='Recommended')
-    step=ET.SubElement(steps,'installStep',name='Traffic options')
-    ET.SubElement(ET.SubElement(step,'visible',operator='And'),'flagDependency',flag='city_traffic',value='Yes')
-    arrive=ET.SubElement(ET.SubElement(ET.SubElement(step,'optionalFileGroups',order='Explicit'),'group',name='Traffic when you arrive',type='SelectExactlyOne'),'plugins',order='Explicit')
+    arrive = ET.SubElement(ET.SubElement(page3_groups, 'group', name='Traffic when you arrive', type='SelectExactlyOne'), 'plugins', order='Explicit')
     for flag,label,text,kind in (('Yes','Already flying','Vehicles with seated drivers start on the routes, so a city has traffic as soon as you arrive. They are made once per save and reused.','Recommended'),
                                  ('No','Starts empty','No vehicles are made: route traffic comes only from parked vehicles that NPCs walk to and take.','Optional')):
         plugin=ET.SubElement(arrive,'plugin',name=label)
         ET.SubElement(plugin,'description').text=text+' This is a default for new playthrough setups; existing routes retain their current settings.'
         ET.SubElement(ET.SubElement(plugin,'conditionFlags'),'flag',name='coldstart').text=flag
         ET.SubElement(ET.SubElement(plugin,'typeDescriptor'),'type',name=kind)
-    beacons=next(f for f in features if f['id']=='RouteMarkers')
-    step=ET.SubElement(steps,'installStep',name='Route beacons')
-    visible=ET.SubElement(step,'visible',operator='And')
-    ET.SubElement(visible,'flagDependency',flag='city_traffic',value='Yes')
-    ET.SubElement(visible,'flagDependency',flag='configure_features',value='Yes')
-    options=ET.SubElement(ET.SubElement(ET.SubElement(step,'optionalFileGroups',order='Explicit'),'group',name=beacons['label'],type='SelectExactlyOne'),'plugins',order='Explicit')
-    for enabled in (True,False):
-        plugin=ET.SubElement(options,'plugin',name='Show' if enabled else 'Hide')
-        ET.SubElement(plugin,'description').text=('Beacons stand along every traffic lane, at its exits and at landing places, in the world you are in. '
-            'Only the beacons: the routes themselves fly either way. Also a switch in the game\'s settings menu.' if enabled else
-            'No beacons; traffic still flies its routes.')
-        files=ET.SubElement(plugin,'files')
-        ET.SubElement(files,'file',source=f"40 Features/RouteMarkers/{'On' if enabled else 'Off'}.ini",
-                      destination=PROFILE+beacons['section']+'.'+beacons['key']+'.ini',priority='0')
-        ET.SubElement(ET.SubElement(plugin,'typeDescriptor'),'type',name='Recommended' if enabled==beacons['default'] else 'Optional')
+
     # Each chosen route installs its file(s) in the variant the cold-start choice picked.
     conditional=ET.SubElement(ET.SubElement(root,'conditionalFileInstalls'),'patterns')
     for key,label,description,names in ROUTES:
@@ -284,6 +263,7 @@ def module_config(dependencies, features, route_texts):
             chosen=[name for name in names if folder=='Flying' or name not in COLD_START_ONLY]
             pattern=ET.SubElement(conditional,'pattern')
             deps=ET.SubElement(pattern,'dependencies',operator='And')
+            ET.SubElement(deps,'flagDependency',flag='edition',value='Full')
             ET.SubElement(deps,'flagDependency',flag='city_traffic',value='Yes')
             ET.SubElement(deps,'flagDependency',flag='route_'+key,value='Yes')
             ET.SubElement(deps,'flagDependency',flag='coldstart',value=flag)
@@ -317,16 +297,17 @@ def build(data_dir, source_dir, sfse_dir, output, version, schema=None, test_res
         raise ValueError('Invalid version label')
     if not (sfse_dir/'sfse/PluginAPI.h').is_file():
         raise FileNotFoundError('SFSE headers missing: '+str(sfse_dir))
-    inputs = {name: (data_dir/name).read_bytes() for name in (DLL, PILOTS, PATCH, CITY, CITY_DLL, ROUTE_GUIDE, *ROUTE_FILES)}
-    if inputs[DLL][:2] != b'MZ':
-        raise ValueError('Expected a Windows DLL')
+    inputs = {name: (data_dir/name).read_bytes() for name in (DLL, LITE_DLL, PILOTS, PATCH, CITY, CITY_DLL, ROUTE_GUIDE, *ROUTE_FILES)}
+    if inputs[DLL][:2] != b'MZ' or inputs[LITE_DLL][:2] != b'MZ':
+        raise ValueError('Expected Windows DLLs for Full and Lite builds')
     if b'Installer features:' not in inputs[DLL]:
         raise ValueError('DLL lacks the feature-import bridge; rebuild it before packaging feature choices')
     requested=re.match(r'\d+(?:\.\d+){1,3}',version)
-    binary_version=re.search(rb'Flying Vehicle Overhaul \(FVO\) ([0-9.]+) loaded',inputs[DLL])
     normalize=lambda value:tuple((list(map(int,value.split('.')))+[0]*4)[:4])
-    if not requested or not binary_version or normalize(requested.group())!=normalize(binary_version.group(1).decode()):
-        raise ValueError('Package version does not match the built DLL startup version; rebuild the correct source')
+    for label, blob in (('Full', inputs[DLL]), ('Lite', inputs[LITE_DLL])):
+        binary_version=re.search(rb'Flying Vehicle Overhaul \(FVO\) ([0-9.]+) loaded',blob)
+        if not requested or not binary_version or normalize(requested.group())!=normalize(binary_version.group(1).decode()):
+            raise ValueError(f'{label} DLL startup version does not match package version; rebuild the correct source')
     if inputs[CITY_DLL][:2] != b'MZ':
         raise ValueError('Expected the matching FVO Traffic addon DLL')
     features = feature_definitions(source_dir)
@@ -417,7 +398,7 @@ validation.
     numeric = re.match(r'\d+(?:\.\d+){1,3}', version)
     version_attrs = {'MachineVersion': numeric.group(0)} if numeric else {}
     ET.SubElement(info, 'Version', version_attrs).text = version
-    ET.SubElement(info, 'Description').text = 'Core, grouped gameplay feature choices, the Traffic Addon with routes city by city, City Placements and an optional Parked Vehicles conversion patch.'
+    ET.SubElement(info, 'Description').text = 'Full or Lite (player flight only) edition, Traffic Addon with city routes, City Placements and optional Parked Vehicles conversion patch.'
     header = Path(__file__).resolve().parents[1]/'docs/images/fomod-header.png'
     if header.read_bytes()[:8] != b'\x89PNG\r\n\x1a\n':
         raise ValueError('FOMOD header image must be a PNG')
@@ -425,11 +406,11 @@ validation.
                'fomod/features.json': (json.dumps(features,indent=2)+'\n').encode(),
                'README.txt': readme, '00 Core/Docs/FlyingVehicleOverhaul-INSTALL.txt': readme,
                '00 Core/'+DLL: inputs[DLL], '00 Core/'+PILOTS: inputs[PILOTS],
+               '01 Lite/'+DLL: inputs[LITE_DLL],
                '20 Parked Vehicles Patch/'+PATCH: inputs[PATCH],
                '10 City Placements/'+CITY: inputs[CITY],
                '11 Route Traffic/'+CITY_DLL: inputs[CITY_DLL],
                '11 Route Traffic/'+ROUTE_GUIDE: inputs[ROUTE_GUIDE]}
-    entries.update(feature_payload(features))
     for name,data in route_texts.items():
         entries['11 Route Traffic/Flying/'+name]=data
         if name not in COLD_START_ONLY:
@@ -473,6 +454,7 @@ validation.
     source_archive = output/f'FlyingVehicleOverhaul-{version}-source.zip'
     write_zip(source_archive, sources)
     manifest = {'version': version, 'dll_sha256': hashlib.sha256(inputs[DLL]).hexdigest(),
+                'lite_dll_sha256': hashlib.sha256(inputs[LITE_DLL]).hexdigest(),
                 'dependencies': dependencies, 'features':features, 'schema_validated': schema is not None,
                 'schema_source': SCHEMA_URL if schema else None,
                 'schema_sha256': hashlib.sha256(schema.read_bytes()).hexdigest() if schema else None,

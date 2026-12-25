@@ -4,5 +4,7 @@ Flying Vehicle Overhaul 1.4.0 (+ Traffic Addon 0.4.3)
 - Unified airborne booster/thruster burn VFX across all flight modes (hover, far rail, and 140-160 m blend zone).
 - Full-LOD zero-pop-in visibility (256-vehicle cap) and fixed loaded-area wall body displacement.
 - Major driving & traffic stability fixes: stopped ground-car hover hops, rail headway for stopped/Auto cars, sideways/curb-wedge reverse recovery, tightened lane-solver blow-up guard, narrow-deck queuing, and out-of-view viaduct fall rescue.
-- Community & compatibility fixes: SaveGame hook chaining with other SFSE plugins, restored 'G' Local Map key inside Scanner, fixed keybind capture UI freeze (immediate ESC cancel + phantom-key safety), prevented persistent stop lights in player saves (auto-cleanup retained for old saves), and clearer on-screen Auto Taxi prompt.
+- New Lite Edition (Player Flight Only) available inside the FOMOD installer and as a standalone ZIP: just player hover flight with no ESM, no NPC drivers, no city traffic, and no extra keybind swaps.
+- Simplified 3-page FOMOD installer (Edition -> Optional addons -> City traffic routes), removing redundant feature/beacon pages.
+- Community, controller & UI fixes: Xbox/XInput continuous idle hover-rumble filter (keeps impact/weapon haptics), SaveGame hook chaining with other SFSE plugins, restored 'G' Local Map key inside Scanner, fixed keybind capture UI freeze (immediate ESC cancel + phantom-key safety), prevented persistent stop lights in player saves (auto-cleanup retained for old saves), cleaner Controls & Gameplay Options ordering, and clearer on-screen Auto Taxi prompt.
 - 100% backwards compatible with existing saves, routes, and settings.

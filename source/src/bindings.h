@@ -77,4 +77,5 @@ namespace bindings
 	bool Assign(Action a, bool pad, int slot, bindlogic::Input in);
     bool CanAssign(Action a, bool pad, int slot, bindlogic::Input in);
 	void ClearSlot(Action a, bool pad, int slot);
+	void InstallRumbleFilter();
 }

@@ -5,6 +5,7 @@
 
 #include "addresses.h"
 #include "bindlogic.h"
+#include "features.h"
 #include "controlmap.h"
 #include "game.h"
 #include "hoverui.h"
@@ -738,5 +739,63 @@ namespace bindings
 		next[i] = bindlogic::SetSlot(next[i], pad, slot, {}, g_defaultVk[i], g_gamePad[i]);
 		logger::Write("Bindings: Controls page: %s %s slot %d cleared", kNames[i], pad ? "controller" : "keyboard", slot);
 		SaveLines(next);
+	}
+
+	namespace
+	{
+		using SetState_t = DWORD(WINAPI*)(DWORD, XINPUT_VIBRATION*);
+		SetState_t g_origXInputSetState = nullptr;
+		// Suppresses Starfield's continuous low-level hover/thruster idle rumble while preserving strong
+		// weapon recoil, explosion, and crash haptics (> 20000 motor strength).
+		DWORD WINAPI XInputSetStateDetour(DWORD userIndex, XINPUT_VIBRATION* vibration)
+		{
+			if (!g_origXInputSetState) return ERROR_DEVICE_NOT_CONNECTED;
+			if (vibration && (vibration->wLeftMotorSpeed > 0 || vibration->wRightMotorSpeed > 0)) {
+				constexpr WORD kLightIdleMax = 20000;
+				const bool lightContinuous = vibration->wLeftMotorSpeed <= kLightIdleMax && vibration->wRightMotorSpeed <= kLightIdleMax;
+				if (lightContinuous && (vehicleflight::Active() || features::On(features::Id::Traffic))) {
+					XINPUT_VIBRATION zero{ 0, 0 };
+					return g_origXInputSetState(userIndex, &zero);
+				}
+			}
+			return g_origXInputSetState(userIndex, vibration);
+		}
+	}
+
+	void InstallRumbleFilter()
+	{
+		static bool tried = false;
+		if (tried) return;
+		tried = true;
+		__try {
+			const auto base = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
+			if (!base) return;
+			const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+			if (dos->e_magic != IMAGE_DOS_SIGNATURE) return;
+			const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
+			if (nt->Signature != IMAGE_NT_SIGNATURE) return;
+			const auto& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+			if (!dir.VirtualAddress) return;
+			for (auto* imp = reinterpret_cast<const IMAGE_IMPORT_DESCRIPTOR*>(base + dir.VirtualAddress); imp->Name; ++imp) {
+				const char* dll = reinterpret_cast<const char*>(base + imp->Name);
+				if (!dll || (_stricmp(dll, "xinput1_4.dll") != 0 && _stricmp(dll, "xinput1_3.dll") != 0 && _stricmp(dll, "xinput9_1_0.dll") != 0))
+					continue;
+				auto* origThunk = reinterpret_cast<const IMAGE_THUNK_DATA64*>(base + (imp->OriginalFirstThunk ? imp->OriginalFirstThunk : imp->FirstThunk));
+				auto* iatThunk = reinterpret_cast<IMAGE_THUNK_DATA64*>(base + imp->FirstThunk);
+				for (; origThunk->u1.AddressOfData; ++origThunk, ++iatThunk) {
+					if (IMAGE_SNAP_BY_ORDINAL64(origThunk->u1.Ordinal)) continue;
+					const auto* ibn = reinterpret_cast<const IMAGE_IMPORT_BY_NAME*>(base + origThunk->u1.AddressOfData);
+					if (std::strcmp(reinterpret_cast<const char*>(ibn->Name), "XInputSetState") != 0) continue;
+					DWORD oldProt = 0;
+					if (VirtualProtect(&iatThunk->u1.Function, sizeof(void*), PAGE_READWRITE, &oldProt)) {
+						g_origXInputSetState = reinterpret_cast<SetState_t>(iatThunk->u1.Function);
+						iatThunk->u1.Function = reinterpret_cast<ULONGLONG>(&XInputSetStateDetour);
+						VirtualProtect(&iatThunk->u1.Function, sizeof(void*), oldProt, &oldProt);
+						logger::Write("Bindings: Xbox idle hover-rumble filter installed (%s)", dll);
+					}
+					return;
+				}
+			}
+		} __except (EXCEPTION_EXECUTE_HANDLER) {}
 	}
 }
