@@ -157,7 +157,10 @@ inline SteerOut SmoothSteer(Steer& s, double wanted, double speed, double wheelb
     o.cap = v <= kSteerSlow ? 1.0 : std::clamp(std::atan(L * carcap::kCar.TyreLat(grip) / (v * v)) / lock, .08, 1.0);
     double w = std::clamp(wanted, -o.cap, o.cap); o.capped = std::fabs(w - wanted) > 1e-9;
     const double dt = s.at < 0 || now < s.at ? 0.0 : std::min(.5, now - s.at); s.at = now;
-    if (dt > 0) { const double step = kSteerRate * dt; const double moved = std::clamp(w - s.out, -step, step); o.rateLimited = std::fabs(moved - (w - s.out)) > 1e-9; w = s.out + moved; }
+    // Speed-adaptive steer rate: full 1.3/s up to 12 m/s for crisp city turns/parking,
+    // tapering smoothly to 0.65/s above 22 m/s to eliminate high-speed wobble/weaving.
+    const double steerRate = v <= 12.0 ? kSteerRate : v >= 22.0 ? 0.65 : kSteerRate - (kSteerRate - 0.65) * ((v - 12.0) / 10.0);
+    if (dt > 0) { const double step = steerRate * dt; const double moved = std::clamp(w - s.out, -step, step); o.rateLimited = std::fabs(moved - (w - s.out)) > 1e-9; w = s.out + moved; }
     s.out = w; o.steer = w; return o;
 }
 }

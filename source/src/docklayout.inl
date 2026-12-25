@@ -21,7 +21,7 @@ constexpr int kDockNavPointPrev = 20010, kDockNavPointNext = 20011, kDockNavTile
 constexpr int kDockSelOne = 20020, kDockSelAllPoints = 20021, kDockSelAllTiles = 20022, kDockTest = 20030, kDockCardPrev = 20031, kDockCardNext = 20032, kDockUpdateRoute = 20033;
 constexpr int kDockTravel = 20040, kDockEnd = 20043, kDockAlong = 20046, kDockAgainst = 20047;
 constexpr int kDockOneWay = 20048, kDockTwoWay = 20049;
-constexpr int kDockRouteGroup = 20090, kDockRouteGroups = 5; constexpr double kDockTabH = 48;  // 2026-11-11: the Route menu's group tabs (20090-20094)  // 2026-11-11: the Lanes group's one-lane / two-lane choice (sets the lane count)
+constexpr int kDockRouteGroup = 20090, kDockRouteGroups = 3; constexpr double kDockTabH = 48;  // 3 clean tabs: Basics, Traffic, Tools
 constexpr int kDockTileTravel = 20050, kDockSolids = 20053, kDockJoin = 20055, kDockSharp = 20060, kDockRound = 20061, kDockPark = 20070;
 constexpr int kDockCityOn = 20080, kDockCityOff = 20081, kDockOrigOn = 20082, kDockOrigOff = 20083, kDockAllowAll = 20099, kDockType = 20100;
 // Cards RI-3, HV-4 (routeitems.inl, included after this file): the Problems level, its actions and the drive preview.
@@ -36,6 +36,7 @@ constexpr int kDockProbView = 22120, kDockProbFilter = 22130, kDockFixSafe = 221
 constexpr int kDockNodeMake = 22150, kDockNodeClear = 22151, kDockNodeRemove = 22152, kDockWireAddIn = 22160, kDockWireAddOut = 22161;
 constexpr int kDockProbShow = 22200, kDockProbFix = 22300, kDockWire = 22400;  // + problem row (< 100); + wire * 4 + op (< 64 wires)
 constexpr int kDockLookSpacing = 22500, kDockLookPace = 22510;  // Design-by-Look cinematic presets (trafficlook.h)
+constexpr int kDockSnapRoad = 22520, kDockSmoothRoute = 22521, kDockNewGround = 22522, kDockNewAir = 22523;
 constexpr int kDockProbTile = 23000;  // + tile: a warning tile's row opens that tile
 // In nodeview.inl (included after this file): the Nodes view and the landing wires, read and pressed from the bar.
 int F7WireButton(int wire, int op); int NodePickCount(); void NodePicksClear(); std::string NodeWireText(); bool NodeViewDelete(); bool MakeRouteFromPicks();
@@ -550,6 +551,73 @@ bool DockAction(int id, const routemap::Camera& c) {
     if (id == kDockSelOne) { if (g_dock.level == f7dock::Point) DockSelectOne(f7dock::Points, g_dock.points.primary, "select_one"); else if (g_dock.level == f7dock::Tile) DockSelectOne(f7dock::Tiles, g_dock.tiles.primary, "select_one"); return true; }
     if (id == kDockSelAllPoints || id == kDockSelAllTiles) { DockSelectAll(id == kDockSelAllPoints ? f7dock::Points : f7dock::Tiles, "button"); return true; }
     if (id == kDockCardPrev || id == kDockCardNext) { g_dock.cardFirst = std::max(0, g_dock.cardFirst + (id == kDockCardNext ? 8 : -8)); return true; }
+    if (id == kDockNewGround || id == kDockNewAir) { NewRouteTemplate(id == kDockNewAir); DockGo(f7dock::Route, "new_template"); return true; }
+    if (id == kDockSnapRoad) {
+        if (!r || r->ring || r->points.size() < 2) { Status("Select a route with at least 2 points to snap"); return true; }
+        if (!EnsureDraft()) return true;
+        auto t = g_ed.draft->Value();
+        const trafficground::Lookup surface = [](double x, double y, double zRef, double window, double& z) {
+            worldroad::Road road; if (!worldroad::At(x, y, zRef, window, road)) return false; z = road.z; return true; };
+        int unknown = 0;
+        const int snapped = trafficground::Solve(t.points, surface, unknown);
+        g_ed.draft->Edit(t);
+        Status(snapped > 0 ? "Snapped " + std::to_string(snapped) + " points to road (Ctrl+Z undoes; Save keeps it)" : "All points are already on the measured road surface");
+        DockTrace("snap_road", "button", snapped, unknown);
+        return true;
+    }
+    if (id == kDockSmoothRoute) {
+        if (!r || r->ring || r->points.size() < 3) { Status("Need at least 3 points to smooth and resample"); return true; }
+        if (!EnsureDraft()) return true;
+        auto t = g_ed.draft->Value();
+        // 1. Resample long segments (> 18 m) to ~12 m spacing and drop micro-duplicates (< 2 m).
+        decltype(t.points) resampled;
+        const int np = int(t.points.size());
+        const int segs = t.closed ? np : np - 1;
+        for (int i = 0; i < segs; ++i) {
+            const auto& a = t.points[std::size_t(i)];
+            const auto& b = t.points[std::size_t((i + 1) % np)];
+            const double len = std::hypot(b.x - a.x, b.y - a.y);
+            if (len < 2.0 && !resampled.empty()) continue;
+            const int steps = std::max(1, int(std::round(len / 12.0)));
+            for (int s = 0; s < steps; ++s) {
+                const double f = double(s) / double(steps);
+                resampled.push_back({ a.x + (b.x - a.x) * f, a.y + (b.y - a.y) * f, a.z + (b.z - a.z) * f });
+            }
+        }
+        if (!t.closed) resampled.push_back(t.points.back());
+        // 2. Soften sharp kinks (> 45 deg corner turn) with 1 pass of weighted neighbor averaging.
+        if (resampled.size() >= 3) {
+            auto smoothed = resampled;
+            const int m = int(resampled.size());
+            for (int i = 0; i < m; ++i) {
+                if (!t.closed && (i == 0 || i == m - 1)) continue;
+                const auto& prev = resampled[std::size_t((i + m - 1) % m)];
+                const auto& cur = resampled[std::size_t(i)];
+                const auto& next = resampled[std::size_t((i + 1) % m)];
+                const double ax = cur.x - prev.x, ay = cur.y - prev.y, bx = next.x - cur.x, by = next.y - cur.y;
+                const double la = std::hypot(ax, ay), lb = std::hypot(bx, by);
+                if (la > 0.5 && lb > 0.5) {
+                    const double cosA = (ax * bx + ay * by) / (la * lb);
+                    if (cosA < 0.707) { // > 45 deg kink
+                        smoothed[std::size_t(i)].x = 0.25 * prev.x + 0.5 * cur.x + 0.25 * next.x;
+                        smoothed[std::size_t(i)].y = 0.25 * prev.y + 0.5 * cur.y + 0.25 * next.y;
+                    }
+                }
+            }
+            resampled = std::move(smoothed);
+        }
+        if (t.travel == routepolicy::Travel::Drive) {
+            const trafficground::Lookup surface = [](double x, double y, double zRef, double window, double& z) {
+                worldroad::Road road; if (!worldroad::At(x, y, zRef, window, road)) return false; z = road.z; return true; };
+            int unknown = 0;
+            trafficground::Solve(resampled, surface, unknown);
+        }
+        t.points = std::move(resampled);
+        g_ed.draft->Edit(t);
+        Status("Smoothed and resampled route to " + std::to_string(t.points.size()) + " points (Ctrl+Z undoes; Save keeps it)");
+        DockTrace("smooth_route", "button", int(t.points.size()));
+        return true;
+    }
     if (id == kDockUpdateRoute) {
         if (!r || r->ring || DockTiles(*r) == 0) { Status("Select a route with tiles to update"); DockTrace("update_route", "no_tiles"); return true; }
         auto candidate = *r; const int added = tilebox::MaterializeMissing(candidate);
@@ -903,13 +971,10 @@ std::vector<std::pair<std::string, std::string>> DockHelp(int level, int group) 
 }
 void DockLayout(const trafficdata::Route* shown, const routemap::Camera& c) {
     (void)c;
-    // Toolbar: tools only (Select, Add, Move, Route, Place, Nodes, Undo, Redo), side by side. Place and Nodes: cards R2, R3.
-    std::vector<Button> tools; for (const auto& b : g_ui.buttons) if (b.style == 1 && (b.id == kSelect || b.id == kDrop || b.id == kDrag || b.id == kRouteTool || b.id == kF7NodeView || b.id == kUndo || b.id == kRedo)) tools.push_back(b);
+    // Toolbar: clean tools only (Select, Add, Move, Route, Undo, Redo). Places and Nodes removed (unused by runtime).
+    std::vector<Button> tools; for (const auto& b : g_ui.buttons) if (b.style == 1 && (b.id == kSelect || b.id == kDrop || b.id == kDrag || b.id == kRouteTool || b.id == kUndo || b.id == kRedo)) tools.push_back(b);
     g_ui.buttons.clear(); g_ui.boxes.clear(); g_ui.polygons.clear(); g_panelText.clear(); g_contextRects.clear(); g_contextPanel = false; g_ed.menu = 0; g_dock.visibleFields.clear();
     g_dock.shownValues.assign(FFieldCount, std::string());
-    { const auto route = std::find_if(tools.begin(), tools.end(), [](const Button& b) { return b.id == kRouteTool; });
-      if (route != tools.end()) { Button p = *route; p.id = kDockPlaceTool; p.text = "Place"; p.key.clear(); p.active = f7dock::PlaceLevel(g_dock.level); p.enabled = true; tools.insert(route + 1, p); }
-      std::stable_partition(tools.begin(), tools.end(), [](const Button& b) { return b.id != kUndo && b.id != kRedo; }); }  // Nodes before Undo / Redo
     { double x = g_ui.barX; for (auto b : tools) { if (b.id == kUndo) x += 8; b.x = x; b.w = 70; g_ui.buttons.push_back(b); x += 70; } g_ui.barW = std::max(70.0, x - g_ui.barX); }
     for (auto& a : g_f7AreaRect) a = {};
     const int level = g_dock.level; const auto* r = shown;
@@ -1025,16 +1090,10 @@ void DockLayout(const trafficdata::Route* shown, const routemap::Camera& c) {
         if (level == f7dock::Extras) crumb(f7dock::Extras, "Actions", true);
         if (level == f7dock::Hazards) crumb(f7dock::Hazards, "Hazard", true);
     }
-    // R5: Readme, Help, Script at the right of the header row (full dock width now that actions live in the bottom strip).
-    const double readmeX = d.x + d.w - 12 - 84;
-    DockButton(kDockReadme, readmeX, y0, 84, 26, "Readme", g_dock.readme, !DockReadme(level).empty(), 0);
-    const double helpX = readmeX - 8 - 70;
-    DockButton(kDockHelp, helpX, y0, 70, 26, "Help", g_dock.help, !DockHelp(level, g_dock.routeGroup).empty(), 0);
-    // Script mode (2026-11-22): a toggle for every route; lit while on.
-    const bool scriptOn = features::On(features::Id::ScriptMode);
-    const double scriptX = helpX - 8 - 120;
-    DockButton(kDockScript, scriptX, y0, 120, 26, scriptOn ? "Script mode: on" : "Script mode", scriptOn, true, 0);
-    const double headRight = scriptX - 8;
+    // Single merged Help toggle at the right of the header row (Readme and Script Mode removed).
+    const double helpX = d.x + d.w - 12 - 74;
+    DockButton(kDockHelp, helpX, y0, 74, 26, "Help", g_dock.help, true, 0);
+    const double headRight = helpX - 8;
     if (nSel > 1) { const std::string what = std::to_string(nSel) + (level == f7dock::Point ? " points" : " tiles") + " selected: edits apply to all"; DockText(what, x + 12, y0 + 5, TextWidth(what) + 4, kAmber); x += TextWidth(what) + 24; DockButton(kDockSelOne, x, y0, 104, 26, "Select one", false, true, 0); x += 112; }
     else if (level == f7dock::Point || level == f7dock::Tile) { DockButton(level == f7dock::Point ? kDockSelAllPoints : kDockSelAllTiles, x + 8, y0, 104, 26, level == f7dock::Point ? "All points" : "All tiles", false, true, 0); x += 120; }
     if (level == f7dock::Problems && r) {  // R6: the view, the filters with their counts, and Fix all safe, in the header row
@@ -1067,13 +1126,11 @@ void DockLayout(const trafficdata::Route* shown, const routemap::Camera& c) {
             cmdRight(kCancel, "Cancel", 86, true);
         } else {
             cmdLeft(kDockTest, "Test (T)", 96, r != nullptr);
-            cmdLeft(kDockUpdateRoute, "Update Route", 132, r && !r->ring && tiles > 0);
+            cmdLeft(kDockSnapRoad, "Snap to Road", 132, r && !r->ring && n >= 2);
             if (level == f7dock::Point) cmdRight(kDeletePoint, nSel > 1 ? "Delete " + std::to_string(nSel) + " pts" : "Delete point", 136, true, false, 7);
             else if (level == f7dock::Route && r) { const bool armed = GetTickCount64() - g_ed.confirmDeleteAt < 3000; cmdRight(kDeleteRoute, armed ? "Click confirm" : "Delete route", 136, true, armed, 7); }
-            cmdRight(kPermanentDelete, "Perm Delete", 118, r && g_ed.permanentFiles.count(r->name), false, 7);
-            cmdRight(kPermanentSave, "Perm Save", 108, r != nullptr);
             cmdRight(kSave, "Save", 92, true, g_ed.draft.has_value());
-            cmdRight(kCancel, "Cancel", 84, g_ed.draft.has_value());
+            { const bool cancelArmed = g_ed.draft && GetTickCount64() - g_ed.confirmCancelAt < 3000; cmdRight(kCancel, cancelArmed ? "Click confirm" : "Cancel", cancelArmed ? 124 : 84, g_ed.draft.has_value(), cancelArmed, cancelArmed ? 7 : 0); }
         }
     }
     // Left Domain Rail (Constellation Dock v2): 1-click switching between Route, Tile, Point, Hazards, Places, Problems.
@@ -1089,10 +1146,10 @@ void DockLayout(const trafficdata::Route* shown, const routemap::Camera& c) {
             ry += 28;
         };
         railBtn(f7dock::Route, "Route", true);
-        railBtn(f7dock::Tile, "Tile / Box", !r->ring && tiles > 0);
+        railBtn(f7dock::Tile, "Tile", !r->ring && tiles > 0);
         railBtn(f7dock::Point, "Point", !r->ring && n > 0);
-        railBtn(f7dock::Hazards, "Hazards", !r->ring);
-        railBtn(f7dock::Places, "Places", true);
+        if (!r->ring && (!r->hazards.boxes.empty() || level == f7dock::Hazards))
+            railBtn(f7dock::Hazards, "Hazards", true);
         const int probCnt = int(problems.size());
         railBtn(f7dock::Problems, probCnt > 0 ? "Health (" + std::to_string(probCnt) + ")" : "Health", true, probCnt > 0 && level != f7dock::Problems ? 6 : 5);
     }
@@ -1112,10 +1169,10 @@ void DockLayout(const trafficdata::Route* shown, const routemap::Camera& c) {
         if (tiles > 0) picker(f7dock::Tile, "Tile", tiles, level == f7dock::Tile ? g_dock.tiles.primary : -1);
         top += 32;
     }
-    // Columns.
-    const double left = level == f7dock::Tile ? kCubeW + 10 : 0;
+    // Columns (no 3D cube in Tile panel; 2 wide clean columns).
+    const double left = 0;
     int cols = 2;
-    switch (level) { case f7dock::Routes: case f7dock::Types: cols = 4; break; case f7dock::Route: cols = 2; break; case f7dock::Tile: case f7dock::Point: case f7dock::Places: case f7dock::Landing: case f7dock::Access: case f7dock::Junction: case f7dock::Extras: case f7dock::TrafficLevels: case f7dock::Hazards: cols = 3; break; default: cols = 2; break; }
+    switch (level) { case f7dock::Routes: case f7dock::Types: cols = 4; break; case f7dock::Route: case f7dock::Tile: cols = 2; break; case f7dock::Point: case f7dock::Places: case f7dock::Landing: case f7dock::Access: case f7dock::Junction: case f7dock::Extras: case f7dock::TrafficLevels: case f7dock::Hazards: cols = 3; break; default: cols = 2; break; }
     if (level == f7dock::Point && (!r || r->ring)) cols = 2;
     const double gap = 10, cw = (area - left - gap * (cols - 1)) / cols; auto cx = [&](int i) { return bodyX + left + i * (cw + gap); };
     // Labels take about a third of the column, between 92 and 132 px (10 to 14 letters), so a label never squeezes its values.
@@ -1163,11 +1220,10 @@ void DockLayout(const trafficdata::Route* shown, const routemap::Camera& c) {
             else { const auto& o = g_ed.others[std::size_t(i - int(g_ed.file.routes.size()))]; name = o.name; active = g_ed.other == i - int(g_ed.file.routes.size()); sum = "Original: " + o.file; }
             DockButton(kRowBase + i, px, py, cw, cardH, f7layers::Fit(name, cw - 44, f7layers::kLetterPx), active, true, 8, 1, f7layers::Fit(sum, cw - 44, f7layers::kLetterPx), swatch);
         }
-        double px, py; place(k, px, py); DockButton(kNew, px, py, cw, cardH, "+ New route", false, !g_ed.draft, 8, 1, "Draw a new route. N"); ++k;
+        double px, py; place(k, px, py); DockButton(kDockNewGround, px, py, cw, cardH, "+ New Ground Road", false, !g_ed.draft, 8, 1, "Drive, 15 m/s, auto-snap", 0x34D399); ++k;
+        place(k, px, py); DockButton(kDockNewAir, px, py, cw, cardH, "+ New Air Loop", false, !g_ed.draft, 8, 1, "Hover, 25 m/s, sky loop", 0xC084FC); ++k;
         place(k, px, py); { const auto& city = g_ed.file.city; std::snprintf(v, sizeof v, "%d%%, up to %d", city.density, city.limit); DockButton(kDockLevelBase + f7dock::City, px, py, cw, cardH, "City traffic", false, true, 8, 1, city.on ? v : "Off"); } ++k;
         place(k, px, py); DockButton(kStartSwap, px, py, cw, cardH, "Prepare traffic", false, !g_ed.draft, 8, 0, "Apply traffic settings. X"); ++k;
-        place(k, px, py); { std::snprintf(v, sizeof v, "%d landings, %d zones, %d junctions", int(g_ed.file.landings.size()), int(g_ed.file.zones.size()), int(g_ed.file.links.size()));
-            DockButton(DockLevelId(f7dock::Places), px, py, cw, cardH, "Places", false, true, 8, 1, f7layers::Fit(v, cw - 44, f7layers::kLetterPx)); } ++k;  // R3
         if (list > per) { DockButton(kDockCardPrev, d.x + 12, d.y + d.h - 30, 90, 24, "Previous", false, g_dock.cardFirst > 0, 0); DockButton(kDockCardNext, d.x + 108, d.y + d.h - 30, 90, 24, "More", false, g_dock.cardFirst + per < list, 0);
             std::snprintf(v, sizeof v, "Routes %d-%d of %d", g_dock.cardFirst + 1, std::min(list, g_dock.cardFirst + per), list); DockText(v, d.x + 210, d.y + d.h - 26, 200, kDim); }
     }
@@ -1375,14 +1431,12 @@ void DockLayout(const trafficdata::Route* shown, const routemap::Camera& c) {
         int out = 0; for (const auto& t : types) if (TypeIn(r->exclude, t)) ++out;
         const int problemCount = int(problems.size());
         g_dock.routeGroup = std::clamp(g_dock.routeGroup, 0, kDockRouteGroups - 1);
-        { const char* names[kDockRouteGroups]{ "Driving", "Road", "Lanes", "Traffic", "Extras" };
+        { const char* names[kDockRouteGroups]{ "Basics", "Traffic", "Tools" };
           std::string sums[kDockRouteGroups];
-          sums[0] = fmt("%.0f m/s, ", r->speed) + routepolicy::Name(r->travel) + (r->ring ? ", ring" : r->closed ? ", loop" : ", open");
-          sums[1] = fmt("%.1f m wide", DockRoadWidth(*r)) + (none ? ", no fit" : tight ? ", small only" : "");
-          sums[2] = lanes == 1 ? std::string("1 lane, one way") : std::to_string(lanes) + " lanes";
-          sums[3] = std::string(routeschedule::LevelName(r->schedule.trafficLevel)) + (problemCount ? ", " + std::to_string(problemCount) + (problemCount == 1 ? " problem" : " problems") : std::string());
-          sums[4] = "Size, colour, actions";
-          const double tw = (area - 4 * 6) / kDockRouteGroups;
+          sums[0] = fmt("%.0f m/s, ", r->speed) + routepolicy::Name(r->travel) + ", " + fmt("%.1f m, ", DockRoadWidth(*r)) + std::to_string(lanes) + (lanes == 1 ? " lane" : " lanes");
+          sums[1] = std::string(routeschedule::LevelName(r->schedule.trafficLevel)) + (problemCount ? ", " + std::to_string(problemCount) + (problemCount == 1 ? " issue" : " issues") : std::string());
+          sums[2] = "Snap, smooth, copy, mirror";
+          const double tw = (area - (kDockRouteGroups - 1) * 6) / kDockRouteGroups;
           for (int k = 0; k < kDockRouteGroups; ++k) {
               const double tx = bodyX + k * (tw + 6);
               DockButton(kDockRouteGroup + k, tx, top, tw, kDockTabH, f7layers::Fit(names[k], tw - 24, f7layers::kLetterPx), k == g_dock.routeGroup, true, 8, 0, f7layers::Fit(sums[k], tw - 24, f7layers::kLetterPx));
@@ -1400,90 +1454,59 @@ void DockLayout(const trafficdata::Route* shown, const routemap::Camera& c) {
             left([&](double x0, double vx, double vw, double& y) {
                 act(x0, vx, vw, y, "Name", routeName, kRename, "Edit", 0);
                 step(x0, vx, vw, y, "Want speed", FSpeed, fmt("%.0f m/s", r->speed));
-                pick(x0, vx, vw, y, "Pace", { { kDockLookPace + 0, "Stroll", paceNow == 0 }, { kDockLookPace + 1, "City", paceNow == 1 }, { kDockLookPace + 2, "Express", paceNow == 2 } }); });
+                pick(x0, vx, vw, y, "Travel", { { kDockTravel + 0, "Both", r->travel == routepolicy::Travel::Both }, { kDockTravel + 1, "Drive", r->travel == routepolicy::Travel::Drive }, { kDockTravel + 2, "Hover", r->travel == routepolicy::Travel::Hover } }); });
             right([&](double x0, double vx, double vw, double& y) {
-                pick(x0, vx, vw, y, "Travel", { { kDockTravel + 0, "Both", r->travel == routepolicy::Travel::Both }, { kDockTravel + 1, "Drive", r->travel == routepolicy::Travel::Drive }, { kDockTravel + 2, "Hover", r->travel == routepolicy::Travel::Hover } });
+                step(x0, vx, vw, y, "Width", FRoadWidth, fmt("%.1f m", DockRoadWidth(*r)), !r->ring);
+                pick(x0, vx, vw, y, "Ways", { { kDockOneWay, "One way", lanes == 1 }, { kDockTwoWay, "Two way", lanes == 2 } });
                 if (!r->ring) pick(x0, vx, vw, y, "Path", { { kLoopOn, "Loop", r->closed }, { kLoopOff, "Open", !r->closed, 0 } });
-                if (!r->ring && !r->closed) pick(x0, vx, vw, y, "Line end", { { kDockEnd + 0, "Pass", r->end.end == routeend::Pass }, { kDockEnd + 1, "Stop", r->end.end == routeend::Stop }, { kDockEnd + 2, "Arrive", r->end.end == routeend::Arrive, 1 } });
-                if (r->ring) note(x0, y, "A ring is always a loop."); });
+                else note(x0, y, "A ring is always a loop."); });
         }
         else if (group == 1) {
-            left([&](double x0, double vx, double vw, double& y) {
-                step(x0, vx, vw, y, "Width", FRoadWidth, fmt("%.1f m", DockRoadWidth(*r)), !r->ring); step(x0, vx, vw, y, "Divider", FMedian, fmt("%.1f m", r->road.median), !r->ring && lanes > 1);
-                step(x0, vx, vw, y, "Left edge", FEdgeLeft, fmt("%.1f m", r->road.edgeLeft), !r->ring); step(x0, vx, vw, y, "Right edge", FEdgeRight, fmt("%.1f m", r->road.edgeRight), !r->ring); });
-            right([&](double x0, double vx, double vw, double& y) {
-                std::snprintf(v, sizeof v, "%.1f m, %s", laneW, none ? "no vehicle fits" : tight ? "small vehicles only" : "all vehicles fit"); info(x0, vx, vw, y, "Each lane", v, none ? kClearanceRed : tight ? kAmber : 0xDFE7EE);
-                act(x0, vx, vw, y, "Hazard", std::to_string(r->hazards.boxes.size()) + " placed, no-go volumes", kHazardTool, "Open", 1, !r->ring);  // 2026-11-21: under Road, where the user looks for it (was Extras)
-                if (none || tight) note(x0, y, none ? "Widen the road or use fewer lanes." : "Widen the road for large vehicles.", none ? kClearanceRed : kAmber); });
-        }
-        else if (group == 2) {
-            left([&](double x0, double vx, double vw, double& y) {
-                pick(x0, vx, vw, y, "Ways", { { kDockOneWay, "One way", lanes == 1 }, { kDockTwoWay, "Two way", lanes == 2 } });  // one lane is a button, not a hunt
-                step(x0, vx, vw, y, "Lanes", FLanes, std::to_string(lanes), true); });
-            right([&](double x0, double vx, double vw, double& y) {
-                step(x0, vx, vw, y, "Lane", FLane, std::to_string(g_roadLane + 1), lanes > 1);
-                const bool along = roadplan::Direction(r->road, g_roadLane, lanes) > 0; pick(x0, vx, vw, y, "Runs", { { kDockAlong, "Along", along }, { kDockAgainst, "Against", !along } }); });
-        }
-        else if (group == 3) {
             left([&](double x0, double vx, double vw, double& y) {
                 pick(x0, vx, vw, y, "Spacing", { { kDockLookSpacing + 0, "Sparse", spacingNow == 0 }, { kDockLookSpacing + 1, "Calm", spacingNow == 1 }, { kDockLookSpacing + 2, "Lively", spacingNow == 2 }, { kDockLookSpacing + 3, "Busy", spacingNow == 3 } });
                 act(x0, vx, vw, y, "Fine bands", routeschedule::LevelName(r->schedule.trafficLevel), DockLevelId(f7dock::TrafficLevels), "Edit", 1);
                 act(x0, vx, vw, y, "Types", r->exclude.empty() ? "All" : std::to_string(out) + " out", kDockLevelBase + f7dock::Types, "Open", 1); });
-            right([&](double x0, double vx, double vw, double& y) { (void)vx; (void)vw;
-                note(x0, y, trafficlook::FormatLookLine(roadLook), kTeal);
-                if (!r->end.endUnsupported.empty()) note(x0, y, "Stored line end unreadable: kept", kAmber);
-                int warn = 0, done = 0, all = 0; const auto& tline = EditorLine(*r);  // FPS-1: the line once, not twice per tile a frame
-                for (int t = 0; t < DockTiles(*r); ++t) { if (DockOldShape(*r, t)) continue; ++all; if (DockCheckOf(*r, tline, t)) ++done; if (DockWarns(*r, tline, t)) ++warn; }
-                if (warn) note(x0, y, std::to_string(warn) + " tile" + (warn == 1 ? "" : "s") + " warn: red on the map", kClearanceRed);
-                else if (done < all) note(x0, y, "Checking tiles " + std::to_string(done) + " / " + std::to_string(all));
-                else note(x0, y, "Tiles clear.", kEmerald);
-                if (defaults) note(x0, y, std::to_string(defaults) + " tile" + (defaults == 1 ? " uses" : "s use") + " default box: Update Route writes them"); });
+            right([&](double x0, double vx, double vw, double& y) {
+                step(x0, vx, vw, y, "Left edge", FEdgeLeft, fmt("%.1f m", r->road.edgeLeft), !r->ring);
+                step(x0, vx, vw, y, "Right edge", FEdgeRight, fmt("%.1f m", r->road.edgeRight), !r->ring);
+                note(x0, y, trafficlook::FormatLookLine(roadLook), kTeal); });
         }
         else {
-            left([&](double x0, double vx, double vw, double& y) {  // R4
-                // Role hidden 2026-11-11 (user: "also for now remove route role"). The stored role, its file field and the kRoleNext
-                // action are kept unchanged, so saved routes load, save and drive exactly as before; only the control is gone.
-                { static std::string told; if (told != r->name) { told = r->name; logger::Write("OBS system=f7.dock event=role_hidden route=%s stored_role=%s reason=user_removed_control_20261111", r->name.c_str(), r->role.empty() ? "civilian" : r->role.c_str()); } }
+            left([&](double x0, double vx, double vw, double& y) {
+                pick(x0, vx, vw, y, "Road tools", { { kDockSnapRoad, "Snap all", false, 0, !r->ring && n >= 2 }, { kDockSmoothRoute, "Smooth", false, 0, !r->ring && n >= 3 } });
                 old(x0, vx, vw, y, "Size", kSizeDown, "10% a step", kSizeUp, !r->ring);
                 act(x0, vx, vw, y, "Colour", "", kColor, "Next", 0);
                 g_ui.boxes.push_back({ vx + 8, y - kRow + 6, 40, 14, RouteColor(*r, ShownIndex()), 1 }); });
-            right([&](double x0, double vx, double vw, double& y) { act(x0, vx, vw, y, "Actions", "Copy, mirror, reverse", DockLevelId(f7dock::Extras), "Open", 1); });
+            right([&](double x0, double vx, double vw, double& y) {
+                pick(x0, vx, vw, y, "Shape", { { kCopy, "Copy", false, 0, !g_ed.draft }, { kMirror, "Mirror", false, 0, !r->ring }, { kReverse, "Reverse", false, 0, !r->ring && n >= 2 } });
+                pick(x0, vx, vw, y, "More", { { kJoin, "Merge", false, 0, !r->ring }, { kHazardTool, "Hazards", false, 1, !r->ring } });
+                pick(x0, vx, vw, y, "Pace", { { kDockLookPace + 0, "Stroll", paceNow == 0 }, { kDockLookPace + 1, "City", paceNow == 1 }, { kDockLookPace + 2, "Express", paceNow == 2 } }); });
         }
-        // LEDGER LINE: the plan's own account of the first planned car on this route (planview.h), read-only, under any group.
         if (!ledger.empty()) DockText(ledger, bodyX, contentBottom - 20, area, kDim);
-        { static int toldGroup = -1; if (toldGroup != group) { toldGroup = group; logger::Write("OBS system=f7.dock event=route_group group=%d column_w=%.0f label_w=%.0f reason=open_group_only_two_columns", group, cw, labelW); } }
     }
     else if (level == f7dock::Tile) {
         const int t = g_dock.tiles.primary; const int lanes = DockLanes(*r); g_roadDivider = std::clamp(g_roadDivider, 0, std::max(0, lanes - 2));
-        g_ui.boxes.push_back({ bodyX, top, kCubeW, contentBottom - top - 6, kWellBg, .55, kDockBorder, .7 });
-        DockCube(*r, { bodyX, top, kCubeW, contentBottom - top - 6 });
-        {  // the tile's warning under the cube: why, never a refusal
-            int warn = 0; const auto& tline = EditorLine(*r); for (int k : g_dock.tiles.items) if (DockWarns(*r, tline, k)) ++warn;  // FPS-1: the line once
-            const auto* chk = DockCheckOf(*r, tline, t); std::string text = DockWarning(*r, tline, t); unsigned color = kDim;
-            if (!text.empty()) { color = kClearanceRed; } else if (chk) text = chk->solid ? "Solids inside, allowed" : "Box clear, floor on a surface"; else if (!DockOldShape(*r, t)) text = "Checking this tile...";
-            if (g_dock.tiles.Many() && warn) { text = std::to_string(warn) + " of " + std::to_string(g_dock.tiles.Count()) + " tiles warn. " + text; color = kClearanceRed; }
-            if (!text.empty()) DockText(text, bodyX + 2, contentBottom - 20, kCubeW + 10 + (area - kCubeW) / 3, color);
-        }
-        const auto box = DockBox(*r, t); const auto tl = roadplan::DividerAt(r->road, std::size_t(g_roadDivider), std::size_t(t));
+        const auto tl = roadplan::DividerAt(r->road, std::size_t(g_roadDivider), std::size_t(t));
         auto mix = [&](int f, const std::string& s) { return DockMixed(f, *r) ? std::string("mixed") : s; };
         auto all = [&](auto fn) { return std::all_of(g_dock.tiles.items.begin(), g_dock.tiles.items.end(), fn); };
         double length = 0; for (int k : g_dock.tiles.items) { const auto& a = r->points[std::size_t(k)]; const auto& b = r->points[std::size_t((k + 1) % n)]; length += std::hypot(a.x - b.x, a.y - b.y, a.z - b.z); }
-        column(0, "Box", [&](double x0, double vx, double vw, double& y) {
-            step(x0, vx, vw, y, "Width", FTileWidth, mix(FTileWidth, fmt("%.1f m", DockValue(FTileWidth, *r, t)))); step(x0, vx, vw, y, "Height", FTileHeight, mix(FTileHeight, fmt("%.1f m", DockValue(FTileHeight, *r, t))));
+        column(0, "Tile", [&](double x0, double vx, double vw, double& y) {
+            step(x0, vx, vw, y, "Width", FTileWidth, mix(FTileWidth, fmt("%.1f m", DockValue(FTileWidth, *r, t))));
             info(x0, vx, vw, y, "Length", fmt(g_dock.tiles.Many() ? "%.0f m in all" : "%.0f m", length));
             auto sec = [&](routepolicy::Travel want) { return all([&](int k) { return k < int(r->sections.size()) && r->sections[std::size_t(k)].travel == want; }); };
             pick(x0, vx, vw, y, "Travel", { { kDockTileTravel + 0, "Both", sec(routepolicy::Travel::Both) }, { kDockTileTravel + 1, "Drive", sec(routepolicy::Travel::Drive) }, { kDockTileTravel + 2, "Hover", sec(routepolicy::Travel::Hover) } });
-            pick(x0, vx, vw, y, "Solids", { { kDockSolids, "Block", all([&](int k) { return DockBox(*r, k).solids == 0; }) }, { kDockSolids + 1, "Allow", all([&](int k) { return DockBox(*r, k).solids == 1; }) } }); });
-        column(1, "Orientation", [&](double x0, double vx, double vw, double& y) {
-            step(x0, vx, vw, y, "Yaw", FYaw, mix(FYaw, fmt("%.0f deg", box.yaw))); step(x0, vx, vw, y, "Pitch", FPitch, mix(FPitch, fmt("%.0f deg", box.pitch))); step(x0, vx, vw, y, "Roll", FRoll, mix(FRoll, fmt("%.0f deg", box.roll)));
-            step(x0, vx, vw, y, "Want speed", FTileSpeed, mix(FTileSpeed, fmt("%.0f m/s", DockValue(FTileSpeed, *r, t)))); note(x0, y, "0 = line. Shift+drag rotates"); });
-        column(2, "Divider", [&](double x0, double vx, double vw, double& y) {
-            if (lanes > 2) step(x0, vx, vw, y, "Divider", FDivider, std::to_string(g_roadDivider + 1));
+            step(x0, vx, vw, y, "Want speed", FTileSpeed, mix(FTileSpeed, fmt("%.0f m/s", DockValue(FTileSpeed, *r, t)))); });
+        column(1, "Edges & Divider", [&](double x0, double vx, double vw, double& y) {
+            if (!r->ring) { step(x0, vx, vw, y, "Left edge", FEdgeLeft, fmt("%.1f m", r->road.edgeLeft)); step(x0, vx, vw, y, "Right edge", FEdgeRight, fmt("%.1f m", r->road.edgeRight)); }
             if (lanes > 1) { step(x0, vx, vw, y, "Side", FSide, mix(FSide, fmt("%.0f %%", tl.side * 100))); step(x0, vx, vw, y, "Swing", FSwing, mix(FSwing, fmt("%.0f %%", tl.swing * 100))); }
-            else note(x0, y, "One lane: no divider");
-            if (lanes <= 2 && !r->ring) { step(x0, vx, vw, y, "Left edge", FEdgeLeft, fmt("%.1f m", r->road.edgeLeft)); step(x0, vx, vw, y, "Right edge", FEdgeRight, fmt("%.1f m", r->road.edgeRight)); }  // edge no-go bands, amber on the map; 0 = none
             auto join = [&](int k) { return roadplan::DividerAt(r->road, std::size_t(g_roadDivider), std::size_t(k)).connector == 1; };
             pick(x0, vx, vw, y, "Join", { { kDockJoin, "Bend", all(join) }, { kDockJoin + 1, "Sharp", all([&](int k) { return !join(k); }) } }); });
+        {
+            const auto& tline = EditorLine(*r);
+            const auto* chk = DockCheckOf(*r, tline, t); std::string text = DockWarning(*r, tline, t); unsigned color = kDim;
+            if (!text.empty()) color = kClearanceRed; else if (chk) text = chk->solid ? "Solids inside" : "Floor on road surface";
+            if (!text.empty()) DockText(text, bodyX + 2, contentBottom - 20, area, color);
+        }
     }
     else if (level == f7dock::Point) {
         const int i = g_dock.points.primary; const auto& p = r->points[std::size_t(i)];

@@ -26,6 +26,7 @@
 #include <filesystem>
 #include <fstream>
 #include <mutex>
+#include <shared_mutex>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -45,7 +46,7 @@ constexpr std::uint64_t kMask = 0x22806;      // the editor's ray layers (F7 til
 // Collision layers that stay where they are: navmap.cpp kPersistentLayers. A parked car is not a solid of the road.
 constexpr std::uint64_t kStaticLayers = (1ull << 1) | (1ull << 2) | (1ull << 9) | (1ull << 10) | (1ull << 13) | (1ull << 17) | (1ull << 35);
 struct Job { float x, y, z; int lane; bool lineStart; bool scan = false; float fx = 0, fy = 0, dz = 0, h = 0; int run = 0, row = 0, bin = 0, side = 0; };
-std::mutex g_lock;
+std::shared_mutex g_lock;
 Store g_store;
 SweepStore g_sweep;
 std::vector<ClearCell> g_noWay;  // the rows with no room: few, so the F7 warning never walks the whole map
@@ -134,7 +135,7 @@ void Work() {
     while (g_next < g_jobs.size()) {
         const Job j = g_jobs[g_next++];
         double floorZ = j.z;
-        if (j.scan) { std::lock_guard<std::mutex> lk(g_lock); double fz = 0; if (g_store.At(j.x, j.y, j.z, 1.5, fz)) floorZ = fz; }
+        if (j.scan) { std::shared_lock lk(g_lock); double fz = 0; if (g_store.At(j.x, j.y, j.z, 1.5, fz)) floorZ = fz; }
         const float sz = float(floorZ + j.h);
         const float from[3] = { j.x, j.y, j.scan ? sz : j.z + float(kAbove) };
         const float reach = float(j.side ? kScanHalf : kScanStep);
@@ -155,7 +156,7 @@ void Work() {
                         const bool haveBefore = down(h.x - j.fx * p, h.y - j.fy * p, h.z + 1.5f, h.z - 3.0f, before), haveAfter = down(h.x + j.fx * p, h.y + j.fy * p, h.z + 2.6f, h.z - 1.5f, after);
                         if (IsLip(haveBefore, before, haveAfter, after)) ++g_pass.lips;
                         else { ++g_pass.faces;
-                        std::lock_guard<std::mutex> lk(g_lock); g_sweep.Write().solids.Note(h.x, h.y, floorZ, h.z, g_stamp);
+                        std::unique_lock lk(g_lock); g_sweep.Write().solids.Note(h.x, h.y, floorZ, h.z, g_stamp);
                         if (j.run < int(g_runs.size()) && j.row < int(g_runs[std::size_t(j.run)].size())) { auto& run = g_runs[std::size_t(j.run)];
                             if (j.side) { const int from = int(std::lround(h.distance)); for (int o = from; o <= kScanHalf; ++o) run[std::size_t(j.row)].blocked[kScanHalf + j.side * o] = true; }  // the wall, and whatever is behind it
                             else { run[std::size_t(j.row)].blocked[j.bin] = true; if (h.distance > 1 && j.row + 1 < int(run.size())) run[std::size_t(j.row + 1)].blocked[j.bin] = true; } } } }
@@ -169,7 +170,7 @@ void Work() {
             const bool up = !h.normalOk || h.nz > .5;  // a floor: up-facing only (MB-1: sign proven by plan.normals, falling rays 3881 up / 3 down)
             const bool staticLayer = h.layer < 64 && ((kStaticLayers >> h.layer) & 1ull) != 0;
             if (up) {
-                { std::lock_guard<std::mutex> lk(g_lock); g_store.Note(h.x, h.y, h.z, h.normalOk ? std::fabs(h.nz) : -1.0, g_stamp); }
+                { std::unique_lock lk(g_lock); g_store.Note(h.x, h.y, h.z, h.normalOk ? std::fabs(h.nz) : -1.0, g_stamp); }
                 if (staticLayer) worldroad::Record(h.x, h.y, h.z, h.normalOk ? std::fabs(h.nz) : -1.0);
             }
             if (j.lane >= 0) { if (j.lineStart) g_pass.haveLast = false; if (g_pass.haveLast) CountEdge(g_pass.edges, g_pass.lastZ, h.z, .35); g_pass.lastZ = h.z; g_pass.haveLast = true; }
@@ -186,7 +187,7 @@ void Work() {
     }
     else if (g_next >= g_jobs.size()) {
         std::size_t cells = 0; int rows = 0, withSolids = 0, noWay = 0, told = 0, solids = 0;
-        { std::lock_guard<std::mutex> lk(g_lock); cells = g_store.cells.size();
+        { std::unique_lock lk(g_lock); cells = g_store.cells.size();
             auto& sweep = g_sweep.Write();
             sweep.solids.Prune(g_cx, g_cy, kRadius, g_stamp);
             solids = sweep.solids.count;
@@ -211,7 +212,7 @@ unsigned long long Frame() { return g_frame.load(std::memory_order_relaxed); }
 bool OnMainThread() { const auto id = g_mainThread.load(std::memory_order_relaxed); return id && id == GetCurrentThreadId(); }
 void NoteFloor(double x, double y, double z, double nz) {
     worldroad::Record(x, y, z, nz);
-    std::lock_guard<std::mutex> lk(g_lock); g_store.Note(x, y, z, nz, g_stamp);
+    std::unique_lock lk(g_lock); g_store.Note(x, y, z, nz, g_stamp);
 }
 
 // Ground routes are laid on the surface and written back (trafficground.h): after the road shapes of this place are read,
@@ -249,7 +250,7 @@ void Tick(bool loading) {
     double px = 0, py = 0; if (!PlayerAt(px, py)) return;
     SnapGroundRoutes(w);
     const bool newWorld = g_world != w;
-    if (newWorld) { std::lock_guard<std::mutex> lk(g_lock); g_store.Clear(); g_sweep.Clear(); g_noWay.clear(); g_world = w; }
+    if (newWorld) { std::unique_lock lk(g_lock); g_store.Clear(); g_sweep.Clear(); g_noWay.clear(); g_world = w; }
     const bool retry = g_retryAt && GetTickCount64() >= g_retryAt;
     if (g_next >= g_jobs.size() && (retry || newWorld || g_wasLoading || (!g_retryAt && std::hypot(px - g_cx, py - g_cy) > kMoveAgain))) {
         g_wasLoading = false; g_retryAt = 0; g_cx = px; g_cy = py; Plan(g_world, px, py);
@@ -266,18 +267,18 @@ void Tick(bool loading) {
 }
 
 std::shared_ptr<const SweepView> ReadSweep() {
-    std::lock_guard lk(g_lock);
+    std::shared_lock lk(g_lock);
     return g_sweep.Read();
 }
 int ForgetSolid(double x, double y) {
-    std::lock_guard lk(g_lock);
+    std::unique_lock lk(g_lock);
     bool found = false;
     g_sweep.View().solids.Near(x, y, 1.0, [&](const Solid&) { found = true; });
     return found ? g_sweep.Write().solids.Forget(x, y) : 0;
 }
 bool KnownSolid(const SweepView& view, double x, double y, double z) { return view.solids.Known(x, y, z); }
 bool KnownSolid(double x, double y, double z) {
-    std::lock_guard lk(g_lock);
+    std::shared_lock lk(g_lock);
     return KnownSolid(g_sweep.View(), x, y, z);
 }
 int SolidsNear(const SweepView& view, double x, double y, double z, double radius, SweptSolid* out, int max) {
@@ -286,7 +287,7 @@ int SolidsNear(const SweepView& view, double x, double y, double z, double radiu
     return n;
 }
 int SolidsNear(double x, double y, double z, double radius, SweptSolid* out, int max) {
-    std::lock_guard lk(g_lock);
+    std::shared_lock lk(g_lock);
     return SolidsNear(g_sweep.View(), x, y, z, radius, out, max);
 }
 bool RowAt(const SweepView& view, double x, double y, double z, double& ux, double& uy, unsigned& blocked) {
@@ -294,34 +295,34 @@ bool RowAt(const SweepView& view, double x, double y, double z, double& ux, doub
     ux = c->ux; uy = c->uy; blocked = c->blocked; return true;
 }
 bool RowAt(double x, double y, double z, double& ux, double& uy, unsigned& blocked) {
-    std::lock_guard lk(g_lock);
+    std::shared_lock lk(g_lock);
     return RowAt(g_sweep.View(), x, y, z, ux, uy, blocked);
 }
 bool NoClearNear(double x, double y, double radius) {
-    std::lock_guard<std::mutex> lk(g_lock);
+    std::shared_lock lk(g_lock);
     for (const auto& c : g_noWay) if (std::hypot(c.x - x, c.y - y) <= radius) return true;
     return false;
 }
 
 bool FloorAt(double x, double y, double zRef, double window, double& z) {
-    std::lock_guard<std::mutex> lk(g_lock);
+    std::shared_lock lk(g_lock);
     return g_store.At(x, y, zRef, window, z);
 }
 namespace { struct ReachOf { Reach reach; double at = -1e9, x = 0, y = 0; int levels = 0; std::uint32_t stamp = 0; }; std::unordered_map<int, ReachOf> g_reach; }
 int UpdateReach(int slot, double x, double y, double z, double now, double& ms) {
-    ms = 0; std::lock_guard<std::mutex> lk(g_lock); auto& r = g_reach[slot];
+    ms = 0; std::unique_lock lk(g_lock); auto& r = g_reach[slot];
     if (now - r.at < planbranch::rules::mapReachEvery && now >= r.at && std::hypot(x - r.x, y - r.y) < 5.0 && r.stamp == g_stamp) return r.levels;
     LARGE_INTEGER a{}, b{}; QueryPerformanceCounter(&a);
     r.levels = g_store.Flood(x, y, z, planbranch::rules::mapReach, planbranch::rules::mapMaxCells, r.reach); r.at = now; r.x = x; r.y = y; r.stamp = g_stamp;
     QueryPerformanceCounter(&b); ms = Ms(a, b); return r.levels;
 }
 bool FloorReachAt(int slot, double x, double y, double zRef, double window, double& z) {
-    std::lock_guard<std::mutex> lk(g_lock); const auto it = g_reach.find(slot); if (it == g_reach.end() || it->second.reach.empty()) return false;
+    std::shared_lock lk(g_lock); const auto it = g_reach.find(slot); if (it == g_reach.end() || it->second.reach.empty()) return false;
     return g_store.At(x, y, zRef, window, z, &it->second.reach);
 }
 void CheckRadarPoints(int slot, const planworld::Shape* shapes, int count, double step, double carHeight,
                       bool* below, double* floorZ) {
-    std::lock_guard<std::mutex> lk(g_lock);
+    std::shared_lock lk(g_lock);
     const auto it = g_reach.find(slot);
     if (it == g_reach.end()) return;
     for (int i = 0; i < count; ++i) {
@@ -333,14 +334,14 @@ void CheckRadarPoints(int slot, const planworld::Shape* shapes, int count, doubl
 }
 bool RoadFit(int slot, double x, double y, double zRef, double window, RoadSurface& out) {
     out = {};
-    std::lock_guard<std::mutex> lk(g_lock); const auto it = g_reach.find(slot);
+    std::shared_lock lk(g_lock); const auto it = g_reach.find(slot);
     if (it == g_reach.end() || it->second.reach.empty()) return false;
     const auto f = g_store.FitSurface(x, y, zRef, window, &it->second.reach);
     out.ok = f.ok; out.z = f.z; out.spread = f.spread; out.samples = f.samples; out.outliers = f.outliers;
     return f.samples > 0;
 }
 int MapVerdict(int slot, double x, double y, double z, double tol, double carHeight, double& floorZ) {
-    std::lock_guard<std::mutex> lk(g_lock); const auto it = g_reach.find(slot);
+    std::shared_lock lk(g_lock); const auto it = g_reach.find(slot);
     const Reach* reach = it != g_reach.end() && !it->second.reach.empty() ? &it->second.reach : nullptr;
     double fz = 0;
     if (reach && g_store.At(x, y, z, carHeight, fz, reach)) {  // the car's own floor here, nearest the point

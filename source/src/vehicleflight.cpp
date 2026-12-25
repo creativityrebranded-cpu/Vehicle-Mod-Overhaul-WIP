@@ -3,6 +3,7 @@
 #include "trafficpair.h"
 #include "roadtrial.h"
 #include "vehicleflight.h"
+#include "extralock.h"
 #include "handoff.h"
 #include "trafficpool.h"
 #include "laneline.h"
@@ -2189,10 +2190,15 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
                     logger::Write("OBS system=traffic.fleet_rail event=entry_blend vehicle=%08X offset_m=%.2f speed=%.1f target_speed=%.1f",
                         id, std::hypot(car.offset.x, car.offset.y, car.offset.z), car.railSpeed, car.cmd.speed);
                 }
-                double want = std::min(car.cmd.speed, car.cmd.points.CornerSpeed(car.station));
-                // Structural car-to-car headway spacing on FleetRail so faster cars never stack nose-to-tail.
-                // Only yield to cars moving in the SAME direction (dot > 0.5) and within the same lane (lat < 2.8 m)
-                // so opposing traffic on narrow 2-way roads never head-on deadlocks.
+                // Unified corner speed lookahead (current + 12 m + 22 m ahead) so cars brake BEFORE sharp turns
+                // and match Havok's corner speed target smoothly across the 140-160 m handoff seam.
+                const double cNow = car.cmd.points.CornerSpeed(car.station);
+                const double cMid = car.cmd.points.CornerSpeed(car.cmd.points.Advance(car.station, 12.0));
+                const double cFar = car.cmd.points.CornerSpeed(car.cmd.points.Advance(car.station, 22.0));
+                double want = std::min({ car.cmd.speed, cNow, cMid + 2.0, cFar + 4.5 });
+                // Structural car-to-car headway & intersection yield spacing on FleetRail.
+                // Within 12 m ahead, widens the yield cone (±35 deg, dot >= 0.15) so merging/crossing routes
+                // yield cleanly at T-junctions while still ignoring opposing head-on traffic (dot < 0.15).
                 {
                     const auto curPt = car.cmd.points.At(car.station);
                     const auto fwdPt = car.cmd.points.At(car.cmd.points.Advance(car.station, 3.0));
@@ -2211,15 +2217,17 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
                             // Break mutual deadlock when two cars overlap: higher id leads and pulls away cleanly.
                             if (fwd <= 1.5 && id > otherId) continue;
                             const double lat = std::fabs(-odx * fty + ody * ftx);
-                            if (lat >= 2.8) continue;
-                            // Direction check: ignore opposing-lane traffic.
+                            const bool mergeZone = fwd > 0.0 && fwd < 12.0;
+                            const double maxLat = mergeZone ? std::min(4.5, 2.8 + 0.35 * fwd) : 2.8;
+                            if (lat >= maxLat) continue;
+                            // Direction check: ignore opposing-lane traffic; allow ±35 deg merge/crossing yield in mergeZone.
                             if (other.cmd.points.End() > 1.0) {
                                 const auto oCur = other.cmd.points.At(other.station);
                                 const auto oFwd = other.cmd.points.At(other.cmd.points.Advance(other.station, 3.0));
                                 const double oLen = std::hypot(oFwd.x - oCur.x, oFwd.y - oCur.y);
                                 if (oLen > 0.1) {
                                     const double dot = ((oFwd.x - oCur.x) / oLen) * ftx + ((oFwd.y - oCur.y) / oLen) * fty;
-                                    if (dot < 0.5) continue;
+                                    if (dot < (mergeZone ? 0.15 : 0.5)) continue;
                                 }
                             }
                             const double gapCap = fwd <= 9.0 ? 0.0 : car.cmd.speed * ((fwd - 9.0) / 15.0);
@@ -4000,7 +4008,7 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
 
 		std::uintptr_t PlayerVehicle(std::uintptr_t player)
 		{
-			return EngineFn<std::uintptr_t (*)(std::uintptr_t)>(addr::kPlayerVehicle)(player);
+			return extralock::VehicleOf(player);
 		}
 		// The vehicle the player DRIVES: the one the game says they are in, unless they ride it as a passenger (2026-10-28, the
 		// user: "I still had control" in the passenger seat: these sites took the passenger for the driver, stopped the NPC pilot
@@ -8462,8 +8470,8 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
 				const auto currentPos=current?At<game::Vec3>(current,off::kRefPosition):game::Vec3{};
 				const bool currentValid=current&&!npcvehicles::IsDead(current)&&npcvehicles::HostileToPlayer(current)&&
 					Worldspace(current)==Worldspace(rover)&&std::hypot(currentPos.x-cx,currentPos.y-cy,currentPos.z-cz)<coverfight::kRange*coverfight::kKeep;
-				const bool higher=foe&&EngineFn<std::uintptr_t(*)(std::uintptr_t)>(addr::kPlayerVehicle)(foe)&&
-					current&&!EngineFn<std::uintptr_t(*)(std::uintptr_t)>(addr::kPlayerVehicle)(current);
+				const bool higher=foe&&extralock::VehicleOf(foe)&&
+					current&&!extralock::VehicleOf(current);
 				if(coverfight::KeepTarget(currentValid,higher,now-g_cf.targetAt))foe=current;
 				if(const auto focus=RefById(npcvehicles::CombatFocus()))foe=focus;
 				const std::uint32_t id = foe ? At<std::uint32_t>(foe, off::kFormId) : 0;
@@ -8486,7 +8494,7 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
 			}
 			const auto foeRef = RefById(g_cf.foe);
 			if (!foeRef) { EndCoverFight("enemy unloaded"); return; }
-			const auto foeVeh = EngineFn<std::uintptr_t (*)(std::uintptr_t)>(addr::kPlayerVehicle)(foeRef);
+			const auto foeVeh = extralock::VehicleOf(foeRef);
 			const auto aimRef = foeVeh ? foeVeh : foeRef;
 			const auto ep = At<game::Vec3>(aimRef, off::kRefPosition);
 			// The defend spot: Cover shields the player (between them and the threat), Guard stays at its point; CombatPosition adds cover and a firing lane.

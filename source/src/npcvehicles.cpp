@@ -1,6 +1,7 @@
 #include "fvo_addon_api.h"
 #include "pairlease.h"
 #include "npcvehicles.h"
+#include "extralock.h"
 #include "trafficpool.h"
 #include "loadedarea.h"
 #include "relocation.h"
@@ -356,12 +357,7 @@ namespace npcvehicles
 
 		uptr InVehicle(uptr actor)
 		{
-			__try {
-				return EngineFn<uptr (*)(uptr)>(addr::kPlayerVehicle)(actor);
-			}
-			__except (EXCEPTION_EXECUTE_HANDLER) {
-				return 0;
-			}
+			return extralock::VehicleOf(actor);
 		}
 
 		bool CanMount(uptr actor, uptr vehicle)
@@ -8241,33 +8237,9 @@ namespace npcvehicles
 
 	std::uintptr_t CurrentPackage(std::uintptr_t actor) { return actor ? CurrentPackageRaw(actor) : 0; }
 
-	void WitnessCrash(double x, double y, double z, const char* why)
+	void WitnessCrash(double, double, double, const char*)
 	{
-		g_witnessOn = features::On(features::Id::Witnesses);  // [witness] enabled, also the settings menu
-		const ULONGLONG now = GetTickCount64();
-		if (!g_witnessOn || now - g_witnessAt < 3000) return;
-		g_witnessAt = now;
-		const uptr player = Ptr(addr::kPlayerCharacterPtr);
-		const uptr flee = RefById(0x00047188), cower = RefById(0x00047166);  // AACT ActionFleeStart / ActionCower (Starfield.esm)
-		if (!player || (!flee && !cower)) return;
-		int n = 0, fled = 0, cowered = 0;
-		for (const uptr r : modscene::LoadedRefs(8000)) {
-			if (n >= 6) break;
-			if (!r || r == player || !IsActorRef(r) || Dead(r) || InVehicle(r) || InCombat(r) || IsFollower(player, r)) continue;
-			if (At<std::uint32_t>(r, 0x378) & ((1u << 18) | (1u << 19))) continue;  // essential / protected
-			const auto p = At<game::Vec3>(r, off::kRefPosition);
-			const double d = std::sqrt(std::pow(p.x - x, 2) + std::pow(p.y - y, 2) + std::pow(p.z - z, 2));
-			if (d > 25.0) continue;
-			const std::uint32_t id = At<std::uint32_t>(r, off::kFormId);
-			const auto t = g_witnessed.find(id);
-			if (t != g_witnessed.end() && now - t->second < 20000) continue;
-			g_witnessed[id] = now;
-			++n;
-			const bool f = d < 10.0 && flee;
-			if (PerformActionRaw(r, f ? flee : cower)) ++(f ? fled : cowered);
-		}
-		if (n) logger::Write("NPC vehicles: witnesses of %s: %d near, %d flee, %d cower", why ? why : "a crash", n, fled, cowered);
-		if (g_witnessed.size() > 512) g_witnessed.clear();
+		// Removed (2026-12-25): bystander flee/cower reactions removed from FVO.
 	}
 
 	Stance CycleStance()

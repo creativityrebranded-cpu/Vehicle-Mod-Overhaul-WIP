@@ -1,4 +1,5 @@
 #include "profiles.h"
+#include "extralock.h"
 #include "bindings.h"
 
 #include "addresses.h"
@@ -188,12 +189,7 @@ namespace profiles
 
 		uptr InVehicleOf(uptr actor)
 		{
-			__try {
-				return EngineFn<uptr (*)(uptr)>(addr::kPlayerVehicle)(actor);
-			}
-			__except (EXCEPTION_EXECUTE_HANDLER) {
-				return 0;
-			}
+			return extralock::VehicleOf(actor);
 		}
 
 		// The player's smoothed velocity (the smoothing the weapon aim used), for the height lead.

@@ -51,7 +51,7 @@ inline bool FinalSite(double booked,double actual,double edge){
 struct Pressure {
     std::uint64_t until=0;
     void Sample(std::uint64_t now,std::uint64_t freeMb,std::uint64_t workMs){
-        if(freeMb<256||workMs>=16)until=now+2000;
+        if(freeMb<1536||workMs>=16)until=now+2000;
     }
     bool Allow(std::uint64_t now,double distance)const{
         return now>=until||distance<=trafficsight::rules::rangeM;

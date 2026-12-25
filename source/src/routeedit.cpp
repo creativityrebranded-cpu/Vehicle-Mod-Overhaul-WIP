@@ -495,7 +495,7 @@ namespace routeedit
 			std::set<std::string> unplacedSpots;
 			trafficdata::Vec draftShift;
 			bool othersHaveTraffic = false;
-			ULONGLONG othersAt = 0, confirmDeleteAt = 0;
+			ULONGLONG othersAt = 0, confirmDeleteAt = 0, confirmCancelAt = 0;
 			double roundRadius=20;
 			bool naming = false;                    // typing a route's name (the letter keys are text, not shortcuts)
 			std::string nameBuf;
@@ -591,10 +591,10 @@ namespace routeedit
 		bool Many();
 		void GroupDelete();
 
-		// Every route has its own colour (2026-10-30, the user): its own if it chose one, else by its place in the list.
-		// The line says what the route is (2026-12-24, the user): air routes cyan, ground routes orange.
+		// Every route has its own distinct colour (by custom colour or list index);
+		// Drive vs Mixed vs Air is shown by line pattern (solid / long-dashed / dotted).
 		constexpr unsigned kAirRouteColor = 0x29D3FF, kGroundRouteColor = 0xFF9F1C;
-		unsigned RouteColor(const trafficdata::Route& r, int index) {  // colour tells routes apart (2026-12-24); ground or air is the line style
+		unsigned RouteColor(const trafficdata::Route& r, int index) {
 			static constexpr unsigned kByPlace[]{ kGroundRouteColor, kAirRouteColor, 0x7DBE6A, 0xB59BD6, 0xF06292, 0xFFE066, 0x4DD0C8, 0xB0BEC5 };
 			return r.color ? r.color : kByPlace[std::size_t(index < 0 ? 0 : index) % std::size(kByPlace)];
 		}
@@ -606,11 +606,16 @@ namespace routeedit
 				if (worldroad::At(x, y, ref, 4.5, road) && road.z <= lineZ + 0.3) return road.z + 0.15;
 			return cellbake::Ground(x, y, z) && z <= lineZ + 0.3 ? z + 0.15 : lineZ;
 		}
-		// Ground (Drive-only) routes snap to the surface and draw dotted; Mixed (Both) and Air (Hover / IsAir) keep authored Z.
+		// Line style: 0 = Ground/Drive (solid on surface), 1 = Air/Hover (dotted), 2 = Mixed/Both (long-dashed).
+		int RouteLineStyle(const trafficdata::Route& r) {
+			if (r.travel == routepolicy::Travel::Drive) return 0;
+			if (r.travel == routepolicy::Travel::Both) return 2;
+			if (r.travel == routepolicy::Travel::Hover) return 1;
+			return trafficdata::IsAir(r) ? 1 : 0;
+		}
+		// Ground (Drive-only) routes snap to the surface; Mixed (Both) and Air (Hover / IsAir) keep authored Z.
 		bool RouteFlies(const trafficdata::Route& r) {
-			if (r.travel == routepolicy::Travel::Drive) return false;
-			if (r.travel == routepolicy::Travel::Hover || r.travel == routepolicy::Travel::Both) return true;
-			return trafficdata::IsAir(r);
+			return RouteLineStyle(r) != 0;
 		}
 		int ShownIndex()
 		{
@@ -985,6 +990,15 @@ namespace routeedit
         void PermanentDelete(){trafficprofile::Guard files(trafficprofile::Mutex());if(TrafficDir()!=g_ed.profileDir){Status("Playthrough changed: reopen the menu.");return;}trafficdata::Route scratch;const auto* route=Shown(scratch);if(!route)return;const auto known=g_ed.permanentFiles.find(route->name);if(known==g_ed.permanentFiles.end()){Status("This route has no shared permanent copy.");return;}const auto now=GetTickCount64();if(g_ed.permanentDeleteId!=route->name||now-g_ed.permanentDeleteAt>3000){g_ed.permanentDeleteId=route->name;g_ed.permanentDeleteAt=now;Status("Permanent Delete removes this route's shared copy across playthroughs. Click again within 3 seconds; local overrides and old snapshots remain.");return;}const auto shared=trafficprofile::PermanentDir();if(shared.empty())return;const auto target=shared+L"\\"+Wide(known->second);std::string text,why;try{if(!ReadText(target,text))throw std::runtime_error("Could not read shared entry");auto entry=permanentroutes::Parse(text,known->second,{});if(!permanentroutes::Erase(entry,route->name)){Status("Shared copy was already removed.");return;}if(!WriteAtomic(target,permanentroutes::Format(entry),why)){Status("Permanent Delete failed: "+why);return;}if(!trafficprofile::RefreshPermanent(why)){Status("Shared copy deleted; current view could not refresh: "+why);return;}g_ed.permanentDeleteAt=0;g_ed.permanentDeleteId.clear();LoadOthers();Status("Shared permanent copy deleted across playthroughs. Existing local overrides remain save-specific.");}catch(const std::exception& error){Status(std::string("Permanent Delete failed: ")+error.what());}}
 		void Cancel()
 		{
+			if (g_ed.draft) {
+				const ULONGLONG now = GetTickCount64();
+				if (now - g_ed.confirmCancelAt > 3000) {
+					g_ed.confirmCancelAt = now;
+					Status("Discard unsaved route edits? Click Cancel again within 3 s to confirm");
+					return;
+				}
+			}
+			g_ed.confirmCancelAt = 0;
 			g_ed.picks.clear(); g_ed.massUndo.clear(); g_ed.massRedo.clear(); g_ed.groupDrag = 0;
 			g_ed.routeGroups = g_ed.routeGroupsSaved;
 			g_ed.draft.reset(); g_ed.draftIndex = -1; g_ed.dragging = false;
@@ -994,20 +1008,25 @@ namespace routeedit
 			LoadOthers();
 			Status("Changes discarded");
 		}
-		void NewRoute()
+		void NewRouteTemplate(bool air)
 		{
 			if (g_ed.draft) { Status("Save or Cancel the open route first"); return; }
-			routefiles::Route r;r.travel=routepolicy::Travel::Both;
-            r.schedule.trafficLevel = routeschedule::Quiet;
-			r.label = "Route " + std::to_string(g_ed.file.routes.size() + 1);
+			routefiles::Route r;
+			r.travel = air ? routepolicy::Travel::Hover : routepolicy::Travel::Drive;
+			r.speed = air ? 25.0 : 15.0;
+			r.corridor = air ? 16.0 : 12.0;
+			r.closed = true;
+			r.schedule.trafficLevel = routeschedule::Quiet;
+			r.label = (air ? "Air Loop " : "Ground Road ") + std::to_string(g_ed.file.routes.size() + 1);
 			r.id = routefiles::NewId(r.label, TakenIds());
 			g_ed.draft.emplace(ToTd(r, routefiles::WorldKey(g_ed.world)));
-			g_ed.draftShift = {};  // a new route is in the player's world (2026-10-29 review: it kept the last edited city's shift)
+			g_ed.draftShift = {};
 			g_ed.draftIndex = -1; g_ed.route = -1; g_ed.point = -1; g_ed.other = -1;
 			g_ed.mode = Mode::Drop;
 			g_ed.naming = true; g_ed.nameBuf.clear();
-			Status("New route '" + r.label + "': type a name and press Enter, or just click the map to drop points");
+			Status(std::string(air ? "New Air Loop '" : "New Ground Road '") + r.label + "': type a name + Enter, or click map to drop points");
 		}
+		void NewRoute() { NewRouteTemplate(false); }
 		void DeleteRoute()
 		{
 			if (Many()) { GroupDelete(); return; }
@@ -2121,7 +2140,32 @@ namespace routeedit
 			{
 				Pen map(g_ui.mapText, &g_tapeMapText, 0, true);  // DRAW-1: sent only when changed; letters off screen dropped, never thinned
 				map.Clear();
-				for (const auto& t : g_ui.items) if (t.map) DrawText(map, t, t.outline);
+				// Screen-space collision declutter so map labels and point numbers never overlap each other.
+				struct Box { double x0, y0, x1, y1; };
+				std::vector<Box> placed;
+				placed.reserve(64);
+				auto overlaps = [&](double x0, double y0, double x1, double y1) {
+					for (const auto& b : placed)
+						if (x0 < b.x1 && x1 > b.x0 && y0 < b.y1 && y1 > b.y0) return true;
+					return false;
+				};
+				for (const auto& item : g_ui.items) {
+					if (!item.map) continue;
+					const double unit = item.unit > 0 ? item.unit : kUnit;
+					const std::size_t chars = std::min(item.text.size(), item.chars);
+					const double w = double(chars) * strokefont::kAdvance * unit;
+					const double h = 15.0 * (unit / kUnit);
+					const bool important = item.color == 0xFFE15A || item.color == 0xFF5A5A || item.color == 0xEF4444;
+					TextItem t = item;
+					if (overlaps(t.x - 2, t.y - 2, t.x + w + 2, t.y + h)) {
+						if (!important) continue;
+						// Nudge important selected/warning labels vertically to clear collisions.
+						if (!overlaps(t.x - 2, t.y - 18, t.x + w + 2, t.y - 16 + h)) t.y -= 16;
+						else if (!overlaps(t.x - 2, t.y + 14, t.x + w + 2, t.y + 16 + h)) t.y += 16;
+					}
+					placed.push_back({ t.x - 2, t.y - 2, t.x + w + 2, t.y + h });
+					DrawText(map, t, t.outline);
+				}
 			}
 			if (sig != g_ui.panelSig) {
 				Pen panel(g_ui.panelText);
@@ -5505,13 +5549,14 @@ namespace routeedit
             if (factsRoute != r.name || GetTickCount64() - factsLogAt >= 5000) { factsRoute = r.name; factsLogAt = GetTickCount64();
                 logger::Write("OBS system=f7.draw event=route_facts route=%s road=%d ring=%d lanes=%d footprint_m=%.1f arrows=%d tile_tags=%d travel=%s reason=settings_visible_on_map", r.name.c_str(), road ? 1 : 0, r.ring ? 1 : 0, laneCount, footprint, arrows, tags, roadvisual::TravelWord(r.travel)); }
         }
-		void DrawRoute(Pen& pen, const routemap::Camera& c, const trafficroute::Line& line, unsigned color, double width, double alpha, int air = -1)
+		void DrawRoute(Pen& pen, const routemap::Camera& c, const trafficroute::Line& line, unsigned color, double width, double alpha, int style = -1)
 		{
-			// air: -1 solid (a highlight band), 0 dotted (ground), 1 dashed (air). The pattern runs on across the line's segments.
-			const double on = air == 1 ? 12.0 : 2.5, off = air == 1 ? 8.0 : 6.0; double phase = 0;
+			// style: -1 solid highlight, 0 Ground/Drive (solid on surface), 1 Air/Hover (dotted), 2 Mixed/Both (long-dashed).
+			const bool solid = style <= 0;
+			const double on = style == 2 ? 14.0 : 3.0, off = style == 2 ? 7.0 : 7.0; double phase = 0;
 			double px = 0, py = 0;
 			auto to = [&](double x, double y) {
-				if (air < 0) { pen.Line(x, y); px = x; py = y; return; }
+				if (solid) { pen.Line(x, y); px = x; py = y; return; }
 				const double len = std::hypot(x - px, y - py);
 				if (std::isfinite(len) && len > 0 && len < 6000) for (double at = 0; at < len;) {
 					const bool ink = phase < on; const double step = std::min(len - at, (ink ? on : on + off) - phase);
@@ -5533,7 +5578,7 @@ namespace routeedit
 			const int count = line.closed ? n + 1 : n;
 			if (c.frontOnly) {
 				// Photo view: each segment is cut at the camera, so a road passing under and behind the view stays drawn.
-				auto mid = [&](int i) { const auto& a = line.lane[0][std::size_t(i % n)]; const auto& b = second[std::size_t(i % n)]; routemap::Vec3 m{ (a.x + b.x) / 2, (a.y + b.y) / 2, (a.z + b.z) / 2 }; if (air == 0) m.z = DrawnFloor(m.x, m.y, m.z); return m; };
+				auto mid = [&](int i) { const auto& a = line.lane[0][std::size_t(i % n)]; const auto& b = second[std::size_t(i % n)]; routemap::Vec3 m{ (a.x + b.x) / 2, (a.y + b.y) / 2, (a.z + b.z) / 2 }; if (style == 0) m.z = DrawnFloor(m.x, m.y, m.z); return m; };
 				for (int i = 0; i + 1 < count; ++i) {
 					auto a = mid(i), b = mid(i + 1); const auto bEnd = b;
 					double ax, ay, bx, by;
@@ -5548,7 +5593,7 @@ namespace routeedit
 				const auto& a = line.lane[0][std::size_t(i % n)]; const auto& b = second[std::size_t(i % n)];
 				double x, y;
 				const double mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2, mz = (a.z + b.z) / 2;
-				if (!Local(c, { mx, my, air == 0 ? DrawnFloor(mx, my, mz) : mz }, x, y)) { down = false; continue; }
+				if (!Local(c, { mx, my, style == 0 ? DrawnFloor(mx, my, mz) : mz }, x, y)) { down = false; continue; }
 				if (down) to(x, y); else { pen.Move(x, y); px = x; py = y; }
 				down = true;
 			}
@@ -6583,7 +6628,7 @@ namespace routeedit
 				if (!sel && !g_ed.view.others) continue;
 				const auto& o = g_ed.others[k];
 				const unsigned color = RouteColor(o.route, mine + int(k));
-				DrawRoute(lines, c, o.line, color, sel ? 3 : 2, sel ? 0.95 : 0.6, RouteFlies(o.route));
+				DrawRoute(lines, c, o.line, color, sel ? 3 : 2, sel ? 0.95 : 0.6, RouteLineStyle(o.route));
 				const auto d = routeschedule::Evaluate(o.route.schedule, timeKnown, minute, trafficdata::DemandLength(o.route));
 				if (g_ed.view.flow) DrawFlow(flow, c, o.line, std::clamp(o.route.lanes, 1, 2), o.route.speed, color, d.active ? d.vehicles : 0);
 				if (g_ed.view.names) RouteName(movie, c, o.line, o.route.label.empty() ? o.name : o.route.label, color);
@@ -6597,7 +6642,7 @@ namespace routeedit
 				const bool sel = (!g_ed.draft && int(k) == g_ed.route) || IsPicked(kPickRoute, t.name);
 				if (!sel && !g_ed.view.others) continue;
 				const unsigned color = RouteColor(t, int(k));
-				DrawRoute(lines, c, line, color, sel ? 3 : 2, d.active ? 0.9 : 0.45, RouteFlies(t));
+				DrawRoute(lines, c, line, color, sel ? 3 : 2, d.active ? 0.9 : 0.45, RouteLineStyle(t));
 				// A branch fed by junctions has no vehicles of its own: a couple of markers still show which way it runs.
 				if (g_ed.view.flow) DrawFlow(flow, c, line, std::clamp(t.lanes, 1, 2), t.speed, color, d.active ? d.vehicles : FlowShare(t.name) < 1.0 ? 2 : 0);
 				if (g_ed.view.names) RouteName(movie, c, line, t.label.empty() ? t.name : t.label, color);
@@ -6636,7 +6681,7 @@ namespace routeedit
 				DockCheckTick(&r); DockDrawMap(lines, movie, c, r);  // the dock's tile warnings (one tile a frame) and its selected tiles and points
 				ItemsTick(&r); ItemsDraw(lines, movie, c, r);  // RI-1 / HV-4: the field's items (a slice a frame), the real cars' tracks since Test, the picked item alone
 				if (g_ed.draft) {
-					DrawRoute(lines, c, line, color, 3, 0.95, RouteFlies(r));
+					DrawRoute(lines, c, line, color, 3, 0.95, RouteLineStyle(r));
 					const int planned = routeschedule::PeakVehicles(r.schedule, trafficdata::DemandLength(r));
 					if (g_ed.view.flow) DrawFlow(flow, c, line, std::clamp(r.lanes, 1, 2), r.speed, color, planned);
 					if (g_ed.view.names) RouteName(movie, c, line, r.label.empty() ? r.name : r.label, color);

@@ -26,7 +26,7 @@ namespace features
 			{ Id::VehicleDamage, "Vehicle damage and wrecks", "Vehicles take damage from shots and crashes, hurt their driver, and wreck at 0 health.", L"hits", L"enabled", true },
 			{ Id::HealthBars, "Vehicle health bars", "A vehicle health bar under the enemy's bar, and health lines in the status card.", L"hud", L"healthBars", true },
 			{ Id::StatusCard, "Vehicle status card", "The card that shows what your vehicle is doing.", L"hud", L"card", true },
-			{ Id::Witnesses, "Crash witnesses", "Bystanders flee or cower near a vehicle crash.", L"witness", L"enabled", true },
+			{ Id::Witnesses, "Removed crash witnesses", "Compatibility key only; bystander crash reactions have been removed.", L"witness", L"enabled", false },
 			{ Id::Placement, "Removed vehicle randomizer", "Compatibility key only; vehicle types remain as supplied by their plugins.", L"placement", L"enabled", false },
 			{ Id::FreeRoll, "Free roll", "Your hover can roll all the way round and turns about its own axes. Off: the roll stops at 46 degrees and levels by itself.", L"flight", L"freeRoll", false },
 			{ Id::FlightAssist, "Flight assist", "Free roll levels near upright. With Physical VTOL, bounded thrusters and torque stabilize drift and spin. Off: manual VTOL retains uncommanded momentum.", L"flight", L"assist", true },

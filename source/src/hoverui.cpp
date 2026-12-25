@@ -1170,7 +1170,8 @@ namespace hoverui
 			TextOption(movie,*out,kFeatureHeader,5,kCategoryName,"Vehicle gameplay and display settings.",false);
 			constexpr features::Id kMenuOrder[] = {
 				features::Id::PhysicalVtol, features::Id::FreeRoll, features::Id::FlightAssist,
-				features::Id::NpcVehicles, features::Id::Traffic
+				features::Id::NpcVehicles, features::Id::VehicleDamage, features::Id::CombatAi,
+				features::Id::StatusCard, features::Id::HealthBars
 			};
 			int order[int(features::Id::Count)]{};
 			int nOrder = 0;

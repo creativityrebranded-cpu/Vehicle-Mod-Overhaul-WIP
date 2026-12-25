@@ -6,6 +6,7 @@
 #include "updateschedule.h"
 #include "resources.h"
 #include "context.h"
+#include "extralock.h"
 #include "core_api.h"
 #include "crash.h"
 #include "flighttune.h"
@@ -276,6 +277,7 @@ namespace
         g_worldReady=false;g_pacing={};g_schedule.Reset();g_scheduleBegan=g_scheduleWork=0;ResetCostWindow();
         framebudget::Main().ResetAll();
         runtimecells::Reset();
+        extralock::ClearCache();
 		bindings::ResetRuntime();
 		vehicleflight::LoadReset();
 		shipvehicle::Reset();

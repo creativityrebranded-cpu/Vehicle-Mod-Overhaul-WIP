@@ -158,6 +158,45 @@ namespace bindings
 			logger::Write("Bindings: wrote %s with the default controls", Narrow(path.c_str()).c_str());
 		}
 
+		void ApplyInstallerPreset(const std::wstring& path)
+		{
+			static bool checked = false;
+			if (checked) return;
+			checked = true;
+			wchar_t exe[32768]{};
+			const auto len = GetModuleFileNameW(nullptr, exe, DWORD(std::size(exe)));
+			if (!len || len >= std::size(exe)) return;
+			std::wstring dir(exe, len);
+			const auto slash = dir.find_last_of(L"\\/");
+			if (slash == std::wstring::npos) return;
+			dir.resize(slash);
+			const std::wstring presetFile = dir + L"\\Data\\SFSE\\Plugins\\FlyingVehicleOverhaul.features\\bindings.preset.ini";
+			if (GetFileAttributesW(presetFile.c_str()) == INVALID_FILE_ATTRIBUTES) return;
+			wchar_t modeW[64]{};
+			GetPrivateProfileStringW(L"bindings_preset", L"mode", L"keep", modeW, 64, presetFile.c_str());
+			const std::string mode = Narrow(modeW);
+			if (bindlogic::Same(mode, "keep") || (!bindlogic::Same(mode, "standard") && !bindlogic::Same(mode, "minimal"))) return;
+			const std::wstring ledger = path + L".fomod-bindings";
+			wchar_t prevW[64]{};
+			GetPrivateProfileStringW(L"applied", L"mode", L"", prevW, 64, ledger.c_str());
+			if (bindlogic::Same(Narrow(prevW), mode)) return;
+			if (GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES) {
+				const std::wstring backup = path + L".before-fomod";
+				if (GetFileAttributesW(backup.c_str()) == INVALID_FILE_ATTRIBUTES)
+					CopyFileW(path.c_str(), backup.c_str(), TRUE);
+			} else {
+				WriteTemplate(path);
+			}
+			const bool minimal = bindlogic::Same(mode, "minimal");
+			for (std::size_t i = 0; i < std::size(kDefs); ++i) {
+				const char* spec = minimal ? LiteSpec(Action(i)) : kDefs[i].spec;
+				const std::wstring wspec(spec, spec + std::strlen(spec));
+				WritePrivateProfileStringW(L"bindings", kDefs[i].key, wspec.c_str(), path.c_str());
+			}
+			WritePrivateProfileStringW(L"applied", L"mode", modeW, ledger.c_str());
+			logger::Important("Installer bindings: applied '%s' controls preset", mode.c_str());
+		}
+
 		// bindings.ini -> g_bind (under g_lock). A missing line is added with its default.
 		void Load(bool reloaded)
 		{
@@ -177,6 +216,7 @@ namespace bindings
 #endif
 			const std::wstring path = IniPath();
 			if (path.empty()) return;
+			if (!reloaded) ApplyInstallerPreset(path);
 			if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) WriteTemplate(path);
 			WIN32_FILE_ATTRIBUTE_DATA fa{};
 			if (GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fa)) g_stamp = fa.ftLastWriteTime;

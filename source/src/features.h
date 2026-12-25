@@ -34,19 +34,17 @@ namespace features
 	};
 	// Placement (the old randomizer) and PlacementMode (the spot recorder, removed 2026-10-28: the user's own build tool) keep
 	// their ids and keys so settings.ini numbering is unchanged; neither is offered or can be switched on.
-	inline constexpr bool Available(Id id) { return id != Id::Placement && id != Id::PlacementMode; }
-	// The streamlined menu (2026-10-28, the user: "a lot of things are going to be on no matter what and some things can just
-	// be combined"): these are always on (keys kept so old settings files still line up; an old 0 is ignored).
+	inline constexpr bool Available(Id id) { return id != Id::Placement && id != Id::PlacementMode && id != Id::Witnesses; }
+	// Core movement logic stays always on (keys kept so old settings files still line up).
 	inline constexpr bool AlwaysOn(Id id)
 	{
-		return id == Id::CombatAi || id == Id::HoverOrDrive || id == Id::VehicleDamage || id == Id::HealthBars || id == Id::StatusCard ||
-			id == Id::Witnesses || id == Id::NativeGround;
+		return id == Id::HoverOrDrive || id == Id::NativeGround;
 	}
-	// Shown in the settings menu: Physical flight (it also drives AI pilots: PhysicalAi follows PhysicalVtol), Flight assist,
-	// Free roll, NPCs use vehicles, Everyday traffic. RouteMarkers stays off-menu so players never bake persistent lights into saves.
+	// Shown in the settings menu: mirrors FOMOD Page 2 modular switches cleanly (Flight, NPCs, Vehicle Combat, HUD).
+	// Everyday traffic (stripped in 0.4.x), Witnesses (removed), and RouteMarkers stay off-menu.
 	inline constexpr bool InMenu(Id id)
 	{
-		return Available(id) && !AlwaysOn(id) && id != Id::PhysicalAi && id != Id::DebugLog && id != Id::WallPass && id != Id::Radar && id != Id::ScriptMode && id != Id::RouteMarkers;
+		return Available(id) && !AlwaysOn(id) && id != Id::PhysicalAi && id != Id::DebugLog && id != Id::WallPass && id != Id::Radar && id != Id::ScriptMode && id != Id::RouteMarkers && id != Id::Traffic;
 	}
 
 	struct Info

@@ -1,4 +1,5 @@
 #include "passenger.h"
+#include "extralock.h"
 #include "inputgate.h"
 #include "bindings.h"
 #include "commandinput.h"
@@ -79,17 +80,13 @@ namespace passenger
 
 		uptr VehicleOf(uptr actor)
 		{
-			__try {
-				return EngineFn<uptr (*)(uptr)>(addr::kPlayerVehicle)(actor);
-			}
-			__except (EXCEPTION_EXECUTE_HANDLER) {
-				return 0;
-			}
+			return extralock::VehicleOf(actor);
 		}
 
 		// The actor's seat keyword (its interaction +0x20; 0 = driver or none), -1 when unreadable.
 		std::intptr_t SeatOf(uptr actor)
 		{
+			if (!actor || extralock::Busy(actor)) return -1;
 			__try {
 				const uptr extra = At<uptr>(actor, 0xC8);
 				if (!extra || !EngineFn<char (*)(uptr, int)>(kHasExtra)(extra, 0xA5)) return 0;

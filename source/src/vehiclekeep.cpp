@@ -505,7 +505,7 @@ namespace vehiclekeep
             std::unordered_map<std::uint32_t,double> distances;
             std::vector<trafficlod::Demand> demand;
             MEMORYSTATUSEX mem{};mem.dwLength=sizeof(mem);
-            if(GlobalMemoryStatusEx(&mem))g_pressure.Sample(now,mem.ullAvailPhys>>20,0);
+            if(GlobalMemoryStatusEx(&mem))g_pressure.Sample(now,std::min(mem.ullAvailPhys>>20,mem.ullAvailPageFile>>20),0);
             // One conservative all-direction view. Native local and foreign Full
             // LOD cost no new slot. Held traffic is protected, even over budget.
             unsigned protectedCount=0;

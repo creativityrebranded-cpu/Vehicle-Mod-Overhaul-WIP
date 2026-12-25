@@ -18,9 +18,9 @@ int main(){
     Check(FinalSite(392,399,190));Check(!FinalSite(392,400,190));
     Check(!FinalSite(180,191,190));Check(FinalSite(420,198,190));
     Check(!FinalSite(210,NAN,190));Check(!FinalSite(INFINITY,0,190));
-    Pressure pressure;pressure.Sample(50,255,0);
+    Pressure pressure;pressure.Sample(50,1024,0);
     Check(!pressure.Allow(2049,351));Check(pressure.Allow(2050,351));Check(pressure.Allow(51,300));
-    pressure.Sample(2050,500,16);Check(!pressure.Allow(2051,500));Check(pressure.Allow(4050,500));
+    pressure.Sample(2050,2048,16);Check(!pressure.Allow(2051,500));Check(pressure.Allow(4050,500));
     std::vector<Demand> wait{{3,500},{2,220,false},{1,250},{4,NAN}};
     Reserve(wait,0);Check(wait.size()==2&&Admitted(wait,1)&&!Admitted(wait,2)&&!Admitted(wait,3));
     Reserve(wait,Capacity-1);Check(wait.empty());

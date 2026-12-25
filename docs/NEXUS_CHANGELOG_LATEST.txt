@@ -1,10 +1,17 @@
-Flying Vehicle Overhaul 1.4.0 (+ Traffic Addon 0.4.3)
-- New VirtualWorld + VirtualPhysics subscription engine for far traffic: mirrored rigid-body momentum, per-axis hysteresis, critically-damped virtual road suspension, planet gravity, and seamless 140-160 m Havok handoff (eliminates rail flicker).
-- Bulletproof downward-only ground-route snapping (Ray -> Shape -> Saved priority, live ClearAir cache healing, overpass spike rejection, instant Drive-button snap with undo); Mixed and Air routes keep authored elevation.
-- Unified airborne booster/thruster burn VFX across all flight modes (hover, far rail, and 140-160 m blend zone).
-- Full-LOD zero-pop-in visibility (256-vehicle cap) and fixed loaded-area wall body displacement.
-- Major driving & traffic stability fixes: stopped ground-car hover hops, rail headway for stopped/Auto cars, sideways/curb-wedge reverse recovery, tightened lane-solver blow-up guard, narrow-deck queuing, and out-of-view viaduct fall rescue.
-- New Lite Edition (Player Flight Only) available inside the FOMOD installer and as a standalone ZIP: just player hover flight with no ESM, no NPC drivers, no city traffic, and no extra keybind swaps.
-- Simplified 3-page FOMOD installer (Edition -> Optional addons -> City traffic routes), removing redundant feature/beacon pages.
-- Community, controller & UI fixes: Xbox/XInput continuous idle hover-rumble filter (keeps impact/weapon haptics), SaveGame hook chaining with other SFSE plugins, restored 'G' Local Map key inside Scanner, fixed keybind capture UI freeze (immediate ESC cancel + phantom-key safety), prevented persistent stop lights in player saves (auto-cleanup retained for old saves), cleaner Controls & Gameplay Options ordering, and clearer on-screen Auto Taxi prompt.
-- 100% backwards compatible with existing saves, routes, and settings.
+Changelog (1.4.0):
+- Updated physics engine for close and far vehicles with increased LOD.
+- Added Lite Edition for player flight only.
+- Rebuilt FOMOD into a 3-page modular installer with control presets.
+- Improved ground route snapping, corner braking, and intersection yielding.
+- Added airborne thruster visuals to all flight modes.
+- Streamlined the F7 Traffic Manager with road snapping, smoothing, distinct route line styles, and cleaner map labels.
+- Removed Crash Witnesses.
+
+Fixes:
+- Fixed continuous Xbox controller hover rumble bug.
+- Fixed 'G' key not opening Local Map in scanner.
+- Fixed keybind menu freeze bug.
+- Fixed vehicle dismount freeze bug.
+- Fixed low-memory streaming crash under heavy far-LOD traffic.
+- Fixed persistent stop lights staying in saves after uninstall.
+- Fixed Auto Taxi prompt not showing when no map marker is set.

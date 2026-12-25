@@ -11,7 +11,7 @@ from pathlib import Path, PurePosixPath
 import xml.etree.ElementTree as ET
 import zipfile
 import re
-from package_fomod import masters, DLL, PILOTS, PATCH, CITY, CITY_DLL, ROUTE_GUIDE, RETIRED, PROFILE, ALWAYS_ON, FIXED_FEATURES, ROUTES, ROUTE_FILES, TRAFFIC_DIR, COLD_START_ONLY
+from package_fomod import masters, DLL, PILOTS, PATCH, CITY, CITY_DLL, ROUTE_GUIDE, RETIRED, PROFILE, ALWAYS_ON, FIXED_FEATURES, ROUTES, ROUTE_FILES, TRAFFIC_DIR, COLD_START_ONLY, MODULAR_CHOICES, BINDINGS_PRESETS
 
 
 def dependencies_match(node, states):
@@ -73,14 +73,14 @@ def verify(path, schema=None):
         required = {x.get('destination'): x.get('source') for x in root.findall('requiredInstallFiles/file')}
         check(set(required) == {'Docs/FlyingVehicleOverhaul-INSTALL.txt'}, 'Only install guide is unconditionally required')
         steps = root.findall('installSteps/installStep')
-        check([p.get('name') for p in steps] == ['Edition', 'Optional addons', 'City traffic routes'],
-              'Simplified 3-page installer (Edition, Optional addons, City traffic routes)')
+        check([p.get('name') for p in steps] == ['Edition', 'Modules, Controls & Addons', 'City traffic routes'],
+              'Modular 3-page installer (Edition, Modules/Controls/Addons, City traffic routes)')
         edition_step, addons_step, routes_step = steps
         edition_group = edition_step.find("optionalFileGroups/group[@name='Choose edition']")
         check(edition_group is not None and edition_group.get('type') == 'SelectExactlyOne', 'Edition choice is mutually exclusive')
         edition_plugins = edition_group.findall('plugins/plugin')
-        check([p.get('name') for p in edition_plugins] == ['Full Edition', 'Lite Edition (Player Flight Only)'],
-              'Full and Lite editions offered on Page 1')
+        check([p.get('name') for p in edition_plugins] == ['Full / Modular Edition', 'Lite Edition (Player Flight Only)'],
+              'Full/Modular and Lite editions offered on Page 1')
         full_plugin, lite_plugin = edition_plugins
         check(full_plugin.find('typeDescriptor/type').get('name') == 'Recommended', 'Full Edition recommended by default')
         check(lite_plugin.find('typeDescriptor/type').get('name') == 'Optional', 'Lite Edition optional')
@@ -99,9 +99,16 @@ def verify(path, schema=None):
         check(len(optional) == 2, 'Placements and conversion patch are gated by their masters')
         addon_groups = [g for g in root.findall('installSteps/installStep/optionalFileGroups/group')
                         if g.get('type') == 'SelectAny']
-        check(len(addon_groups) == 2 and addon_groups[0].get('name') == 'Optional addons' and addon_groups[1].get('name') == 'Routes',
-              'One addon group and one route group')
-        addon_plugins = addon_groups[0].findall('plugins/plugin')
+        check([g.get('name') for g in addon_groups] == ['Core modules', 'Optional addons', 'Routes'],
+              'Core modules, Optional addons, and Routes groups')
+        mod_plugins = addon_groups[0].findall('plugins/plugin')
+        check([p.get('name') for p in mod_plugins] == [label for _, label, _, _, _ in MODULAR_CHOICES],
+              'Modular core choices in order')
+        ctrl_group = addons_step.find("optionalFileGroups/group[@name='Controls and keybinds']")
+        check(ctrl_group is not None and ctrl_group.get('type') == 'SelectExactlyOne', 'Controls preset group present')
+        check([p.get('name') for p in ctrl_group.findall('plugins/plugin')] == [label for _, label, _, _ in BINDINGS_PRESETS],
+              'Controls presets in order')
+        addon_plugins = addon_groups[1].findall('plugins/plugin')
         check([p.get('name') for p in addon_plugins] == ['Traffic Addon', 'City Placements', 'Parked Vehicles conversion patch'],
               'Addon option names')
         traffic, city, patch = addon_plugins
@@ -119,7 +126,7 @@ def verify(path, schema=None):
             check(not PurePosixPath(dest).is_absolute() and '..' not in PurePosixPath(dest).parts, 'Destination stays inside Data')
             check(file.get('alwaysInstall', 'false') == 'false' and file.get('installIfUsable', 'false') == 'false', 'No checkbox bypass')
             referenced.add(source)
-        payload = {n for n in names if n.startswith(('00 Core/', '01 Lite/', '10 City Placements/', '11 Route Traffic/', '20 Parked Vehicles Patch/', '30 Feature Setup/', '40 Features/'))}
+        payload = {n for n in names if n.startswith(('00 Core/', '01 Lite/', '10 City Placements/', '11 Route Traffic/', '20 Parked Vehicles Patch/', '30 Feature Setup/', '35 Controls/', '40 Features/'))}
         check(set(ROUTE_FILES)=={TRAFFIC_DIR+n for _,_,_,files in ROUTES for n in files},'Route list consistent')
         check(not any(n.startswith('10 Extra Vehicles/') for n in names), 'No overlapping old city placement folder')
         check(payload == referenced, 'All payload files have one explicit install mapping')
@@ -133,24 +140,19 @@ def verify(path, schema=None):
         for (key,_,_,_),plugin in zip(ROUTES,route_plugins):
             check(plugin.find('files') is None and plugin.findtext('conditionFlags/flag')=='Yes' and plugin.find('conditionFlags/flag').get('name')=='route_'+key,'Route choice only sets its flag')
             check(plugin.find('typeDescriptor/type').get('name')=='Recommended','Every route pre-ticked')
-        arrive=routes_step.findall("optionalFileGroups/group[@name='Traffic when you arrive']/plugins/plugin")
-        check([(p.get('name'),p.findtext('conditionFlags/flag'),p.find('typeDescriptor/type').get('name')) for p in arrive]==
-              [('Already flying','Yes','Recommended'),('Starts empty','No','Optional')],'Cold start choice, already flying by default')
         patterns=root.findall('conditionalFileInstalls/patterns/pattern')
-        check(len(patterns)==2*len(ROUTES),'One conditional install per route and cold-start state')
+        check(len(patterns)==1 + 2*len(MODULAR_CHOICES) + len(ROUTES),'Conditional installs cover fixed features, modular checkboxes, and city routes')
         for key,label,_,files in ROUTES:
-            for flag,folder in (('Yes','Flying'),('No','Empty')):
-                match=[p for p in patterns if {(d.get('flag'),d.get('value')) for d in p.findall('dependencies/flagDependency')}=={('edition','Full'),('city_traffic','Yes'),('route_'+key,'Yes'),('coldstart',flag)}]
-                check(len(match)==1 and match[0].find('dependencies').get('operator')=='And','Route installs need Full Edition, City Traffic, the route and the cold-start state: '+label)
-                expected={TRAFFIC_DIR+n:f'11 Route Traffic/{folder}/{n}' for n in files if folder=='Flying' or n not in COLD_START_ONLY}
-                got={f.get('destination'):f.get('source') for f in match[0].findall('files/file')}
-                check(got==expected,'Route variant files: '+label+' '+folder)
-                for name in expected:
-                    data=archive.read(expected[name]).decode('utf-8')
-                    found=re.findall(r'(?m)^\s*start_on_route\s*=\s*(\d+)',data)
-                    if name[len(TRAFFIC_DIR):] in COLD_START_ONLY:check(not found,'Cold-start spots file has no route rule')
-                    elif folder=='Empty':check(found==['0'],'Starts-empty variant has start_on_route = 0: '+name)
-                    else:check(len(found)==1 and int(found[0])>0,'Already-flying variant keeps its cold start: '+name)
+            match=[p for p in patterns if {(d.get('flag'),d.get('value')) for d in p.findall('dependencies/flagDependency')}=={('edition','Full'),('city_traffic','Yes'),('route_'+key,'Yes')}]
+            check(len(match)==1 and match[0].find('dependencies').get('operator')=='And','Route installs need Full Edition, City Traffic and the route: '+label)
+            expected={TRAFFIC_DIR+n:f'11 Route Traffic/Flying/{n}' for n in files}
+            got={f.get('destination'):f.get('source') for f in match[0].findall('files/file')}
+            check(got==expected,'Route files: '+label)
+            for name in expected:
+                data=archive.read(expected[name]).decode('utf-8')
+                found=re.findall(r'(?m)^\s*start_on_route\s*=\s*(\d+)',data)
+                if name[len(TRAFFIC_DIR):] in COLD_START_ONLY:check(not found,'Cold-start spots file has no route rule')
+                else:check(len(found)==1 and int(found[0])>0,'Active route keeps its cold start: '+name)
         check(all(not f['default'] for f in features if f['id'] in ('PhysicalVtol','PhysicalAi','FreeRoll')),'Physical flight and free roll remain off by default')
         check(not next(f for f in features if f['id']=='Placement')['default'],'Retired randomizer compatibility key fixed off')
         core_files = {f.get('destination'): f.get('source') for f in full_plugin.findall('files/file')}

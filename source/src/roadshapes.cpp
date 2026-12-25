@@ -106,6 +106,7 @@ Data g_data;                       // written by the reader thread, then only re
 std::atomic<int> g_read{ 0 };      // 0 not started, 1 reading, 2 ready, 3 none
 std::shared_mutex g_lock;          // g_world
 World g_world;
+std::atomic<bool> g_hasInstances{ false };
 struct Active { const Frame* frame; float shift[3]; };
 struct Waiting { int mesh; const Active* city; int tries; ULONGLONG notBefore; };
 std::vector<std::unique_ptr<Active>> g_active;
@@ -159,12 +160,23 @@ void ReadShifts() {
     while (f >> city >> world >> s[0] >> s[1] >> s[2]) g_shifts[city + " " + world] = s;
 }
 void KeepShift(const std::string& key, const float* shift) {
+    if (const auto it = g_shifts.find(key); it != g_shifts.end() &&
+        std::fabs(it->second[0] - shift[0]) < 0.01f &&
+        std::fabs(it->second[1] - shift[1]) < 0.01f &&
+        std::fabs(it->second[2] - shift[2]) < 0.01f) return;
     g_shifts[key] = { shift[0], shift[1], shift[2] };
-    std::ofstream f(ShiftFile(), std::ios::trunc);
-    for (const auto& [k, s] : g_shifts) f << k << ' ' << s[0] << ' ' << s[1] << ' ' << s[2] << '\n';
+    auto copy = g_shifts;
+    std::thread([file = ShiftFile(), copy = std::move(copy)] {
+        static std::mutex writing; std::lock_guard one(writing);
+        const auto part = std::filesystem::path(file).concat(L".part");
+        { std::ofstream f(part, std::ios::trunc); if (!f) return;
+          for (const auto& [k, s] : copy) f << k << ' ' << s[0] << ' ' << s[1] << ' ' << s[2] << '\n'; }
+        std::error_code e; std::filesystem::rename(part, file, e);
+    }).detach();
 }
 void Restart() {
     g_anchorAt = 0; g_queue.clear(); g_next = 0; g_active.clear(); g_count = {};
+    g_hasInstances.store(false, std::memory_order_relaxed);
     std::unique_lock lk(g_lock); g_world.Reset(g_data.meshes.size());
 }
 void FindCities(ULONGLONG now) {
@@ -189,7 +201,7 @@ void FindCities(ULONGLONG now) {
 // True: finished with this entry (read, or given up).
 bool ReadOne(Waiting& w, ULONGLONG now) {
     const std::vector<std::pair<const Frame*, const float*>> city{ { w.city->frame, w.city->shift } };
-    if (const auto& have = g_shapes[std::size_t(w.mesh)]) { std::unique_lock lk(g_lock); g_world.Add(w.mesh, have, g_data, city); return true; }
+    if (const auto& have = g_shapes[std::size_t(w.mesh)]) { std::unique_lock lk(g_lock); g_world.Add(w.mesh, have, g_data, city); g_hasInstances.store(g_world.Instances() > 0, std::memory_order_relaxed); return true; }
     static std::vector<std::int16_t> pos(std::size_t(kMostPoints) * 3);
     static std::vector<std::uint16_t> idx(kMostIndices);
     const MeshRef& ref = g_data.meshes[std::size_t(w.mesh)];
@@ -213,6 +225,7 @@ bool ReadOne(Waiting& w, ULONGLONG now) {
     }
     g_shapes[std::size_t(w.mesh)] = shape; ++g_count.loaded;
     std::unique_lock lk(g_lock); g_world.Add(w.mesh, shape, g_data, city);
+    g_hasInstances.store(g_world.Instances() > 0, std::memory_order_relaxed);
     return true;
 }
 #include "roadshapes_far.inl"
@@ -269,7 +282,7 @@ bool Height(double x, double y, double zRef, double window, double& z, float* n)
 }
 
 void Note(double x, double y, double z) {
-    if (g_read != 2) return;
+    if (g_read != 2 || !g_hasInstances.load(std::memory_order_relaxed)) return;
     std::unique_lock lk(g_lock);
     const int mesh = g_world.Note(x, y, z);
     if (mesh >= 0) logger::Write("OBS system=world.roadshapes event=mesh_distrusted agreed=%d rays_through=%d at=%.1f,%.1f,%.1f mesh=%s reason=rays_go_through_it",

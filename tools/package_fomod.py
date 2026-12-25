@@ -69,16 +69,62 @@ SCHEMA_URL = 'https://raw.githubusercontent.com/Nexus-Mods/fomod-installer/maste
 PROFILE = 'SFSE/Plugins/FlyingVehicleOverhaul.features/'
 FEATURE_PAGES = ('Flight and Navigation','NPCs and Combat')  # 0.8.6: the streamlined menu (features.h InMenu); page names kept
 # Not offered: removed or development switches (written off) and the always-on features (written on; the DLL ignores them anyway).
-ALWAYS_ON = ('CombatAi','HoverOrDrive','VehicleDamage','HealthBars','StatusCard','Witnesses','NativeGround','WallPass')
+ALWAYS_ON = ('HoverOrDrive','NativeGround','WallPass')
 # Radar (1.3.0): a settings.ini-only test switch, not in the menu; written at its shipping default (on).
 # ScriptMode (1.3.1): toggled in the Traffic Manager, not in the menu; written at its default (off).
-FIXED_FEATURES = {'Placement':False,'PlacementMode':False,'DebugLog':False,'PhysicalAi':False,'Radar':True,'ScriptMode':False, **{name:True for name in ALWAYS_ON}}
+# Witnesses (1.4.0): removed from FVO; written off as a retired compatibility key.
+# RouteMarkers (1.4.0): removed from menu/installer to avoid baking persistent world lights into saves.
+FIXED_FEATURES = {'Placement':False,'PlacementMode':False,'DebugLog':False,'PhysicalAi':False,'Witnesses':False,'RouteMarkers':False,'Traffic':True,'Radar':True,'ScriptMode':False, **{name:True for name in ALWAYS_ON}}
 FEATURE_GROUPS = {
     'PhysicalVtol':FEATURE_PAGES[0], 'FlightAssist':FEATURE_PAGES[0], 'FreeRoll':FEATURE_PAGES[0],
-    'NpcVehicles':FEATURE_PAGES[1], 'Traffic':FEATURE_PAGES[1], 'RouteMarkers':'Route beacons', 'WallPass':None,
-    'HoverOrDrive':None, 'NativeGround':None, 'CombatAi':None, 'VehicleDamage':None, 'Witnesses':None, 'HealthBars':None, 'StatusCard':None,
+    'NpcVehicles':FEATURE_PAGES[1], 'Traffic':None,
+    'VehicleDamage':FEATURE_PAGES[1], 'CombatAi':FEATURE_PAGES[1],
+    'StatusCard':FEATURE_PAGES[0], 'HealthBars':FEATURE_PAGES[0],
+    'RouteMarkers':None, 'WallPass':None,
+    'HoverOrDrive':None, 'NativeGround':None, 'Witnesses':None,
     'PhysicalAi':None, 'Placement':None, 'PlacementMode':None, 'DebugLog':None, 'Radar':None, 'ScriptMode':None,
 }
+
+# Modular checkboxes on Page 2: (flag_key, label, description, feature_ids, recommended_on)
+MODULAR_CHOICES = (
+    ('npc_vehicles', 'NPCs Use Vehicles',
+     'NPCs board, drive, fly and fight in vehicles around the world. Uncheck for player-only flight and autopilot without NPC drivers.',
+     ('NpcVehicles',), True),
+    ('vehicle_combat', 'Vehicle Combat (Damage, Wrecks & Combat AI)',
+     'Vehicles take damage from weapons and crashes, hurt occupants, wreck at 0 health, and use full vehicle combat AI (dogfights, squads, morale). Uncheck for invincible vehicles and basic combat.',
+     ('VehicleDamage', 'CombatAi'), True),
+    ('vehicle_hud', 'Vehicle HUD (Status Card & Health Bars)',
+     'Shows the movable/resizable vehicle status card and vehicle health bars. Uncheck for a clean vanilla HUD.',
+     ('StatusCard', 'HealthBars'), True),
+    ('flight_assist', 'Flight Assist',
+     'Stabilizes drift and spin in Physical Flight and levels Free Roll near upright. Uncheck for raw unassisted momentum.',
+     ('FlightAssist',), True),
+    ('physical_flight', 'Physical Flight (Momentum & Banking)',
+     'Hover vehicles fly with thruster forces and torque on their native mass and inertia (speed builds and coasts, turns bank) for you and AI pilots. Uncheck for standard responsive hover.',
+     ('PhysicalVtol',), False),
+    ('free_roll', 'Free Roll (360-Degree Roll)',
+     'Allows full 360-degree aerobatic roll around your own axes. Uncheck to cap roll at 46 degrees with auto-leveling.',
+     ('FreeRoll',), False),
+)
+
+BINDINGS_PRESETS = (
+    ('standard', 'Standard FVO Controls',
+     'Full keyboard and controller bindings (V / L3 hover, Space / C climb & descend, Shift boost, T Auto, N summon, U follow/cover, F7 HUD & Traffic Manager; preserves G = Local Map in scanner). Applied once; later in-game rebinds are kept.',
+     'Recommended'),
+    ('minimal', 'Minimal / Flight-Only Keys (No Extra Hotkeys)',
+     'Binds only hover flight controls (hover toggle, climb, descend, boost, gear) and leaves all extra on-foot, NPC, and HUD hotkeys unbound so FVO never touches other keys.',
+     'Optional'),
+    ('keep', 'Keep Existing Keybinds',
+     'Leaves your saved bindings.ini completely untouched (best when upgrading).',
+     'Optional'),
+)
+
+
+def bindings_payload():
+    return {
+        f'35 Controls/{key}.ini': f'[bindings_preset]\nmode={key}\n'.encode('ascii')
+        for key, _, _, _ in BINDINGS_PRESETS
+    }
 
 
 def feature_definitions(source_dir):
@@ -176,16 +222,18 @@ def module_config(dependencies, features, route_texts):
                   destination='Docs/FlyingVehicleOverhaul-INSTALL.txt', priority='0')
     steps = ET.SubElement(root, 'installSteps', order='Explicit')
 
-    # Page 1: Full vs Lite Edition.
+    # Page 1: Full / Modular vs Lite Edition.
     step = ET.SubElement(steps, 'installStep', name='Edition')
     groups = ET.SubElement(step, 'optionalFileGroups', order='Explicit')
     editions = ET.SubElement(ET.SubElement(groups, 'group', name='Choose edition', type='SelectExactlyOne'),
                              'plugins', order='Explicit')
-    full = ET.SubElement(editions, 'plugin', name='Full Edition')
+    full = ET.SubElement(editions, 'plugin', name='Full / Modular Edition')
     ET.SubElement(full, 'description').text = (
-        'Complete mod: hover flight, physical flight (optional in Gameplay Options), autopilot, NPC vehicle pilots, '
-        'HUD, and optional Traffic Addon / City Placements on the next pages. Requires Steam Starfield 1.16.244 and its SFSE build. '
-        'When upgrading, replace your old FVO installation instead of enabling two copies.')
+        'Complete modular install: player hover flight (4 gears, boost, climb/descend, terrain following), autopilot '
+        '(summon, follow, cover, guard, scanner routes), Xbox idle hover-rumble filter, and full module selection on the next page. '
+        'Choose independently whether to enable NPCs Using Vehicles, Vehicle Combat (Damage, Wrecks & AI), Vehicle HUD, '
+        'Everyday Traffic, Physical Flight, Free Roll, Flight Assist, Control Presets, Traffic Addon, City Placements, and Patches. '
+        'Requires Steam Starfield 1.16.244 and its matching SFSE build. When upgrading, replace your previous FVO install.')
     ET.SubElement(full, 'image', path=HEADER_PATH)
     full_files = ET.SubElement(full, 'files')
     for name in (DLL, PILOTS):
@@ -195,20 +243,48 @@ def module_config(dependencies, features, route_texts):
 
     lite = ET.SubElement(editions, 'plugin', name='Lite Edition (Player Flight Only)')
     ET.SubElement(lite, 'description').text = (
-        'Player hover flight only: no ESM plugin, no NPC drivers, no city traffic, and no extra keybind changes. '
-        'Just your vehicle flying with hover toggle, climb, descend, boost, and gears. '
-        'Skips the addon and city route pages. Requires Steam Starfield 1.16.244 and its SFSE build.')
+        'Lightweight player hover flight only: hover toggle (V / L3), climb, descend, boost, and 4 gears. '
+        'No ESM plugin, no NPC drivers, no city traffic, no extra HUD cards, and no extra keybind swaps. '
+        'Skips the module, addon, and city route pages for a 1-click install. Requires Steam Starfield 1.16.244 and its matching SFSE build.')
     ET.SubElement(lite, 'image', path=HEADER_PATH)
     lite_files = ET.SubElement(lite, 'files')
     ET.SubElement(lite_files, 'file', source='01 Lite/'+DLL, destination=DLL, priority='0')
     ET.SubElement(ET.SubElement(lite, 'conditionFlags'), 'flag', name='edition').text = 'Lite'
     ET.SubElement(ET.SubElement(lite, 'typeDescriptor'), 'type', name='Optional')
 
-    # Page 2: Optional addons (Full Edition only).
-    step = ET.SubElement(steps, 'installStep', name='Optional addons')
+    # Page 2: Modular Features, Controls & Optional Addons (Full Edition only).
+    step = ET.SubElement(steps, 'installStep', name='Modules, Controls & Addons')
     ET.SubElement(ET.SubElement(step, 'visible', operator='And'), 'flagDependency', flag='edition', value='Full')
-    addons = ET.SubElement(ET.SubElement(ET.SubElement(step, 'optionalFileGroups', order='Explicit'),
-                                         'group', name='Optional addons', type='SelectAny'),
+    p2_groups = ET.SubElement(step, 'optionalFileGroups', order='Explicit')
+
+    modules = ET.SubElement(ET.SubElement(p2_groups, 'group', name='Core modules', type='SelectAny'), 'plugins', order='Explicit')
+    for flag_key, label, desc, _, rec_on in MODULAR_CHOICES:
+        plugin = ET.SubElement(modules, 'plugin', name=label)
+        ET.SubElement(plugin, 'description').text = desc
+        ET.SubElement(ET.SubElement(plugin, 'conditionFlags'), 'flag', name='mod_' + flag_key).text = 'On'
+        ET.SubElement(ET.SubElement(plugin, 'typeDescriptor'), 'type', name='Recommended' if rec_on else 'Optional')
+
+    setup = ET.SubElement(ET.SubElement(p2_groups, 'group', name='Gameplay settings mode', type='SelectExactlyOne'), 'plugins', order='Explicit')
+    for apply in (True, False):
+        plugin = ET.SubElement(setup, 'plugin', name='Apply module choices above' if apply else 'Keep existing gameplay settings')
+        ET.SubElement(plugin, 'description').text = (
+            'Applies the checked/unchecked Core modules above on your next game launch. Later in-game Gameplay Options changes stay saved until you change a module in this installer.'
+            if apply else
+            'Leaves your saved settings.ini untouched (a fresh install uses built-in defaults).')
+        files = ET.SubElement(plugin, 'files')
+        ET.SubElement(files, 'file', source='30 Feature Setup/' + ('Apply.ini' if apply else 'Keep.ini'), destination=PROFILE + 'mode.ini', priority='0')
+        ET.SubElement(ET.SubElement(plugin, 'conditionFlags'), 'flag', name='configure_features').text = 'Yes' if apply else 'No'
+        ET.SubElement(ET.SubElement(plugin, 'typeDescriptor'), 'type', name='Recommended' if apply else 'Optional')
+
+    controls = ET.SubElement(ET.SubElement(p2_groups, 'group', name='Controls and keybinds', type='SelectExactlyOne'), 'plugins', order='Explicit')
+    for key, label, desc, kind in BINDINGS_PRESETS:
+        plugin = ET.SubElement(controls, 'plugin', name=label)
+        ET.SubElement(plugin, 'description').text = desc
+        files = ET.SubElement(plugin, 'files')
+        ET.SubElement(files, 'file', source=f'35 Controls/{key}.ini', destination=PROFILE + 'bindings.preset.ini', priority='0')
+        ET.SubElement(ET.SubElement(plugin, 'typeDescriptor'), 'type', name=kind)
+
+    addons = ET.SubElement(ET.SubElement(p2_groups, 'group', name='Optional addons', type='SelectAny'),
                            'plugins', order='Explicit')
     traffic = ET.SubElement(addons, 'plugin', name='Traffic Addon')
     ET.SubElement(traffic, 'description').text = (
@@ -236,7 +312,7 @@ def module_config(dependencies, features, route_texts):
            'Remove the old Vehicles - Real.esm patch before selecting this replacement.',
            '20 Parked Vehicles Patch/'+PATCH, PATCH, dependencies[PATCH], ('Vehicles - Real.esm',))
 
-    # Page 3: City traffic routes + cold-start choice (Full Edition + Traffic Addon).
+    # Page 3: City traffic routes (Full Edition + Traffic Addon).
     step = ET.SubElement(steps, 'installStep', name='City traffic routes')
     visible = ET.SubElement(step, 'visible', operator='And')
     ET.SubElement(visible, 'flagDependency', flag='edition', value='Full')
@@ -248,28 +324,45 @@ def module_config(dependencies, features, route_texts):
         ET.SubElement(plugin,'description').text=route_description(label,description,route_texts[names[0]])+' Uncheck to omit this route from new playthrough setups. Existing setups keep their own copies; use the Traffic Manager to change them.'
         ET.SubElement(ET.SubElement(plugin,'conditionFlags'),'flag',name='route_'+key).text='Yes'
         ET.SubElement(ET.SubElement(plugin,'typeDescriptor'),'type',name='Recommended')
-    arrive = ET.SubElement(ET.SubElement(page3_groups, 'group', name='Traffic when you arrive', type='SelectExactlyOne'), 'plugins', order='Explicit')
-    for flag,label,text,kind in (('Yes','Already flying','Vehicles with seated drivers start on the routes, so a city has traffic as soon as you arrive. They are made once per save and reused.','Recommended'),
-                                 ('No','Starts empty','No vehicles are made: route traffic comes only from parked vehicles that NPCs walk to and take.','Optional')):
-        plugin=ET.SubElement(arrive,'plugin',name=label)
-        ET.SubElement(plugin,'description').text=text+' This is a default for new playthrough setups; existing routes retain their current settings.'
-        ET.SubElement(ET.SubElement(plugin,'conditionFlags'),'flag',name='coldstart').text=flag
-        ET.SubElement(ET.SubElement(plugin,'typeDescriptor'),'type',name=kind)
 
-    # Each chosen route installs its file(s) in the variant the cold-start choice picked.
+    # Conditional file installs: modular feature flags + fixed features + city routes.
     conditional=ET.SubElement(ET.SubElement(root,'conditionalFileInstalls'),'patterns')
+    feat_by_id = {f['id']: f for f in features}
+    # Fixed features when Full Edition + Apply module choices is chosen.
+    fixed_pat = ET.SubElement(conditional, 'pattern')
+    fixed_deps = ET.SubElement(fixed_pat, 'dependencies', operator='And')
+    ET.SubElement(fixed_deps, 'flagDependency', flag='edition', value='Full')
+    ET.SubElement(fixed_deps, 'flagDependency', flag='configure_features', value='Yes')
+    fixed_files = ET.SubElement(fixed_pat, 'files')
+    for f in features:
+        if f['configurable']:
+            continue
+        state = 'On' if FIXED_FEATURES[f['id']] else 'Off'
+        ET.SubElement(fixed_files, 'file', source=f"40 Features/{f['id']}/{state}.ini",
+                      destination=PROFILE + f['section'] + '.' + f['key'] + '.ini', priority='0')
+    # Modular checkboxes: On when checked, Off when unchecked (value='').
+    for flag_key, _, _, feature_ids, _ in MODULAR_CHOICES:
+        for flag_val, state in (('On', 'On'), ('', 'Off')):
+            pat = ET.SubElement(conditional, 'pattern')
+            deps = ET.SubElement(pat, 'dependencies', operator='And')
+            ET.SubElement(deps, 'flagDependency', flag='edition', value='Full')
+            ET.SubElement(deps, 'flagDependency', flag='configure_features', value='Yes')
+            ET.SubElement(deps, 'flagDependency', flag='mod_' + flag_key, value=flag_val)
+            mfiles = ET.SubElement(pat, 'files')
+            for fid in feature_ids:
+                f = feat_by_id[fid]
+                ET.SubElement(mfiles, 'file', source=f"40 Features/{fid}/{state}.ini",
+                              destination=PROFILE + f['section'] + '.' + f['key'] + '.ini', priority='0')
+    # Each chosen route installs its active flying route file(s).
     for key,label,description,names in ROUTES:
-        for flag,folder in VARIANTS:
-            chosen=[name for name in names if folder=='Flying' or name not in COLD_START_ONLY]
-            pattern=ET.SubElement(conditional,'pattern')
-            deps=ET.SubElement(pattern,'dependencies',operator='And')
-            ET.SubElement(deps,'flagDependency',flag='edition',value='Full')
-            ET.SubElement(deps,'flagDependency',flag='city_traffic',value='Yes')
-            ET.SubElement(deps,'flagDependency',flag='route_'+key,value='Yes')
-            ET.SubElement(deps,'flagDependency',flag='coldstart',value=flag)
-            files=ET.SubElement(pattern,'files')
-            for name in chosen:
-                ET.SubElement(files,'file',source=f'11 Route Traffic/{folder}/{name}',destination=TRAFFIC_DIR+name,priority='0')
+        pattern=ET.SubElement(conditional,'pattern')
+        deps=ET.SubElement(pattern,'dependencies',operator='And')
+        ET.SubElement(deps,'flagDependency',flag='edition',value='Full')
+        ET.SubElement(deps,'flagDependency',flag='city_traffic',value='Yes')
+        ET.SubElement(deps,'flagDependency',flag='route_'+key,value='Yes')
+        files=ET.SubElement(pattern,'files')
+        for name in names:
+            ET.SubElement(files,'file',source=f'11 Route Traffic/Flying/{name}',destination=TRAFFIC_DIR+name,priority='0')
     return xml_bytes(root)
 
 
@@ -411,10 +504,10 @@ validation.
                '10 City Placements/'+CITY: inputs[CITY],
                '11 Route Traffic/'+CITY_DLL: inputs[CITY_DLL],
                '11 Route Traffic/'+ROUTE_GUIDE: inputs[ROUTE_GUIDE]}
+    entries.update(feature_payload(features))
+    entries.update(bindings_payload())
     for name,data in route_texts.items():
         entries['11 Route Traffic/Flying/'+name]=data
-        if name not in COLD_START_ONLY:
-            entries['11 Route Traffic/Empty/'+name]=starts_empty(name,data)
     output.mkdir(parents=True, exist_ok=True)
     archive = output/f'FlyingVehicleOverhaul-{version}-FOMOD.zip'
     write_zip(archive, entries)
