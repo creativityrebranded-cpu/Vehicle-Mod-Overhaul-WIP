@@ -18,6 +18,8 @@ TRAFFIC_ADDON_VERSION = '1.0.0'  # API 13 retained for prior-version compatibili
 CITY_DLL = 'SFSE/Plugins/FVO_Traffic.dll'  # FVO Traffic (was FVO_CityPlacements.dll before 2026-10-29)
 OLD_CITY_DLL = 'SFSE/Plugins/FVO_CityPlacements.dll'  # never install both
 CITY_TRAFFIC = 'SFSE/Plugins/FVO_Traffic/NewAtlantis.ini'
+LIVING_CAPITAL_ESM = 'checker_NewAtlantisLivingCapital.esm'
+LIVING_CAPITAL_ROUTE = 'NewAtlantis-LivingCapital.ini'
 ROUTE_GUIDE = 'SFSE/Plugins/FVO_Traffic/HOW-TO-MAKE-ROUTES.txt'
 TRAFFIC_DIR = 'SFSE/Plugins/FVO_Traffic/'
 HEADER_IMAGE = 'fomod/images/header.png'  # 0.9.0: the banner (docs/images/fomod-header.png)
@@ -25,12 +27,9 @@ HEADER_PATH = r'fomod\images\header.png'  # as FOMOD files usually write it
 # 0.9.0: one installer choice per city route (the user: "the routes for each city and make it in the fomod capable of
 # selecting which you want"). key, label, description (None: made from the file), files.
 ROUTES = (
-    ('NewAtlantisRing', 'New Atlantis: Ring',
-     'The slanted ring round New Atlantis: high over the MAST, low over the spaceport, with four exits and landing places.',
-     ('NewAtlantis.ini', 'NewAtlantis-ColdStart.ini')),
-    ('NewAtlantisLoop', 'New Atlantis: District loop',
-     'A 3D loop through the spaceport, commercial district, embassies, lodge and residential areas, 25 m over the rooftops.',
-     ('NewAtlantis-3D.ini',)),
+    ('NewAtlantis', 'New Atlantis',
+     'Traffic routes for New Atlantis (uses Living Capital routes when the Living Capital patch is selected, otherwise the vanilla ring and district loop).',
+     ('NewAtlantis.ini', 'NewAtlantis-ColdStart.ini', 'NewAtlantis-3D.ini')),
     ('AkilaCity', 'Akila City', None, ('AkilaCity.ini',)),
     ('Cydonia', 'Cydonia', None, ('Cydonia.ini',)),
     ('EleosRetreat', 'Eleos Retreat', None, ('EleosRetreat.ini',)),
@@ -43,6 +42,7 @@ ROUTES = (
 )
 COLD_START_ONLY = ('NewAtlantis-ColdStart.ini',)  # spawn spots only: not installed when traffic starts empty
 ROUTE_FILES = tuple(TRAFFIC_DIR+name for _, _, _, files in ROUTES for name in files)
+ALL_ROUTE_INPUTS = ROUTE_FILES + (TRAFFIC_DIR + LIVING_CAPITAL_ROUTE,)
 VARIANTS = (('Yes', 'Flying'), ('No', 'Empty'))  # coldstart flag -> payload folder under '11 Route Traffic/'
 
 
@@ -309,6 +309,17 @@ def module_config(dependencies, features, route_texts):
            'Requires active: '+', '.join(dependencies[PATCH])+'. '
            'Remove the old Vehicles - Real.esm patch before selecting this replacement.',
            '20 Parked Vehicles Patch/'+PATCH, PATCH, dependencies[PATCH], ('Vehicles - Real.esm',))
+    lc_patch = ET.SubElement(addons, 'plugin', name='Living Capital New Atlantis routes patch')
+    ET.SubElement(lc_patch, 'description').text = (
+        'Replaces the default New Atlantis traffic routes with the Living Capital road and skyway network '
+        '(Ring road, Skyway, Crescent, Bay hop). Requires Traffic Addon and active ' + LIVING_CAPITAL_ESM + '.')
+    ET.SubElement(ET.SubElement(lc_patch, 'conditionFlags'), 'flag', name='living_capital_patch').text = 'Yes'
+    lc_typed = ET.SubElement(ET.SubElement(lc_patch, 'typeDescriptor'), 'dependencyType')
+    ET.SubElement(lc_typed, 'defaultType', name='NotUsable')
+    lc_pat = ET.SubElement(ET.SubElement(lc_typed, 'patterns'), 'pattern')
+    lc_deps = ET.SubElement(lc_pat, 'dependencies', operator='And')
+    ET.SubElement(lc_deps, 'fileDependency', file=LIVING_CAPITAL_ESM, state='Active')
+    ET.SubElement(lc_pat, 'type', name='Recommended')
 
     # Page 3: City traffic routes (Full Edition + Traffic Addon).
     step = ET.SubElement(steps, 'installStep', name='City traffic routes')
@@ -352,7 +363,29 @@ def module_config(dependencies, features, route_texts):
                 ET.SubElement(mfiles, 'file', source=f"40 Features/{fid}/{state}.ini",
                               destination=PROFILE + f['section'] + '.' + f['key'] + '.ini', priority='0')
     # Each chosen route installs its active flying route file(s).
+    # For New Atlantis, Living Capital patch replaces the vanilla New Atlantis routes when selected.
     for key,label,description,names in ROUTES:
+        if key == 'NewAtlantis':
+            # Vanilla New Atlantis (Living Capital patch NOT selected)
+            pattern=ET.SubElement(conditional,'pattern')
+            deps=ET.SubElement(pattern,'dependencies',operator='And')
+            ET.SubElement(deps,'flagDependency',flag='edition',value='Full')
+            ET.SubElement(deps,'flagDependency',flag='city_traffic',value='Yes')
+            ET.SubElement(deps,'flagDependency',flag='route_NewAtlantis',value='Yes')
+            ET.SubElement(deps,'flagDependency',flag='living_capital_patch',value='')
+            files=ET.SubElement(pattern,'files')
+            for name in names:
+                ET.SubElement(files,'file',source=f'11 Route Traffic/Flying/{name}',destination=TRAFFIC_DIR+name,priority='0')
+            # Living Capital New Atlantis (Living Capital patch selected)
+            lc_pattern=ET.SubElement(conditional,'pattern')
+            lc_deps=ET.SubElement(lc_pattern,'dependencies',operator='And')
+            ET.SubElement(lc_deps,'flagDependency',flag='edition',value='Full')
+            ET.SubElement(lc_deps,'flagDependency',flag='city_traffic',value='Yes')
+            ET.SubElement(lc_deps,'flagDependency',flag='route_NewAtlantis',value='Yes')
+            ET.SubElement(lc_deps,'flagDependency',flag='living_capital_patch',value='Yes')
+            lc_files=ET.SubElement(lc_pattern,'files')
+            ET.SubElement(lc_files,'file',source=f'11 Route Traffic/Flying/{LIVING_CAPITAL_ROUTE}',destination=TRAFFIC_DIR+LIVING_CAPITAL_ROUTE,priority='0')
+            continue
         pattern=ET.SubElement(conditional,'pattern')
         deps=ET.SubElement(pattern,'dependencies',operator='And')
         ET.SubElement(deps,'flagDependency',flag='edition',value='Full')
@@ -388,7 +421,7 @@ def build(data_dir, source_dir, sfse_dir, output, version, schema=None, test_res
         raise ValueError('Invalid version label')
     if not (sfse_dir/'sfse/PluginAPI.h').is_file():
         raise FileNotFoundError('SFSE headers missing: '+str(sfse_dir))
-    inputs = {name: (data_dir/name).read_bytes() for name in (DLL, LITE_DLL, PILOTS, FOLLOWER_PEX, PATCH, CITY, CITY_DLL, ROUTE_GUIDE, *ROUTE_FILES)}
+    inputs = {name: (data_dir/name).read_bytes() for name in (DLL, LITE_DLL, PILOTS, FOLLOWER_PEX, PATCH, CITY, CITY_DLL, ROUTE_GUIDE, *ALL_ROUTE_INPUTS)}
     if inputs[DLL][:2] != b'MZ' or inputs[LITE_DLL][:2] != b'MZ':
         raise ValueError('Expected Windows DLLs for Full and Lite builds')
     if b'Installer features:' not in inputs[DLL]:
@@ -405,7 +438,7 @@ def build(data_dir, source_dir, sfse_dir, output, version, schema=None, test_res
     dependencies = {name: masters(inputs[name]) for name in (PILOTS, PATCH, CITY)}
     if dependencies[PILOTS] != ['Starfield.esm']:
         raise ValueError('Core pilot plugin acquired new dependencies; review installer requirements')
-    route_texts = {name[len(TRAFFIC_DIR):]: inputs[name] for name in ROUTE_FILES}
+    route_texts = {name[len(TRAFFIC_DIR):]: inputs[name] for name in ALL_ROUTE_INPUTS}
     config = module_config(dependencies, features, route_texts)
     if schema is not None:
         from lxml import etree

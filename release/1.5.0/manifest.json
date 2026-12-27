@@ -245,7 +245,7 @@
   "schema_source": null,
   "schema_sha256": null,
   "fomod": {
-    "fomod/ModuleConfig.xml": "9dfc1da08c17d759e91fa241df64e47112fa08edb3c2c297a782115d4dc57f18",
+    "fomod/ModuleConfig.xml": "b7f156fce2c6a2324ed90c51cb4e1db0550ef49bbce29021e7cf609d7972b4d6",
     "fomod/info.xml": "32fb9a0a4141ea823dbf42a7fd8e6b3fd4f3fbfeb73cbf79fcd25788a29efcff",
     "fomod/images/header.png": "fc6000be10cb7f620e0edff0ce5b6b480569c72c3f1068ccc00a9d708881d45e",
     "fomod/features.json": "b46b11fb1440519702f360316fb0c8a79d793ea4f9012668b7dbbf7bc2090260",
@@ -304,7 +304,8 @@
     "11 Route Traffic/Flying/Neon.ini": "4b42fa7508295da2c6748d83bb2e392934132fede21f64add875670d1583ee57",
     "11 Route Traffic/Flying/NewHomestead.ini": "5266ac1d1440fb1e0e10724a556b96d0cffb4a751479d1640759ccb52b7c24ea",
     "11 Route Traffic/Flying/Paradiso.ini": "90c63e3eb8eec78d600f5c79cce5ebe9ccb4a63c3c52fa37b3e65ca2d83dfa00",
-    "11 Route Traffic/Flying/RedMile.ini": "c84c31b2a74aa5b5423187b5e38f9416430b86bdf96c2613b519dbef8508d37a"
+    "11 Route Traffic/Flying/RedMile.ini": "c84c31b2a74aa5b5423187b5e38f9416430b86bdf96c2613b519dbef8508d37a",
+    "11 Route Traffic/Flying/NewAtlantis-LivingCapital.ini": "0fc8a040dc2b78dd25e56b8a96da0b8756bf0f1a3377f1cd6ddbe44c89674565"
   },
   "source": {
     "plugin/src/abandonrules.h": "bb2257c2a25de36c173f010cea00243cd340a8dfa7c1153868e47a1586b70a39",
@@ -1000,7 +1001,7 @@
     "ref/sfse/xbyak/xbyak/xbyak_bin2hex.h": "3ff19610912900126361370e74b629aa8ee95341936507aa85d8571d09e1afab",
     "ref/sfse/xbyak/xbyak/xbyak_mnemonic.h": "3e550322aa649a87c32cedf646f00b4e2b3c1920deb95860a0066f608a6dc134",
     "ref/sfse/xbyak/xbyak/xbyak_util.h": "01cb66547ca233891e36011a7d0f2a648c0bb2ba105c3af4be95e00cef221a87",
-    "tools/package_fomod.py": "ebc585730f08617cc650859a5f4aa48aeb11b92187abddb94cadd9cadd472693",
+    "tools/package_fomod.py": "b34f18a257ed986e224cf43f78a3068b383719c7d171764bc4efff032646aa9c",
     "tools/verify_fomod.py": "3eb7aacbd8d7c6d2efc98a6a6e94d779eab51e814ba70707d8b67661b0b34f9b",
     "tools/verify_fomod_native.cjs": "f97716286394a63b602bbe10c73b8a38c1c0d90b603d17b57dfdb8e93907b155",
     "tools/package_release.py": "d1887a2041d17809eeda46373549fde8c0c365f865506a1f179317c5801d7f07",
@@ -1011,7 +1012,7 @@
     "Docs/TRAFFIC_PLAYTHROUGHS.md": "7776a75199161ca4799dd826564503ce98913d1588748ff09f64f0862f7b1875",
     "Docs/DEVELOPMENT_MANDATE.md": "38ac24e52114988c93820993663312857c6134c5f4a6f857957e1e21c21a09df",
     "Docs/ROAD_NETWORK.md": "1421eb0fc645128d48b5d566071827784315816d31afc71832804b76e21abb8e",
-    "Docs/RELEASE_1.5.0.md": "0f14d6e6858263917c0cf2cc317c1d5656f4f823061cadbf66d46b68e1ce95f7",
+    "Docs/RELEASE_1.5.0.md": "5a0d407cdd9c7fcba41bab87b832ce0dc379deaefa4a676deea0f4d702d02740",
     "README.txt": "5625debce7b32802c51d9597b8851f9064efd9dd5346aacd3bcf4619d408a3d1"
   }
 }
