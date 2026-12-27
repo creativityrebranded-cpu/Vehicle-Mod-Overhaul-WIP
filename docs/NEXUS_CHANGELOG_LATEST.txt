@@ -1,16 +1,20 @@
 Changelog 1.5.0:
-- Unified ground and air AI driving under one controller with smooth near and far traffic handoff.
+- Added Lite Edition for player hover flight only with no ESM, no NPC drivers, no city traffic, and no extra hotkeys.
 - Added Garage system with a vehicle picker, custom names, paint, and theft bounty rules.
-- Added one-button follower vehicle control on Up: tap to get in, hold to get out, double tap on a vehicle to give it to them or take it back.
-- Followers now bring their far vehicles out of sight without using your summon.
-- Redesigned the F7 Traffic Manager layout with cleaner panels, route snapping, smoothing, and shared default routes.
-- Reorganized Gameplay Options into grouped feature switches and key bindings with Garage and Follower toggles.
-- Updated the FOMOD installer with Garage and Follower switches, bundled follower script, and in-game-only key rebinding.
-- Retired route lights while keeping automatic cleanup for older saves.
+- Added airborne thruster visuals to all flight modes.
+- Replaced Controls-page bindings with grouped feature switches and keybinds inside Gameplay Options > Flying Vehicle Overhaul.
+- Replaced separate near and far AI driving paths with one unified ground and air controller and smooth near-to-far handoff.
+- Replaced multi-key follower commands with one-button control on Up: tap to get in, hold to get out, double tap to assign a vehicle, with out-of-sight fetch.
+- Replaced the old FOMOD with a 3-page modular installer featuring Full or Lite Edition, Garage and Follower switches, and per-city routes.
+- Redesigned the F7 Traffic Manager with cleaner panels, road snapping, route smoothing, and shared default routes.
+- Retired route stop lights with automatic cleanup for older saves, and retired Crash Witnesses.
 
 Fixes:
-- Parked and follower vehicles no longer take off to reach someone standing next to them.
-- Fixed Garage panel mouse-wheel scrolling, Summon action, controller navigation, and null-base crash guard.
-- Fixed far traffic stalling on 16 GB systems under low free RAM when commit memory is still available.
-- Fixed follower stop state across game pauses and saved hover restore when a vehicle ID is renumbered on load.
-- Fixed theft tracking and follower state reset across save loads.
+- Fixed keybind menu freeze when changing controls.
+- Fixed G key not opening Local Map in scanner.
+- Fixed missing keybindings in Gameplay Options.
+- Fixed Auto Taxi prompt not showing when no map marker is set.
+- Fixed persistent route stop lights staying in saves.
+- Fixed continuous Xbox controller hover rumble.
+- Fixed vehicle dismount freeze.
+- Fixed low-memory streaming crash and far traffic stalling on 16 GB systems.
