@@ -1,4 +1,7 @@
 #include "shipmodel.h"
+#include "vehiclerecord.h"
+#include "handoffstage.h"
+#include <string>
 
 #include "addresses.h"
 #include "game.h"
@@ -8,10 +11,20 @@
 
 #if defined(SP_FEATURE_VEHICLE) && !defined(FVO_RELEASE)
 #include "farmover.h"
+#include "virtualdriver.h"
+#include "trafficprofile.h"
+#include <algorithm>
+#include <filesystem>
+#include <fstream>
+#include <unordered_map>
+#include "notify.h"
 #include "fvopaths.h"
 #include "playclock.h"
 #include "runtimeforms.h"
 #include "vehicleflight.h"
+#include "virtualphysics.h"
+#include "virtualworld.h"
+#include "handoffledger.h"
 #include "vehiclekeep.h"
 #include <unordered_set>
 #endif
@@ -24,6 +37,7 @@
 #include <cstdint>
 #include <cstring>
 #include <mutex>
+#include <set>
 #include <vector>
 
 namespace shipmodel
@@ -816,6 +830,493 @@ namespace shipmodel
 		g_shared.reset = true;
 	}
 
+#ifndef FVO_RELEASE
+	namespace
+	{
+		// Drawn drivers (notes/VIRTUAL_DRIVER_DESIGN_20261226.md). A template is a detached copy of a seated traffic driver; each
+		// car gets one copy of a template, kept and re-attached (the engine clone leaks, and a held node survives a model reload).
+		struct Template { std::uintptr_t clone = 0; std::uint32_t base = 0; };
+		struct DrawnCar
+		{
+			struct { bool copyUp = false; } sw;  // the copy is attached (hidden unless shown)
+			bool shown = false;
+			std::uintptr_t clone = 0, root = 0;
+			std::uintptr_t anchor = 0;       // the node that holds the hull: the copy hangs from it and moves as it moves
+			std::uintptr_t own = 0;          // a clone of this car's own seated driver: the copy wears what they wear
+			std::uint32_t ownDriver = 0;
+			bool rail = false;               // a rail moves the car now
+			const char* broken = nullptr;    // the standing rule it breaks now (watch only)
+			float seatAt[16] = {};           // the seat in the car's model when the copy went on (reports)
+			float anchorAt[3] = {};          // where that node sat in the car when the copy went on
+			std::uintptr_t seatKeyword = 0;
+			std::uint32_t base = 0, seated = 0, dead = 0, outside = 0, hiddenDriver = 0;
+			std::vector<std::uintptr_t> hidden;  // the real driver's parts hidden by the test key
+			ULONGLONG seatedSince = 0, seenAt = 0, retryAt = 0;
+			bool forced = false, listed = false;
+		};
+		std::mutex g_drawLock;
+		std::vector<DriverCar> g_drawList;   // newest facts from npcvehicles
+		bool g_drawFresh = false;
+		struct DrawAsk { std::uint32_t vehicle; std::string step; };  // a report asked for by the swap test
+		std::vector<DrawAsk> g_drawKeys;
+		std::unordered_map<std::uint32_t, DrawnCar> g_drawn;
+		std::unordered_map<std::uint32_t, bool> g_wantCopy;          // the engine's order (g_drawLock)
+		std::unordered_map<std::uint32_t, DriverView> g_driverViews;  // what is really there (g_drawLock)
+		std::vector<Template> g_templates;
+		std::wstring g_neverFile;
+		ULONGLONG g_drawStep = 0, g_drawSummary = 0;
+		constexpr std::size_t kMaxTemplates = 8, kMaxDrawn = 96;
+		constexpr ULONGLONG kTemplateSitMs = 2000;
+
+		// The engine's form lookup (as npcvehicles.cpp RefById); a reused or gone id answers 0.
+		std::uintptr_t CopyRef(std::uint32_t id)
+		{
+			if (!id) return 0;
+			__try {
+				const auto r = reinterpret_cast<std::uintptr_t (*)(std::uint32_t)>(game::Base() + addr::kLookupFormById)(id);
+				return r && *reinterpret_cast<std::uint32_t*>(r + off::kFormId) == id ? r : 0;
+			}
+			__except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
+		}
+
+		void CopyCensus(const char* stage, std::uintptr_t tree)
+		{
+			int nodes = 0, hidden = 0, named = 0;
+			char names[600]{};
+			Walk(tree, 0, 32, [&](std::uintptr_t o, int depth) {
+				++nodes;
+				if (At<std::uint64_t>(o, kFlags) & 1) ++hidden;
+				char n[64];
+				if (depth <= 2 && named < 24 && ReadName(o, n, sizeof(n))) {
+					strncat_s(names, n, _TRUNCATE);
+					strncat_s(names, (At<std::uint64_t>(o, kFlags) & 1) ? "(hidden)," : ",", _TRUNCATE);
+					++named;
+				}
+			});
+			logger::Write("OBS system=drivercopy event=census stage=%s nodes=%d hidden=%d names=%s", stage, nodes, hidden, names);
+		}
+
+		std::uintptr_t CallSeatNode(std::uintptr_t fn, std::uintptr_t ref, std::uintptr_t keyword)
+		{
+			__try { return reinterpret_cast<std::uintptr_t (*)(std::uintptr_t, std::uintptr_t)>(fn)(ref, keyword); }
+			__except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
+		}
+
+		// Where the game would seat a driver in this vehicle, relative to its model: the game's own seat marker, any vehicle.
+		bool SeatLocal(std::uintptr_t ref, std::uintptr_t root, std::uintptr_t keyword, float local[16])
+		{
+			static const unsigned char kHead[] = { 0x48,0x89,0x54,0x24,0x10,0x53,0x56,0x57,0x48,0x83,0xEC,0x40 };
+			const auto fn = game::Base() + addr::kSeatMarkerNode;
+			static const bool ok = std::memcmp(reinterpret_cast<const void*>(game::Base() + addr::kSeatMarkerNode), kHead, sizeof kHead) == 0;
+			const auto id = At<std::uint32_t>(ref, off::kFormId);
+			if (!ok || !keyword) {
+				logger::Write("OBS system=drivercopy event=seat_refused vehicle=%08X reason=%s", id, ok ? "no_driver_seat" : "game_code_differs");
+				return false;
+			}
+			logger::Write("OBS system=drivercopy event=seat_call vehicle=%08X keyword=%llX", id, static_cast<unsigned long long>(keyword));
+			const auto node = CallSeatNode(fn, ref, keyword);
+			logger::Write("OBS system=drivercopy event=seat_done vehicle=%08X node=%llX", id, static_cast<unsigned long long>(node));
+			if (!node) return false;
+			char name[96]{};
+			ReadName(node, name, sizeof(name));
+			const bool made = virtualdriver::Relative(reinterpret_cast<const float*>(root + kWorldRotate), reinterpret_cast<const float*>(node + kWorldRotate), local);
+			logger::Write("OBS system=drivercopy event=seat_node vehicle=%08X name=%s ok=%d offset=%.2f,%.2f,%.2f facing=%.3f,%.3f parent_is_root=%d",
+				id, name, int(made), made ? local[12] : 0, made ? local[13] : 0, made ? local[14] : 0, made ? local[0] : 0, made ? local[1] : 0,
+				int(At<std::uintptr_t>(node, kParent) == root));
+			return made;
+		}
+
+		void Redraw(std::uintptr_t node)
+		{
+			static const unsigned char kDirty[] = { 0x48,0x81,0x89,0x18,0x01,0x00,0x00,0x00,0x00,0x00,0x20,0x48,0x8B,0x41,0x38,0x48 };
+			if (std::memcmp(reinterpret_cast<const void*>(game::Base() + off::kMarkRenderDirty), kDirty, sizeof kDirty) == 0)
+				reinterpret_cast<void (*)(std::uintptr_t)>(game::Base() + off::kMarkRenderDirty)(node);
+		}
+
+		std::uint32_t BaseId(std::uintptr_t ref)
+		{
+			const auto base = At<std::uintptr_t>(ref, 0x98);
+			return base ? At<std::uint32_t>(base, off::kFormId) : 0;
+		}
+
+		// Nobody is drawn in this car again: its driver died, or you took it. On the vehicle's record.
+		void MarkDead(std::uint32_t vehicle, std::uint32_t base)
+		{
+			std::lock_guard record(vehiclerecord::Lock());
+			auto& car = vehiclerecord::Records().At(vehicle);
+			if (!car.base) car.base = base;
+			if (car.base == base) car.marks |= vehiclerecord::DriverDied;
+		}
+		bool NobodyDrawn(std::uint32_t vehicle, std::uint32_t base)
+		{
+			std::lock_guard record(vehiclerecord::Lock());
+			const auto* car = vehiclerecord::Records().Find(vehicle);
+			return car && car->Is(vehiclerecord::DriverDied) && car->base == base;
+		}
+
+		// Saves from before the vehicle record listed the cars whose driver died in the traffic folder: read, never written again.
+		void ReadOldDead()
+		{
+			const auto dir = trafficprofile::Routes();
+			if (dir.empty()) return;
+			const auto file = dir + L"\\virtualdrivers.txt";
+			if (file == g_neverFile) return;
+			g_neverFile = file;
+			std::ifstream in{ std::filesystem::path(file) };
+			std::uint32_t vehicle = 0, base = 0; int read = 0;
+			std::lock_guard record(vehiclerecord::Lock());
+			while (in >> std::hex >> vehicle >> base) { MarkDead(vehicle, base); ++read; }
+			if (read) logger::Write("OBS system=drivercopy event=old_record_read dead=%d", read);
+		}
+
+		// The copy moves with the hull, whatever moves the hull (physics, far movement, damage): it hangs from the node that holds
+		// the car's largest drawn mesh. (2026-12-26: hung from the model's base node, a wrecked car came away from it.)
+		std::uintptr_t HullNode(std::uintptr_t root, float& radius)
+		{
+			std::uintptr_t anchor = root;
+			radius = 0;
+			Walk(root, 0, 16, [&](std::uintptr_t o, int depth) {
+				if (depth == 0 || AsNode(o) || (At<std::uint64_t>(o, kFlags) & 1)) return;
+				const float r = At<float>(o, kBound + 0xC);
+				const auto parent = At<std::uintptr_t>(o, kParent);
+				if (std::isfinite(r) && r > radius && r < 100.0f && parent) { radius = r; anchor = parent; }
+			});
+			return anchor;
+		}
+
+		bool InTree(std::uintptr_t root, std::uintptr_t node)
+		{
+			for (int i = 0; node && i < 32; ++i) {
+				if (node == root) return true;
+				node = At<std::uintptr_t>(node, kParent);
+			}
+			return false;
+		}
+
+		// Still on the same car model, on a hull node that is still part of it. The anchor is only read after the model matches.
+		bool Holds(const DrawnCar& car, std::uintptr_t root)
+		{
+			return root && root == car.root && InTree(root, car.anchor) && At<std::uintptr_t>(car.clone, kParent) == car.anchor;
+		}
+
+		// The seated real driver, for the engine to swap against the stand-in.
+		handoffstage::Part RealDriver(DrawnCar& car, bool hide)
+		{
+			const auto driver = CopyRef(hide ? car.seated : car.hiddenDriver);
+			const auto root = driver ? Root3D(driver) : 0;
+			return { root ? AsNode(root) : 0 };
+		}
+
+		void HideReal(DrawnCar& car, bool hide)
+		{
+			const auto part = RealDriver(car, hide);
+			handoffstage::Swap(0, &part, 1, hide, car.hidden);
+			car.hiddenDriver = hide && part.node ? car.seated : 0;
+		}
+
+		void Detach(std::uint32_t vehicle, DrawnCar& car, const char* why)
+		{
+			if (!car.sw.copyUp) return;
+			HideReal(car, false);  // the same step: the real driver shows and the copy goes
+			const auto ref = CopyRef(vehicle);
+			const auto root = ref ? Root3D(ref) : 0;
+			if (Holds(car, root)) {
+				At<std::uint64_t>(car.clone, kFlags) |= 1;  // hidden first: nothing of it stays drawn
+				Redraw(car.clone);
+				VFn<void (*)(std::uintptr_t, std::uintptr_t)>(car.anchor, kVDetachChild)(car.anchor, car.clone);
+				Redraw(car.anchor);
+				Redraw(root);
+				logger::Write("OBS system=drivercopy event=removed vehicle=%08X still_attached=%d", vehicle, int(At<std::uintptr_t>(car.clone, kParent) != 0));
+			}
+			car.sw.copyUp = car.shown = false;
+			logger::Write("OBS system=drivercopy event=copy_removed vehicle=%08X why=%s", vehicle, why);
+		}
+
+		void Attach(std::uint32_t vehicle, DrawnCar& car, std::uintptr_t ref, std::uintptr_t root, ULONGLONG now, int& budget)
+		{
+			if (now < car.retryAt || budget <= 0) return;
+			if (!car.clone) {
+				std::uintptr_t source = car.own;
+				if (!source) {
+					if (car.seated) return;  // a driver is there: wait for their own look, never another's
+					for (const auto& t : g_templates) if (t.base == car.base) { source = t.clone; break; }
+					if (!source && !g_templates.empty()) source = g_templates[vehicle % g_templates.size()].clone;
+					if (!source) return;  // no real driver has been seen seated yet
+				}
+				int stripped = 0;
+				car.clone = CloneTree(source, &stripped);
+				if (!car.clone) { car.retryAt = now + 10000; logger::Write("OBS system=drivercopy event=clone_failed vehicle=%08X", vehicle); return; }
+			}
+			--budget;
+			float seat[16]{};
+			if (!SeatLocal(ref, root, car.seatKeyword, seat)) { car.retryAt = now + 10000; return; }
+			float radius = 0;
+			const auto anchor = HullNode(root, radius);
+			const auto rootWorld = reinterpret_cast<const float*>(root + kWorldRotate);
+			const auto anchorWorld = reinterpret_cast<const float*>(anchor + kWorldRotate);
+			float seatWorld[16]{}, local[16]{};
+			virtualdriver::Compose(rootWorld, seat, seatWorld);
+			if (!virtualdriver::Relative(anchorWorld, seatWorld, local)) { car.retryAt = now + 10000; logger::Write("OBS system=drivercopy event=attach_failed vehicle=%08X reason=bad_hull_transform", vehicle); return; }
+			std::memcpy(reinterpret_cast<void*>(car.clone + kLocal), local, sizeof(local));
+			At<std::uint64_t>(car.clone, kFlags) &= ~1ull;
+			VFn<void (*)(std::uintptr_t, std::uintptr_t, char)>(anchor, kVAttachChild)(anchor, car.clone, 0);
+			if (At<std::uintptr_t>(car.clone, kParent) != anchor) { car.retryAt = now + 10000; logger::Write("OBS system=drivercopy event=attach_failed vehicle=%08X", vehicle); return; }
+			alignas(16) std::uint8_t data[0x80] = {};
+			VFn<void (*)(std::uintptr_t, void*)>(car.clone, kVUpdateDownward)(car.clone, data);
+			Redraw(car.clone);
+			car.root = root;
+			car.anchor = anchor;
+			std::memcpy(car.seatAt, seat, sizeof(car.seatAt));
+			for (int i = 0; i < 3; ++i) car.anchorAt[i] = anchorWorld[12 + i] - rootWorld[12 + i];
+			char name[96]{};
+			ReadName(anchor, name, sizeof(name));
+			logger::Write("OBS system=drivercopy event=anchor vehicle=%08X name=%s is_base=%d collision=%d mesh_radius=%.2f off_base=%.2f,%.2f,%.2f",
+				vehicle, name, int(anchor == root), int(At<std::uintptr_t>(anchor, kCollision) != 0), radius, car.anchorAt[0], car.anchorAt[1], car.anchorAt[2]);
+			car.sw.copyUp = true; car.shown = false;
+			At<std::uint64_t>(car.clone, kFlags) |= 1; Redraw(car.clone);  // prepared hidden
+			logger::Write("OBS system=drivercopy event=copy_prepared vehicle=%08X base=%08X own_look=%d", vehicle, car.base, int(car.own != 0));
+		}
+
+		void Report(std::uint32_t vehicle, DrawnCar& car, const char* step)
+		{
+			const auto ref = CopyRef(vehicle);
+			const auto root = ref ? Root3D(ref) : 0;
+			const bool up = car.sw.copyUp && Holds(car, root);
+			float copyOff = -1, driverOff = -1, at[3]{};
+			if (root) {
+				const auto w = reinterpret_cast<const float*>(root + kWorldRotate);
+				for (int i = 0; i < 3; ++i) at[i] = w[12 + i];
+				if (up) {
+					float seat[16]{};
+					virtualdriver::Compose(w, car.seatAt, seat);
+					const auto k = reinterpret_cast<const float*>(car.clone + kWorldRotate);
+					copyOff = std::hypot(k[12] - seat[12], k[13] - seat[13], k[14] - seat[14]);
+					const auto driver = car.seated ? CopyRef(car.seated) : 0;
+					if (const auto body = driver ? Root3D(driver) : 0) {
+						const auto d = reinterpret_cast<const float*>(body + kWorldRotate);
+						driverOff = std::hypot(d[12] - seat[12], d[13] - seat[13], d[14] - seat[14]);
+					}
+				}
+			}
+			logger::Write("OBS system=drivercopy event=cycle_look vehicle=%08X step=%s rail=%d copy_up=%d real_hidden=%d seated=%08X car=%.2f,%.2f,%.2f copy_off_seat=%.2f driver_off_seat=%.2f",
+				vehicle, step, int(vehicleflight::relocate::OnRail(vehicle)), int(up && car.shown), int(!car.hidden.empty()), car.seated, at[0], at[1], at[2], copyOff, driverOff);
+		}
+
+		// One swap, in one step: exactly one of the two shows.
+		void Show(std::uint32_t vehicle, DrawnCar& car, bool copy)
+		{
+			if (copy == car.shown || (copy && !car.sw.copyUp)) { if (car.shown && car.seated) HideReal(car, true); return; }
+			const auto part = RealDriver(car, copy);
+			handoffstage::Swap(car.clone, &part, 1, copy, car.hidden);  // one step, the engine's
+			car.hiddenDriver = copy && part.node ? car.seated : 0;
+			car.shown = copy;
+			Redraw(car.anchor);
+			logger::Write("OBS system=drivercopy event=switch vehicle=%08X to=%s", vehicle, copy ? "copy" : "real");
+		}
+
+		// The seated driver's model is there to be seen (being seated alone draws nothing).
+		bool SeatedModel(const DrawnCar& car)
+		{
+			const auto driver = car.seated ? CopyRef(car.seated) : decltype(CopyRef(car.seated)){};
+			return driver && Root3D(driver) != 0;
+		}
+
+		// The standing rule, checked against what is really there.
+		void Watch(std::uint32_t vehicle, DrawnCar& car)
+		{
+			const bool copy = car.sw.copyUp && !(At<std::uint64_t>(car.clone, kFlags) & 1);
+			const bool modelled = SeatedModel(car);
+			const bool real = modelled && car.hidden.empty();
+			const char* broken = handoffledger::Broken(false, true, real, copy, modelled);
+			if (broken != car.broken) {
+				car.broken = broken;
+				logger::Write("OBS system=handoff event=%s vehicle=%08X rule=%s real=%d copy=%d", broken ? "broken" : "mended", vehicle, broken ? broken : "-", int(real), int(copy));
+			}
+		}
+
+
+		void DrawTick(std::uintptr_t player)
+		{
+			const auto now = GetTickCount64();
+			if (now - g_drawStep < 100) return;
+			g_drawStep = now;
+			std::vector<DrawAsk> keys;
+			{
+				std::lock_guard lk(g_drawLock);
+				keys.swap(g_drawKeys);
+				if (g_drawFresh) {
+					g_drawFresh = false;
+					for (auto& [id, car] : g_drawn) car.listed = false;
+					for (const auto& f : g_drawList) {
+						auto& car = g_drawn[f.vehicle];
+						car.listed = true;
+						car.seenAt = now;
+						car.seatKeyword = f.seatKeyword;
+						if (car.seated != f.seated) car.seatedSince = now;
+						car.seated = f.seated;
+						car.dead = f.dead;
+						car.outside = f.outside;
+					}
+				}
+			}
+			static ULONGLONG synced = 0;
+			if (now - synced >= 2000) { synced = now; ReadOldDead(); }
+			for (const auto& ask : keys) Report(ask.vehicle, g_drawn[ask.vehicle], ask.step.c_str());
+			int budget = 2, drawn = 0, real = 0;
+			for (auto it = g_drawn.begin(); it != g_drawn.end();) {
+				const auto vehicle = it->first;
+				auto& car = it->second;
+				if (!car.listed && now - car.seenAt > 600) {
+					Detach(vehicle, car, "no_longer_traffic");
+					{ std::lock_guard lk(g_drawLock); g_driverViews.erase(vehicle); g_wantCopy.erase(vehicle); }
+					it = g_drawn.erase(it);
+					continue;
+				}
+				++it;
+				const auto ref = CopyRef(vehicle);
+				const auto root = ref ? Root3D(ref) : 0;
+				if (car.sw.copyUp && !Holds(car, root)) {
+					HideReal(car, false);
+					car.sw.copyUp = car.shown = false;
+					logger::Write("OBS system=drivercopy event=lost vehicle=%08X reason=%s", vehicle, !root ? "vehicle_model_gone" : "vehicle_model_rebuilt");
+				}
+				if (!ref || !root || !AsNode(root)) continue;
+				car.base = BaseId(ref);
+				if (car.sw.copyUp) {  // evidence for the separation: did the hull node leave the model's base?
+					const auto a = reinterpret_cast<const float*>(car.anchor + kWorldRotate), r = reinterpret_cast<const float*>(root + kWorldRotate);
+					const float moved = std::hypot(a[12] - r[12] - car.anchorAt[0], a[13] - r[13] - car.anchorAt[1], a[14] - r[14] - car.anchorAt[2]);
+					if (moved > 0.5f) {
+						logger::Write("OBS system=drivercopy event=hull_left_base vehicle=%08X metres=%.2f", vehicle, moved);
+						for (int i = 0; i < 3; ++i) car.anchorAt[i] = a[12 + i] - r[12 + i];
+					}
+				}
+				if (car.dead && !NobodyDrawn(vehicle, car.base)) {
+					MarkDead(vehicle, car.base);
+					logger::Write("OBS system=drivercopy event=record_dead vehicle=%08X driver=%08X", vehicle, car.dead);
+				}
+				// 2026-12-26 (the user: a drawn driver filled the seat of a car just taken): a car you take stays empty. Same record as a dead driver.
+				bool taken = vehicleflight::PlayerDriving(vehicle);
+				taken = handoffstage::TakeTaken(vehicle) || taken;
+				if (taken && !NobodyDrawn(vehicle, car.base)) {
+					MarkDead(vehicle, car.base);
+					logger::Write("OBS system=drivercopy event=record_taken vehicle=%08X", vehicle);
+				}
+				const bool never = NobodyDrawn(vehicle, car.base);
+				if (car.seated && now - car.seatedSince >= kTemplateSitMs && g_templates.size() < kMaxTemplates && budget > 0 &&
+					std::none_of(g_templates.begin(), g_templates.end(), [&](const Template& t) { return t.base == car.base; })) {
+					const auto driver = CopyRef(car.seated);
+					const auto body = driver ? Root3D(driver) : 0;
+					if (body && !car.shown) {
+						int stripped = 0;
+						--budget;
+						const auto copy = CloneTree(body, &stripped);
+						if (copy) g_templates.push_back({ copy, car.base });
+						logger::Write("OBS system=drivercopy event=template vehicle=%08X base=%08X driver=%08X ok=%d templates=%zu", vehicle, car.base, car.seated, int(copy != 0), g_templates.size());
+					}
+				}
+				if (car.seated && car.seated != car.ownDriver && !car.shown && now - car.seatedSince >= kTemplateSitMs && budget > 0) {
+					const auto driver = CopyRef(car.seated);
+					const auto body = driver ? Root3D(driver) : 0;
+					if (body) {
+						int stripped = 0;
+						--budget;
+						Detach(vehicle, car, "new_driver");  // any copy made before wears someone else's look
+						car.own = CloneTree(body, &stripped);
+						car.ownDriver = car.seated;
+						car.clone = 0;
+						logger::Write("OBS system=drivercopy event=own_look vehicle=%08X driver=%08X ok=%d", vehicle, car.seated, int(car.own != 0));
+					}
+				}
+				bool wanted = false;
+				{ std::lock_guard lk(g_drawLock); const auto w = g_wantCopy.find(vehicle); wanted = w != g_wantCopy.end() && w->second; }
+				const bool realThere = car.seated != 0 || car.outside != 0;
+				if (never) Detach(vehicle, car, "no_driver_for_car");
+				else if (!car.sw.copyUp && std::size_t(drawn) < kMaxDrawn) Attach(vehicle, car, ref, root, now, budget);
+				Show(vehicle, car, handoffledger::StandInShows(never, wanted, realThere));
+				Watch(vehicle, car);
+				{
+					std::lock_guard lk(g_drawLock);
+					const bool modelled = SeatedModel(car);
+					g_driverViews[vehicle] = { car.sw.copyUp, car.shown, modelled && car.hidden.empty(), modelled, never };
+				}
+				drawn += int(car.sw.copyUp);
+				real += int(car.seated != 0 && !car.shown);
+			}
+			if (now - g_drawSummary >= 5000) {
+				g_drawSummary = now;
+				const auto p = At<game::Vec3>(player, off::kRefPosition);
+				double nearest = 1e9, farthest = 0;
+				for (const auto& [id, car] : g_drawn) {
+					if (!car.sw.copyUp) continue;
+					const auto v = At<game::Vec3>(car.root, kWorldTranslate);
+					const double d = std::hypot(p.x - v.x, p.y - v.y);
+					nearest = (std::min)(nearest, d);
+					farthest = (std::max)(farthest, d);
+				}
+				logger::Write("OBS system=drivercopy event=summary cars=%zu copies=%d real=%d templates=%zu dead=%zu nearest_copy_m=%.0f farthest_copy_m=%.0f",
+					g_drawn.size(), drawn, real, g_templates.size(), vehiclerecord::With(vehiclerecord::DriverDied).size(), drawn ? nearest : 0.0, farthest);
+			}
+		}
+
+		// A save load: the vehicle models are gone and ids can be reused. Templates are detached trees and stay good.
+		void DrawReset()
+		{
+			// A car model can live through a load: take our copies off it and give the real drivers back before forgetting them.
+			// A whole-drawn car's real pair shows again; the copy hung from the player, whose model the load replaced.
+			int cleared = 0;
+			for (auto& [id, car] : g_drawn) if (car.sw.copyUp) { Detach(id, car, "load"); ++cleared; }
+			logger::Write("OBS system=drivercopy event=load_cleanup copies=%d", cleared);
+			std::lock_guard lk(g_drawLock);
+			g_drawn.clear(); g_wantCopy.clear(); g_driverViews.clear(); g_drawList.clear(); g_drawKeys.clear(); g_drawFresh = false; g_neverFile.clear();
+		}
+	}
+#endif
+
+	void DriverCars(std::vector<DriverCar> cars)
+	{
+#ifndef FVO_RELEASE
+		std::lock_guard lk(g_drawLock);
+		g_drawList.swap(cars);
+		g_drawFresh = true;
+#else
+		(void)cars;
+#endif
+	}
+
+	void DriverShow(std::uint32_t vehicleId, bool copy)
+	{
+#ifndef FVO_RELEASE
+		std::lock_guard lk(g_drawLock);
+		g_wantCopy[vehicleId] = copy;
+#else
+		(void)vehicleId; (void)copy;
+#endif
+	}
+
+	bool DriverViewOf(std::uint32_t vehicleId, DriverView& out)
+	{
+#ifndef FVO_RELEASE
+		std::lock_guard lk(g_drawLock);
+		const auto it = g_driverViews.find(vehicleId);
+		if (it == g_driverViews.end()) return false;
+		out = it->second;
+		return true;
+#else
+		(void)vehicleId; (void)out;
+		return false;
+#endif
+	}
+
+	void DriverCopyWhere(std::uint32_t vehicleId, const char* step)
+	{
+#ifndef FVO_RELEASE
+		std::lock_guard lk(g_drawLock);
+		g_drawKeys.push_back({ vehicleId, step });
+#else
+		(void)vehicleId; (void)step;
+#endif
+	}
+
 	void OnPlayerUpdate(std::uintptr_t player)
 	{
 		Shared s;
@@ -829,7 +1330,13 @@ namespace shipmodel
 		if (s.reset) {
 			// The player's 3D (and the body parts we hid) are gone with the load; keep nothing.
 			g = Local{};
+#ifndef FVO_RELEASE
+			DrawReset();
+#endif
 		}
+#ifndef FVO_RELEASE
+		DrawTick(player);
+#endif
 #if defined(SP_FEATURE_VEHICLE) && !defined(FVO_RELEASE)
 		UpdateFarProbe(player);
 #endif

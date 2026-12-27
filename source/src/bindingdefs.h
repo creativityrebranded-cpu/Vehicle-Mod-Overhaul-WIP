@@ -14,7 +14,7 @@ enum class Action {
     SavePlacement, DeletePlacement, SetSummonPoint,
     HudEdit, HudPrevious, HudNext, HudLeft, HudRight, HudUp, HudDown,
     HudSpacingLess, HudSpacingMore, HudGrow, HudShrink, HudReset, HudFast,
-    ShipPreview, NpcProfile, Cruise, Count
+    ShipPreview, NpcProfile, Cruise, Garage, FollowerOrder, FollowerStance, FollowerCome, Count
 };
 enum class Layer { Gameplay, Target, Placement, Editor };
 struct Def {
@@ -30,7 +30,7 @@ inline constexpr Def kDefs[] = {
     {L"scanner", "default-key:tap@scanner, Pad:Y:tap@scanner", "Select destination / append route stop", nullptr,nullptr,'T',Layer::Target},
     {L"summon", "default-key:tap@foot|scanner, Pad:B:tap@scanner", "Summon your vehicle",nullptr,nullptr,'N'},
     {L"cover", "default-key:tap@foot|scanner, Pad:LS:tap@scanner", "Follow / cover on or off",nullptr,nullptr,'U'},
-    {L"stance", "default-key@foot|vehicle|scanner, Pad:DRight@vehicle, Pad:View:tap@scanner", "Cycle Defend / Attack / Hold fire",nullptr,nullptr,'K'},
+    {L"stance", "default-key@foot|vehicle|scanner, Pad:DRight@vehicle, Pad:View:tap@scanner", "Cycle Defend / Attack / Hold fire",nullptr,nullptr,0},
     {L"hover_toggle", "default-key@vehicle, Pad:LS@vehicle", "Toggle hover / land",nullptr,nullptr,'V'},
     {L"lift_up", "default-key@flying, Pad:Y@flying", "Climb",nullptr,nullptr,0x20},
     {L"lift_down", "default-key@flying, Pad:X@flying, Pad:A:hold@flying", "Descend",nullptr,nullptr,'C'},
@@ -46,13 +46,13 @@ inline constexpr Def kDefs[] = {
     {L"skip_stop", "default-key@foot|vehicle|scanner, Pad:DRight:tap@scanner", "Skip route stop",nullptr,nullptr,0xDB},
     {L"own_profile", "default-key@foot|vehicle|scanner, Pad:DLeft:hold@vehicle|scanner", "Cycle own vehicle navigation profile",nullptr,nullptr,0xDD},
     {L"show_hints", "default-key@foot|vehicle|scanner, Pad:RS:tap@vehicle, Pad:View:hold@scanner", "Show / hide all hints",nullptr,nullptr,'J'},
-    {L"recall_escorts", "default-key:hold@foot|vehicle|scanner, Pad:B:hold@scanner, Pad:DUp@vehicle", "Recall escorts (and your vehicle on foot)",nullptr,nullptr,'N'},
-    {L"crew_drive", "default-key:hold@foot|scanner, Pad:LS:hold@scanner", "Ask a follower to drive your vehicle",nullptr,nullptr,'U'},
+    {L"recall_escorts", "default-key:hold@foot|vehicle|scanner, Pad:B:hold@scanner, Pad:DUp@vehicle", "Recall escorts (and your vehicle on foot)",nullptr,nullptr,0},
+    {L"crew_drive", "default-key:hold@foot|scanner, Pad:LS:hold@scanner", "Ask a follower to drive your vehicle",nullptr,nullptr,0},
     {L"auto_toggle", "default-key:tap@vehicle, Pad:DLeft:tap@vehicle", "Autopilot on / off",nullptr,nullptr,'T'},
     {L"clear_route", "default-key:double@scanner, Pad:Y:double@scanner", "Clear route / hold position",nullptr,nullptr,'T',Layer::Target},
     {L"guard_point", "default-key:hold@scanner, Pad:Y:hold@scanner", "Guard the aimed location / fly there and hold; on a person or vehicle: focus fire on it",nullptr,nullptr,'T',Layer::Target},
     {L"focus_target", "default-key@scanner, Pad:LS:double@scanner", "Focus fire on the aimed hostile person or vehicle",nullptr,nullptr,'H',Layer::Target},
-    {L"clear_focus", "default-key@foot|vehicle|scanner, Pad:DLeft:double@scanner", "Clear combat focus",nullptr,nullptr,'O'},
+    {L"clear_focus", "default-key@foot|vehicle|scanner, Pad:DLeft:double@scanner", "Clear combat focus",nullptr,nullptr,0},
     {L"throttle_lock", "default-key:double@flying, Pad:RB:double@flying", "Toggle throttle lock",nullptr,nullptr,0xA0},
     {L"passenger_exit", "default-key:tap@passenger, Pad:A:tap@passenger", "Take / give back control (passenger seat)",nullptr,nullptr,'G'},
     {L"take_wheel", "default-key:hold@passenger, Pad:A:hold@passenger", "Not used (kept for saved settings)",nullptr,nullptr,'G'},
@@ -79,6 +79,10 @@ inline constexpr Def kDefs[] = {
     {L"ship_preview", "default-key@vehicle, Pad:RS:hold@vehicle", "Toggle ship hull preview",nullptr,nullptr,0x79},  // F10; F8 is the Traffic Manager (user, 2026-11-04: F8 showed the ship hull on the car)
     {L"npc_profile", "default-key@foot|scanner, Pad:DRight:double@scanner", "Cycle escort NPC navigation profile",nullptr,nullptr,0x6F},
     {L"cruise", "default-key:double@vehicle, Pad:DLeft:double@vehicle", "Cruise: join traffic with no destination",nullptr,nullptr,'T'},
+    {L"garage", "default-key:double@foot|scanner", "Open your garage", nullptr,nullptr,'N'},
+    {L"follower_order", "default-key:tap@foot|vehicle|scanner", "Followers: get in",nullptr,nullptr,0x26},
+    {L"follower_stance", "default-key:double@foot|vehicle|scanner", "Followers: give or take back the vehicle you look at",nullptr,nullptr,0x26},
+    {L"follower_come", "default-key:hold@foot|vehicle|scanner", "Followers: get out",nullptr,nullptr,0x26},
 };
 static_assert(std::size(kDefs)==std::size_t(Action::Count));
 // Input policy only. Lite consumes the native driving map and never rewrites full-edition slots.

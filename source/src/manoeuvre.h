@@ -6,7 +6,7 @@
 // Vehicle-vs-vehicle combat AI (2026-10-21; the approved proposal notes/VEHICLE_COMBAT_AI_PROPOSAL_20261021.md, the user: "Approved ... build stage 1",
 // then "do all"). Three layers:
 //  1. Movement (Reynolds steering): Steer() always flies a carrot 50 m or more ahead (cruise: no arrive braking) at the manoeuvre's speed, never
-//     under kMinSpeed while fighting (the circle, scissors and overwatch steer by throttle / strafe / a held spot instead), keeps kSeparation from
+//     under kMinSpeed while fighting (the circle, scissors and overwatch keep their own speed or a held spot instead), keeps kSeparation from
 //     other vehicles and stays in the fight zone; terrain and obstacles stay with the autopilot's planner.
 //  2. Manoeuvres (dogfight basics): Choose() picks from the geometry (range, angle off the enemy's tail, who faces whom, closure, hits) with a
 //     minimum hold for the freely chosen states. Stage 1: close in, attack run (boom and zoom: in with lead, fire, pass, extend 150-250 m, back),
@@ -112,8 +112,6 @@ struct Plan
     double speed = 0;                 // m/s (cruise)
     bool hold = false;                // a held spot (overwatch): arrive and stay
     bool aim = false;                 // hold the nose (yaw + pitch) on the aim point
-    double throttle = std::numeric_limits<double>::quiet_NaN();  // NaN: the planner's
-    double strafe = std::numeric_limits<double>::quiet_NaN();
     double vertical = std::numeric_limits<double>::quiet_NaN();  // m/s
     bool ram = false;                 // order the ram (the caller)
 };
@@ -299,8 +297,6 @@ inline Plan Steer(const Input& in, Mind& m, const Settings& s)
         dx = rx * m.side + g.ux * k; dy = ry * m.side + g.uy * k;
         p.speed = kMinSpeed;
         p.aim = true;
-        p.throttle = std::clamp(k, -0.5, 1.0);
-        p.strafe = m.side * 0.8;
         minSpeed = false;
         break;
     }

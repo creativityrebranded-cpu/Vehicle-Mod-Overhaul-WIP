@@ -120,7 +120,7 @@ int main() {
     }
     // Same words as the native box had.
     check(std::string(kFirstTitle) == "Traffic Manager" && std::string(kReadmeTitle) == "Traffic Manager - Readme", "titles unchanged");
-    check(std::string(kFirstBody).rfind("You can manage traffic routes for this planet from photo mode.", 0) == 0 && std::string(kReadmeBody).rfind("Press F8 to open the Traffic Manager", 0) == 0, "texts unchanged");
+    check(std::string(kFirstBody).rfind("Draw routes. Traffic drives and flies along them.", 0) == 0 && std::string(kReadmeBody).rfind("Manage this planet's traffic routes from photo mode.", 0) == 0, "popup openings");
 
     std::printf("editormessage_test: %d checks, %d failed\n", total, failed);
     return failed ? 1 : 0;

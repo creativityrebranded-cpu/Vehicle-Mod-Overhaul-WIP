@@ -10,7 +10,7 @@ using namespace jobline;
 
 int main()
 {
-    Ask a; a.on = true; a.jobGoal = true; a.onWheels = true; a.distance = 120;
+    Ask a; a.on = true; a.jobGoal = true; a.onWheels = true; a.carried = true; a.distance = 120;
     Check(Refuse(a) == nullptr, "a driving job 120 m away: on the plan");
     { Ask b = a; b.on = false; Check(!std::strcmp(Refuse(b), "switch_off"), "switch off: old autopilot"); }
     { Ask b = a; b.combat = true; Check(!std::strcmp(Refuse(b), "combat_keeps_its_control"), "combat keeps its control (user: jobs now, combat next)"); }
@@ -22,6 +22,8 @@ int main()
     { Ask b = a; b.laneFrame = true; Check(!std::strcmp(Refuse(b), "slot_has_an_addon_lane_frame"), "a slot with an addon lane frame never gets a job line"); }
     { Ask b = a; b.onWheels = false; Check(!std::strcmp(Refuse(b), "hover_job_keeps_old_path"), "hover job: old path"); }
     { Ask b = a; b.distance = rules::handBack; Check(!std::strcmp(Refuse(b), "final_approach_old_autopilot"), "within 40 m: the old autopilot arrives"); }
+    { Ask b = a; b.carried = false; Check(!std::strcmp(Refuse(b), "drives_to_the_point"), "a car that physically drives goes to the point, no made-up road"); }
+    { Ask b = a; b.carried = false; b.combat = true; b.combatOnPlan = true; Check(Refuse(b) == nullptr, "combat lines unchanged for a physical car"); }
     { Ask b = a; b.jobGoal = false; Check(!std::strcmp(Refuse(b), "no_job_goal"), "no job goal: nothing"); }
 
     auto noGround = [](double, double, double&) { return false; };

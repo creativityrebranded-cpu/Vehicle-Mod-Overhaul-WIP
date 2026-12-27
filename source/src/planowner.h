@@ -68,6 +68,13 @@ struct Table {
         r->driver = driver; r->slot = slot; r->model = model; r->life = life; r->lifeWhy = why ? why : "";
         return true;
     }
+    // The cars traffic has on the road, with or without a driver: what may show a stand-in in the seat (npcvehicles.cpp DrawnDrivers).
+    int TrafficCars(std::uint32_t* out, int max) const {
+        int n = 0; for (int i = 0; i < count && n < max; ++i) if (rows[i].owner == Owner::Traffic && (rows[i].life == Life::Proving || rows[i].life == Life::Driving || rows[i].life == Life::Recovering)) out[n++] = rows[i].vehicle;
+        return n;
+    }
+    // 2026-12-27: traffic may take a car's controls only while nobody stronger holds it (you, combat, a follower or job, Cruise).
+    bool TrafficMayTake(std::uint32_t v, double now) const { const Record* r = Of(v, now); return !r || Strength(r->owner) <= Strength(Owner::Traffic); }
     void Release(std::uint32_t v) { for (int i = 0; i < count; ++i) if (rows[i].vehicle == v) { rows[i] = rows[--count]; return; } }
     void Sweep(double now) { for (int i = 0; i < count;) if (now - rows[i].seen > kStale) rows[i] = rows[--count]; else ++i; }
 };

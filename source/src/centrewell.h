@@ -19,6 +19,7 @@
 //
 // Hard obstacles become bounds through a side choice (Choose): each obstacle is passed on one side, chosen once and kept until passed.
 // Where the bounds cross (lo > hi) nothing fits: that station is the block point, the plan ends there and the speed layer stops short.
+#include "fvolimits.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -124,7 +125,8 @@ inline Result Solve(const Problem& p) {
     for (int i = 0; i < n; ++i) if (pp.lo[i] > pp.hi[i] + rules::kBoundTol) { r.blockAt = i; n = i; break; }
     r.n = n;
     if (n == 0) { r.why = r.blockAt == 0 ? "blocked_at_the_car" : "no_stations"; return r; }
-    const double a = std::max(1e-6, p.a), c = std::max(0.0, p.c);
+    const double a = std::clamp(std::isfinite(p.a) ? p.a : 1.0, 1e-6, 1e6);
+    const double c = std::clamp(std::isfinite(p.c) ? p.c : 0.0, 0.0, fvolimits::kWellMaxStiffness);  // keep banded Cholesky well-conditioned in IEEE-754 double
     // Critical damping: with only a and c the path rings (the solution of c y'''' + a y = 0 oscillates: a 6 cm swing the wrong way before
     // and after a dodge, the first test run). b^2 >= 4ac makes every root real, so the path eases out and back without crossing the line.
     const double bw = p.b < 0 ? 2.0 * std::sqrt(a * c) : p.b;
@@ -345,10 +347,16 @@ inline int FloorBounds(Problem& p, Drivable&& drivable, double sampleStep = .5, 
 // ---- the road frame (step 2): world <-> (station along the line, metres right of it) ----
 // A route line as world points in travel order (x east, y north; heading = atan2(dx, dy), clockwise from north, as the rest of FVO).
 struct Line {
-    std::vector<double> x, y, s;  // s: cumulative length
+    std::vector<double> x, y, z, s;  // s: cumulative horizontal length; z: elevation for deck-aware projection
+    bool hasZ = false;
     void Add(double px, double py) {
         if (!x.empty() && std::hypot(px - x.back(), py - y.back()) < 1e-6) return;
-        s.push_back(x.empty() ? 0.0 : s.back() + std::hypot(px - x.back(), py - y.back())); x.push_back(px); y.push_back(py);
+        s.push_back(x.empty() ? 0.0 : s.back() + std::hypot(px - x.back(), py - y.back())); x.push_back(px); y.push_back(py); z.push_back(0.0);
+    }
+    void Add(double px, double py, double pz) {
+        if (!x.empty() && std::hypot(px - x.back(), py - y.back()) < 1e-6 && (!hasZ || std::fabs(pz - z.back()) < 1e-6)) return;
+        hasZ = true;
+        s.push_back(x.empty() ? 0.0 : s.back() + std::hypot(px - x.back(), py - y.back())); x.push_back(px); y.push_back(py); z.push_back(pz);
     }
     double Length() const { return s.empty() ? 0.0 : s.back(); }
     int Segment(double at) const {
@@ -366,16 +374,33 @@ struct Line {
         return true;
     }
     // Nearest point: station, metres right of the line, the line's heading there.
-    bool Project(double px, double py, double& at, double& right, double& heading) const {
+    // When hasZ && finite(pz), prefers segments on the car's deck (fvolimits::SameDeck) so stacked ramps never project onto another level.
+    bool Project(double px, double py, double pz, double& at, double& right, double& heading) const {
         if (x.size() < 2) return false;
-        double best = 1e300;
+        const bool useZ = hasZ && std::isfinite(pz);
+        double bestDeck = 1e300, bestAny = 1e300;
+        double dAt = 0, dRight = 0, dHead = 0, aAt = 0, aRight = 0, aHead = 0;
         for (std::size_t i = 0; i + 1 < x.size(); ++i) {
             const double dx = x[i + 1] - x[i], dy = y[i + 1] - y[i], l2 = dx * dx + dy * dy; if (l2 < 1e-12) continue;
-            const double u = std::clamp(((px - x[i]) * dx + (py - y[i]) * dy) / l2, 0.0, 1.0);
-            const double qx = x[i] + u * dx, qy = y[i] + u * dy, d2 = (px - qx) * (px - qx) + (py - qy) * (py - qy);
-            if (d2 < best) { best = d2; const double l = std::sqrt(l2); at = s[i] + u * l; right = ((px - qx) * dy - (py - qy) * dx) / l; heading = std::atan2(dx, dy); }
+            const double dz = useZ ? (z[i + 1] - z[i]) : 0.0;
+            const double den = l2 + dz * dz;
+            const double u = std::clamp(((px - x[i]) * dx + (py - y[i]) * dy + (useZ ? (pz - z[i]) * dz : 0.0)) / den, 0.0, 1.0);
+            const double qx = x[i] + u * dx, qy = y[i] + u * dy, qz = useZ ? (z[i] + u * dz) : 0.0;
+            const double flat2 = (px - qx) * (px - qx) + (py - qy) * (py - qy);
+            const double d2 = useZ ? (flat2 + (pz - qz) * (pz - qz)) : flat2;
+            const double l = std::sqrt(l2);
+            const double candAt = s[i] + u * l, candRight = ((px - qx) * dy - (py - qy) * dx) / l, candHead = std::atan2(dx, dy);
+            if (d2 < bestAny) { bestAny = d2; aAt = candAt; aRight = candRight; aHead = candHead; }
+            if (useZ && fvolimits::SameDeck(qz, pz, std::sqrt(flat2)) && d2 < bestDeck) {
+                bestDeck = d2; dAt = candAt; dRight = candRight; dHead = candHead;
+            }
         }
-        return best < 1e300;
+        if (useZ && bestDeck < 1e299) { at = dAt; right = dRight; heading = dHead; return true; }
+        if (bestAny < 1e299) { at = aAt; right = aRight; heading = aHead; return true; }
+        return false;
+    }
+    bool Project(double px, double py, double& at, double& right, double& heading) const {
+        return Project(px, py, std::numeric_limits<double>::quiet_NaN(), at, right, heading);
     }
 };
 
@@ -408,8 +433,10 @@ inline GripFit SolveWithinGrip(Problem p, double speed, double latAccel) {
         g.r = Solve(p); ++g.solves;
         g.peak = v * v * MaxCurvature(g.r, p.step);
         if (g.peak <= grip * 1.02 || !g.r.ok) break;
-        g.w.length *= std::sqrt(g.peak / grip) * 1.05;
-        const double L = g.w.length / std::max(1e-6, p.step); p.c = g.w.a * L * L * L * L;
+        const double nextLen = std::min(fvolimits::kWellMaxLengthM, g.w.length * std::sqrt(g.peak / grip) * 1.05);
+        if (nextLen <= g.w.length + 1e-6) break;
+        g.w.length = nextLen;
+        const double L = g.w.length / std::max(1e-6, p.step); p.c = std::min(fvolimits::kWellMaxStiffness, g.w.a * L * L * L * L);
     }
     const double k = MaxCurvature(g.r, p.step);
     g.speedCap = k > 1e-9 ? std::sqrt(grip / k) : 1e9;
@@ -419,14 +446,14 @@ inline GripFit SolveWithinGrip(Problem p, double speed, double latAccel) {
 // A world box (centre, heading, half length along it, half width across) in the road frame relative to the car's station, widened by
 // `widen` (the car's half width plus the source's margin) on both sides and `along` metres front and back (the car's half length).
 inline Obstacle FromBox(const Line& line, double carStation, unsigned id, double cx, double cy, double heading, double halfLength, double halfWidth,
-                        double widen, double along) {
+                        double widen, double along, double cz = std::numeric_limits<double>::quiet_NaN()) {
     Obstacle o; o.id = id;
     const double sx = std::sin(heading), cyh = std::cos(heading);
     double s0 = 1e300, s1 = -1e300, l = 1e300, r = -1e300;
     for (int i = 0; i < 4; ++i) {
         const double u = (i & 1 ? 1 : -1) * halfLength, v = (i & 2 ? 1 : -1) * halfWidth;  // along, across (right)
         const double px = cx + sx * u + cyh * v, py = cy + cyh * u - sx * v;
-        double at = 0, right = 0, h = 0; if (!line.Project(px, py, at, right, h)) continue;
+        double at = 0, right = 0, h = 0; if (!line.Project(px, py, cz, at, right, h)) continue;
         s0 = std::min(s0, at); s1 = std::max(s1, at); l = std::min(l, right); r = std::max(r, right);
     }
     o.s0 = s0 - carStation - along; o.s1 = s1 - carStation + along; o.left = l - widen; o.right = r + widen;
@@ -436,12 +463,12 @@ inline Obstacle FromBox(const Line& line, double carStation, unsigned id, double
 // Fills a Problem for a car on the line: n stations from its station, the lane's half width less the car's half width as the hard
 // bounds, the car's offset and heading error as the start.
 inline void Frame(Problem& p, const Line& line, double carX, double carY, double carHeading, double laneHalf, double carHalfWidth, int n,
-                  double step, double& carStation) {
-    double at = 0, right = 0, h = 0; line.Project(carX, carY, at, right, h);
+                  double step, double& carStation, double carZ = std::numeric_limits<double>::quiet_NaN()) {
+    double at = 0, right = 0, h = 0; line.Project(carX, carY, carZ, at, right, h);
     carStation = at;
     const double room = std::max(0.0, laneHalf - carHalfWidth);
     p.Reset(n, -room, room); p.step = step; p.y0 = right;
-    p.slope0 = std::tan(std::clamp(std::remainder(carHeading - h, 2 * 3.14159265358979323846), -1.2, 1.2));
+    p.slope0 = std::tan(std::clamp(std::remainder(carHeading - h, 2 * 3.14159265358979323846), -0.85, 0.85));
     const int last = int(std::floor((line.Length() - at) / step));
     if (last + 1 < p.n) p.n = std::max(2, last + 1);  // the line ends
 }

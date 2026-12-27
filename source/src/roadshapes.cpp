@@ -239,7 +239,16 @@ void FindFar() {
 }
 
 bool Settled() { return g_read == 3 || (g_read == 2 && g_next >= g_queue.size()); }
+namespace {
+struct TickTimer {
+    LARGE_INTEGER from{}; TickTimer() { QueryPerformanceCounter(&from); }
+    ~TickTimer() { LARGE_INTEGER q{}, now{}; QueryPerformanceFrequency(&q); QueryPerformanceCounter(&now);
+        const double ms = 1000.0 * double(now.QuadPart - from.QuadPart) / double(q.QuadPart);
+        if (ms >= 8.0) logger::Write("OBS system=world.roadshapes event=slow step=whole_update ms=%.1f", ms); }
+};
+}
 void Tick(bool loading) {
+    const TickTimer timer;
     if (g_read == 0) StartRead();
     if (g_read != 2) return;
     Learn();  // loading screens included: far route cells are read under them
@@ -248,10 +257,17 @@ void Tick(bool loading) {
     if (g_name != world) {
         g_name = world;
         g_shapes.resize(g_data.meshes.size()); ReadShifts();
+        LARGE_INTEGER q{}, a{}, b{}; QueryPerformanceFrequency(&q); QueryPerformanceCounter(&a);
         Restart();
+        QueryPerformanceCounter(&b); logger::Write("OBS system=world.roadshapes event=slow step=restart ms=%.1f", 1000.0 * double(b.QuadPart - a.QuadPart) / double(q.QuadPart));
     }
     const ULONGLONG now = GetTickCount64();
-    FindCities(now);
+    {
+        LARGE_INTEGER q{}, a{}, b{}; QueryPerformanceFrequency(&q); QueryPerformanceCounter(&a);
+        FindCities(now);
+        QueryPerformanceCounter(&b); const double took = 1000.0 * double(b.QuadPart - a.QuadPart) / double(q.QuadPart);
+        if (took >= 4.0) logger::Write("OBS system=world.roadshapes event=slow step=find_cities ms=%.1f", took);
+    }
     if (g_next >= g_queue.size() || g_faults >= kFaults || !CodeOk()) return;
     LARGE_INTEGER q{}, a{}, b{}; QueryPerformanceFrequency(&q); QueryPerformanceCounter(&a);
     double ms = 0; int doneThisFrame = 0; ++g_count.frames;
@@ -259,7 +275,11 @@ void Tick(bool loading) {
         Waiting w = g_queue[g_next];
         if (w.notBefore > now) break;
         ++g_next;
-        if (!ReadOne(w, now)) g_queue.push_back(w);  // again later, at the back
+        LARGE_INTEGER from{}, to{}; QueryPerformanceCounter(&from);
+        const bool read = ReadOne(w, now);
+        QueryPerformanceCounter(&to); const double took = 1000.0 * double(to.QuadPart - from.QuadPart) / double(q.QuadPart);
+        if (took >= 4.0) logger::Write("OBS system=world.roadshapes event=slow step=read_mesh ms=%.1f", took);
+        if (!read) g_queue.push_back(w);  // again later, at the back
         ++doneThisFrame;
         QueryPerformanceCounter(&b); ms = 1000.0 * double(b.QuadPart - a.QuadPart) / double(q.QuadPart);
     } while (g_next < g_queue.size() && ms < kFrameMs && doneThisFrame < kMaxMeshesPerFrame && g_faults < kFaults);

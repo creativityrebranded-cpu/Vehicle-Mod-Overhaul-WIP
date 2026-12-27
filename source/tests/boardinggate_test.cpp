@@ -48,16 +48,25 @@ int main() {
     using namespace boardinggate;
     {
         PassengerAttempt request{1000, false};
-        check(request.Step(1100,false,false,false)==PassengerAction::Wait,"tap lets native Activate run first");
-        check(request.Step(1150,false,false,true)==PassengerAction::Wait,"existing boarding animation is not duplicated");
-        check(request.Step(1500,false,false,false)==PassengerAction::Wait,"an observed native transition is never restarted");
-        check(request.Step(1800,true,false,false)==PassengerAction::Complete,"asynchronous seat completion succeeds");
+        check(request.Step(1100,false,false,false,false,0,0)==PassengerAction::Wait,"tap lets native Activate run first");
+        check(request.Step(1150,false,false,true,false,0,0)==PassengerAction::Wait,"existing boarding animation is not duplicated");
+        check(request.Step(1500,false,false,false,false,0,0)==PassengerAction::Wait,"an observed native transition is never restarted");
+        check(request.Step(1800,true,false,false,false,0,0)==PassengerAction::Complete,"asynchronous seat completion succeeds");
         request={2000,false};
-        check(request.Step(2150,false,false,false)==PassengerAction::Start,"custom tap starts native boarding when Activate did not");
-        check(request.Step(2300,false,false,false)==PassengerAction::Wait,"only one native request per tap");
-        check(request.Step(12000,false,false,false)==PassengerAction::Cancel,"uncompleted request times out");
+        check(request.Step(2150,false,false,false,false,0,0)==PassengerAction::Start,"custom tap starts native boarding when Activate did not");
+        check(request.Step(2300,false,false,false,false,0,0)==PassengerAction::Wait,"only one native request per tap");
+        check(request.Step(12000,false,false,false,false,0,0)==PassengerAction::Cancel,"uncompleted request times out");
         request={3000,false};
-        check(request.Step(3150,false,true,false)==PassengerAction::Cancel,"lost or wrecked target cancels without entry");
+        check(request.Step(3150,false,true,false,false,0,0)==PassengerAction::Cancel,"lost or wrecked target cancels without entry");
+        // 2026-12-27 01:04: joined from in front of the car, walked 1.6 m into its nose and stood there. Every frame, as the game runs it.
+        auto join=[](double walk,double sitAt) { PassengerAttempt q{100000,false}; std::uint64_t t=100000; double y=0; for(;t<112000;t+=33) { const double s=(double(t)-100000)/1000;
+            if(s>.17) y=std::min(walk,y+.033*1.5); const bool in=s>=sitAt; const auto a=q.Step(t,s>=sitAt+2,false,s>.17,!in,0,y);
+            if(a==PassengerAction::Seat||a==PassengerAction::Cancel||a==PassengerAction::Complete) return std::pair{a,s}; } return std::pair{PassengerAction::Wait,12.}; };
+        const auto nose=join(1.6,1e9),clear=join(4.0,2.9);
+        std::printf("walks into the nose: %s after %.1f s (before: given up after 10 s, still walking)\nclear way: %s after %.1f s\n",nose.first==PassengerAction::Seat?"seated":"NOT seated",nose.second,clear.first==PassengerAction::Complete?"in by itself":"INTERRUPTED",clear.second);
+        check(nose.first==PassengerAction::Seat&&nose.second<3.5,"a walk that cannot reach the seat ends in the seat");
+        check(clear.first==PassengerAction::Complete,"a walk that gets there is left alone");
+        { PassengerAttempt q{0,true}; q.Step(10,false,false,true,true,0,0); check(q.Step(1600,false,false,true,true,0,0)==PassengerAction::Seat&&q.Step(1700,false,false,true,true,0,0)==PassengerAction::Wait,"seated once, not every frame"); }
         check(PassengerKeyword(vehicle,false,vehicle,0xabc,0,0)==0xabc,"camera facing loss retains requested passenger seat");
         check(PassengerKeyword(vehicle+1,false,vehicle,0xabc,vehicle+1,0xdef)==0xdef,"request cannot leak to another vehicle");
         check(PassengerKeyword(vehicle,true,vehicle,0xabc,vehicle,0xabc)==0,"take-wheel explicitly overrides passenger request");

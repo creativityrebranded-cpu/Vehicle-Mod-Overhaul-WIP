@@ -861,8 +861,7 @@ namespace routeedit
 			}
 			LoadOthers();
 			g_ed.on = true;
-			Status("Traffic routes for " + g_ed.world + ": " + std::to_string(g_ed.file.routes.size()) + " editor route(s), " +
-				std::to_string(g_ed.others.size()) + " from other files (grey, read-only)");
+			Status("Routes here: " + std::to_string(g_ed.file.routes.size()) + " yours, " + std::to_string(g_ed.others.size()) + " original (read only)");
 			double h = 0;
 			if (LocalHours(h)) logger::Write("Route editor: planet local time read as %.2f h (compare with the game's clock)", h);
 			else logger::Write("Route editor: planet local time unknown here");
@@ -968,6 +967,7 @@ namespace routeedit
                 {std::string text;if(known==g_ed.permanentFiles.end()&&ReadText(target,text)&&trafficpermanent::Disabled(text)){name=trafficpermanent::Live(name);target=shared+L"\\"+Wide(name);logger::Write("OBS system=f7.permanent event=beside_disabled_file file=%s reason=old_shared_file_is_switched_off",name.c_str());}}
                 try{const bool exists=std::filesystem::exists(target);if(exists&&!ReadText(target,previous))throw std::runtime_error("Could not read existing shared entry");auto entry=permanentroutes::Parse(previous,name,known==g_ed.permanentFiles.end()?g_ed.world:std::string());auto context=g_ed.othersData;context.worlds[EditorKey()]=g_ed.world;for(const auto& group:g_ed.routeGroups){auto at=std::find_if(context.groups.begin(),context.groups.end(),[&](const auto& old){return old.name==group.name;});if(at==context.groups.end())context.groups.push_back(group);else *at=group;}permanentroutes::Put(entry,selected,context,disk.links);if(!std::any_of(context.traffic.begin(),context.traffic.end(),[&](const auto& rule){return trafficdata::SameWorld(context,rule.world,g_ed.world);}))entry.file.traffic=true;
                     if(!WriteAtomic(target,permanentroutes::Format(entry),why)){Status("Not permanently saved: "+why);return;}published=selected.id;
+                    trafficpermanent::MarkReplace(shared,selected.id,static_cast<std::uint64_t>(std::chrono::system_clock::now().time_since_epoch().count()));
                 }catch(const std::exception& error){Status(std::string("Not permanently saved: ")+error.what());return;}
                 if(!trafficprofile::RefreshPermanent(why)){Status("Shared route saved, but current working copy could not refresh: "+why);return;}
                 // The published route now comes from the shared overlay. Ordinary
@@ -1706,7 +1706,10 @@ namespace routeedit
 			if (g_ed.point < 0 || g_ed.point >= int(pts.size())) { Status("Select a point first (Select mode: click it; or Home / End)"); return; }
 			{
 				const auto& q = pts[std::size_t(g_ed.point)];
-				if (const char* why = PointProblem(q.x, q.y, q.z + dz)) { Refused("Point height", q.x, q.y, q.z + dz, why); return; }
+				const bool liftingBuried = dz > 0 && PointProblem(q.x, q.y, q.z) != nullptr;
+				if (!liftingBuried) {
+					if (const char* why = PointProblem(q.x, q.y, q.z + dz)) { Refused("Point height", q.x, q.y, q.z + dz, why); return; }
+				}
 			}
 			g_ed.draft->SetZ(std::size_t(g_ed.point), pts[std::size_t(g_ed.point)].z + dz);
 			Status("Point " + std::to_string(g_ed.point + 1) + " height " + std::to_string(int(g_ed.draft->Value().points[std::size_t(g_ed.point)].z)) + " m");
@@ -2051,13 +2054,19 @@ namespace routeedit
 		constexpr double kUnit = 1.5;       // px per stroke-font grid unit: letters 9 px high, 9 px apart (Future face, 2026-11-11)
 		static_assert(strokefont::kAdvance * kUnit == f7layers::kLetterPx, "f7layers::kLetterPx must match the editor's letter advance");
 		constexpr double kLine = 16;        // px between text lines
+		bool OverUi(double x, double y);
 		// Queues one line of text (top-left x, y), cut to `width`; map labels are redrawn every frame, panel text on change.
 		void Text(uptr, const std::string& text, double x, double y, unsigned color, double width = 300, bool map = false, double unit = kUnit)
 		{
+			if (map && (OverUi(x, y) || OverUi(x, y + 12))) return;  // never bleed 3D map labels over the bottom dock or top toolbar
 			g_ui.items.push_back({ text, x, y + 5, color, strokefont::Fit(width, unit), map, unit });
 		}
 		// DRAW-1: a short map note drawn in one pass (no dark outline): half the strokes of a map label.
-		void MapNote(const std::string& text, double x, double y, unsigned color, double width = 300) { g_ui.items.push_back({ text, x, y + 5, color, strokefont::Fit(width, kUnit), true, kUnit, false }); }
+		void MapNote(const std::string& text, double x, double y, unsigned color, double width = 300)
+		{
+			if (OverUi(x, y) || OverUi(x, y + 12)) return;
+			g_ui.items.push_back({ text, x, y + 5, color, strokefont::Fit(width, kUnit), true, kUnit, false });
+		}
 		double TextWidth(const std::string& t, double unit = kUnit) { return double(t.size()) * strokefont::kAdvance * unit; }  // 9 px a letter at kUnit
 		// DRAW-1 (2026-11-07, user: "Yes, build all four"): a Pen with a tape records the frame's Graphics calls instead of sending each to Flash.
 		// When the Pen ends, the recording is compared with the last frame's: identical (camera still, nothing changed) = no Flash call at all,
@@ -2105,7 +2114,7 @@ namespace routeedit
 			void End() { Flush(); inFill = false; Put(kEnd, {}); }
 			void Rect(double x, double y, double w, double h) { Flush(); Put(kRect, { x, y, w, h }); }
 			void Circle(double x, double y, double r) { Flush(); if (tape && cull && Outside(x - r, y - r, x + r, y + r)) { ++culled; return; } Put(kCircle, { x, y, r }); }
-			void RoundRect(double x, double y, double w, double h, double e) { Flush(); Put(kRound, { x, y, w, h, e, e }); }
+			void RoundRect(double x, double y, double w, double h, double e) { Flush(); Put(kRound, { std::floor(x) + .5, std::floor(y) + .5, std::round(w), std::round(h), e, e }); }  // whole pixels: even edges
 			void Finish() {
 				Flush(); auto& t = *tape; ++t.frames; t.recorded += ops.size(); t.culled += culled; t.thinned += thinned;
 				const bool same = ops.size() == t.last.size() && std::equal(ops.begin(), ops.end(), t.last.begin());
@@ -2123,7 +2132,7 @@ namespace routeedit
 			const double unit = t.unit > 0 ? t.unit : kUnit;
 			const auto lines = strokefont::Layout(t.text, t.x, t.y, unit, t.chars);
 			for (int pass = outline ? 0 : 1; pass < 2; ++pass) {
-				pen.Style(pass ? 1.4 * unit / kUnit : 3.6, pass ? t.color : 0x0B1620, pass ? 1.0 : 0.85);
+				pen.Style(pass ? 1.4 * unit / kUnit : !t.map && unit <= 2.2 ? 2.8 : 3.6, pass ? t.color : 0x0B1620, pass ? 1.0 : 0.85);
 				for (const auto& l : lines) {
 					pen.Move(l[0].x, l[0].y);
 					if (l.size() == 1) pen.Line(l[0].x + 0.5, l[0].y);
@@ -2155,7 +2164,7 @@ namespace routeedit
 					const std::size_t chars = std::min(item.text.size(), item.chars);
 					const double w = double(chars) * strokefont::kAdvance * unit;
 					const double h = 15.0 * (unit / kUnit);
-					const bool important = item.color == 0xFFE15A || item.color == 0xFF5A5A || item.color == 0xEF4444;
+					const bool important = item.color == 0xFFE15A || item.color == 0xFF5A5A || item.color == 0xEF4444 || item.color == 0x62BFE0 || item.color == 0xE0A63C;
 					TextItem t = item;
 					if (overlaps(t.x - 2, t.y - 2, t.x + w + 2, t.y + h)) {
 						if (!important) continue;
@@ -2170,7 +2179,7 @@ namespace routeedit
 			if (sig != g_ui.panelSig) {
 				Pen panel(g_ui.panelText);
 				panel.Clear();
-				for (const auto& t : g_ui.items) if (!t.map) DrawText(panel, t, false);
+				for (const auto& t : g_ui.items) if (!t.map) DrawText(panel, t, t.outline && ((t.color >> 8) & 255) > 0x60);  // a small dark shadow under light text
 				g_ui.panelSig = sig;
 			}
 			g_ui.items.clear();
@@ -2252,7 +2261,7 @@ namespace routeedit
 			// The update runs the world behind the panel, so it is never started in combat (2026-10-29, the user).
 			if (secretunpause::PlayerInCombat()) {
 				Status("In combat: traffic can't be reset. Exit combat first.");
-				notify::Show("In combat: traffic can't be reset. Exit combat first.");
+				notify::Show("Can't update traffic in combat");
 				logger::Write("Route editor: start / swap refused, the player is in combat");
 				secretunpause::RefusedForCombat();
 				return;
@@ -2299,8 +2308,8 @@ namespace routeedit
 		constexpr double kInner = kPanelW - 28;      // content width
 		constexpr double kLabelW = 130;              // a row's label cell
 		// Constellation Slate palette (2026-11-24, user approved): obsidian glass, warm ivory text, cyan nav, gold field/warn, emerald save, coral hazard/delete.
-		constexpr unsigned kTeal = 0x38BDF8, kText = 0xF1EFEA, kDim = 0x7A8BA3, kAmber = 0xF59E0B, kCoral = 0xEF4444, kRowA = 0x131A26, kRowB = 0x1A2333;
-		constexpr unsigned kClearanceRed = 0xEF4444, kEmerald = 0x10B981, kDockBg = 0x0F141C, kDockBorder = 0x2A3444, kWellBg = 0x0B1018;
+		constexpr unsigned kTeal = 0x62BFE0, kText = 0xEEF2F2, kDim = 0xAAB4B4, kAmber = 0xE0A63C, kCoral = 0xEF4444, kRowA = 0x131A26, kRowB = 0x1A2333;
+		constexpr unsigned kClearanceRed = 0xEF4444, kEmerald = 0x4FD09A, kDockBg = 0x0F141C, kDockBorder = 0x2A3444, kWellBg = 0x0B1018;
 		constexpr double kLaneNoneFit = 2.5, kLaneAllFit = 3.5;  // m of lane: the smallest traffic hull (~2.2 m) plus margin; the widest common hulls
 		double PanelX() { return std::clamp(g_ui.width - kPanelW - 12 + g_f7Offset[2].dx, 12.0, std::max(12.0, g_ui.width - kPanelW - 12)); }
 		bool OverPanel(double x, double y) { for(const auto& r:g_contextRects)if(r.Contains(x,y))return true;return g_contextPanel&&x >= PanelX() && x <= PanelX() + kPanelW && y >= 12 && y <= g_ui.panelBottom; }
@@ -2722,9 +2731,9 @@ namespace routeedit
 		}
 		std::string RouteLabel(const std::string& id)
 		{
-			for (const auto& r : g_ed.file.routes) if (r.id == id) return r.label.empty() ? r.id : r.label;
-			for (const auto& o : g_ed.others) if (o.name == id) return o.route.label.empty() ? o.name : o.route.label;
-			return id;
+			for (const auto& r : g_ed.file.routes) if (r.id == id) return r.label.empty() ? f7layers::PlainName(r.id) : r.label;
+			for (const auto& o : g_ed.others) if (o.name == id) return o.route.label.empty() ? f7layers::PlainName(o.name) : o.route.label;
+			return f7layers::PlainName(id);
 		}
 		std::string AreaWords(const routefiles::Spot& s)
 		{
@@ -4600,7 +4609,7 @@ namespace routeedit
 				break;
 			}
 			case kNew: NewRoute(); break;
-			case kSave: Save(); break;
+			case kSave: Save((GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0); break;
             case kPanelPrevious: g_ed.panelPage=std::max(0,g_ed.panelPage-1);break;
             case kPanelNext: ++g_ed.panelPage;break;
             case kPermanentSave: if(EnsureDraft())Save(true);break;
@@ -5471,11 +5480,12 @@ namespace routeedit
                 if (lanes > 1 && same(0)) for (int k = 0; k < lanes; ++k) {  // lane numbers at the start, as the dock numbers them (right edge first)
                     double x, y; if (Local(c, lerp(laneMid(st[0], k), laneMid(st[1 % st.size()], k), .4), x, y)) MapNote("L" + std::to_string(k + 1) + (roadplan::Direction(r.road, k, lanes) > 0 ? "" : " <"), x + 5, y - 15, k == g_roadLane ? 0x72F3D2 : 0xDFE7EE, 60);
                 }
-                for (std::size_t t = 0; t < tiles && tags < 24; ++t) {  // a tag at the middle of every tile that is not the plain road
+                for (std::size_t t = 0; t < tiles && tags < 4; ++t) {  // only label selected tiles to avoid 200+ overlapping BOX W10, H5 tags
+                    if (!g_dock.tiles.Has(int(t))) continue;
                     const auto tag = roadvisual::TileTag(r, t); if (tag.empty()) continue;
                     const auto& a = r.points[t]; const auto& b = r.points[(t + 1) % r.points.size()]; double x, y;
                     if (!Local(c, { (a.x + b.x) / 2, (a.y + b.y) / 2, (a.z + b.z) / 2 }, x, y) || x < vl || x > vr || y < vt || y > vb) continue;
-                    MapNote("Tile " + std::to_string(t + 1) + ": " + tag, x + 8, y + 8, roadvisual::TravelTint(roadvisual::TileTravel(r, t)), 440); ++tags;
+                    MapNote("Tile " + std::to_string(t + 1) + ": " + tag, x + 8, y + 16, roadvisual::TravelTint(roadvisual::TileTravel(r, t)), 440); ++tags;
                 }
             }
             else if (!line.error && line.lane.size() >= 1 && line.Count() >= 2) {
@@ -5542,7 +5552,7 @@ namespace routeedit
                 }
                 legend.boxes = g_dock.on && g_dock.level == f7dock::Tile;
                 const auto text = roadvisual::Legend(legend);
-                const double legendY = (g_dock.on && g_dock.rect.h > 0) ? std::min(vb - 34.0, g_dock.rect.y - 26.0) : (vb - 34.0);
+                const double legendY = (g_dock.on && g_dock.stackTop > 0) ? std::min(vb - 34.0, g_dock.stackTop - 26.0) : (vb - 34.0);
                 if (!text.empty()) MapNote(text, vl + 14, legendY, 0xBFD9E8, std::max(200.0, std::min(900.0, vr - vl - 28)));
             }
             static ULONGLONG factsLogAt = 0; static std::string factsRoute;
@@ -5870,44 +5880,62 @@ namespace routeedit
 		// The flag is global FVO_TrafficManagerSeen in FVO_NPCPilots.esm: the game writes globals into the save, so later saves inherit it and a new game starts without it. Written as
 		// GlobalVariable.SetValue does (14204FD20: the float at +0x48). Written first, when the message is shown (unchanged since 2026-10-30).
 		static_assert(editormessage::kLetterPx == f7layers::kLetterPx);
-		constexpr int kMsgOk = 22190, kMsgPrev = 22191, kMsgNext = 22192;
+		constexpr int kMsgOk = 22190, kMsgPrev = 22191, kMsgNext = 22192, kMsgReadme = 22193, kMsgTopic = 22194;  // + topic (< 6)
+		enum class MsgKind { First, Readme, Script };
 		editormessage::Panel g_msg;
 		editormessage::FirstTimer g_msgFirst;
+		MsgKind g_msgKind = MsgKind::First;
+		int g_msgTopic = 0;
+		// The panel's shape per kind: the first-time one has key rows under its line, the readme a topic column (Basics also has key rows).
+		editormessage::Geometry MessageShape(int lines)
+		{
+			const bool readme = g_msgKind == MsgKind::Readme, keys = g_msgKind == MsgKind::First || (readme && g_msgTopic == 0);
+			if (readme) lines = lines > 0 ? std::max(lines, 9) : lines;  // the topic column needs the height
+			return editormessage::Layout(g_ui.width, g_ui.height, lines, readme ? 220.0 : 0.0, keys ? 100.0 : 0.0, readme ? 900.0 : 700.0);
+		}
 		editormessage::Geometry MessageGeometry()
 		{
-			return editormessage::Layout(g_ui.width, g_ui.height, g_msg.PageCount() > 1 ? 0 : int(g_msg.Lines().size()));
+			return MessageShape(g_msg.PageCount() > 1 ? 0 : int(g_msg.Lines().size()));
 		}
-		void ShowMessage(const char* why, const char* title, const char* body)
+		editormessage::Rect MessageTopicRect(const editormessage::Geometry& g, int i) { return { g.panel.x + editormessage::kSide, g.panel.y + 18 + i * 36.0, 190, 30 }; }
+		void ShowMessage(const char* why, MsgKind kind, int topic, const char* title, const char* body)
 		{
-			const auto g = editormessage::Layout(g_ui.width, g_ui.height, 0);
+			g_msgKind = kind; g_msgTopic = topic;
+			const auto g = MessageShape(0);
 			g_msg.Show(title, body, g.perLine, g.perPage);
 			logger::Write("OBS routeedit.message event=open why=%s pages=%d letters_per_line=%d lines_per_page=%d", why, g_msg.PageCount(), g.perLine, g.perPage);
+		}
+		void ShowTopic(int i)
+		{
+			i = std::clamp(i, 0, editormessage::kTopicCount - 1);
+			ShowMessage("readme", MsgKind::Readme, i, editormessage::kTopics[i].name, editormessage::kTopics[i].body);
 		}
 		void ShowReadme()
 		{
 			g_ed.menu = 0;
-			ShowMessage("readme", editormessage::kReadmeTitle, editormessage::kReadmeBody);
+			ShowTopic(0);
 		}
 		void ShowScriptModeMessage()
 		{
 			g_ed.menu = 0;
-			ShowMessage("script_mode_on", editormessage::kScriptTitle, editormessage::kScriptBody);
+			ShowMessage("script_mode_on", MsgKind::Script, 0, editormessage::kScriptTitle, editormessage::kScriptBody);
 		}
 		// One frame of the panel's input, before the editor reads anything else: fresh key presses from the keyboard and pad the editor already owns, and a fresh
-		// left click in the OK or page buttons at the editor's pointer (lx, ly). Edges are tracked here every frame, so a key or button held when it opens is not a press.
+		// left click on its buttons at the editor's pointer (lx, ly). Edges are tracked here every frame, so a key or button held when it opens is not a press.
+		// First time: R or the Readme button opens the readme. Readme: up / down or a click changes the topic.
 		void MessageInput(bool appFocused, bool navigating, double lx, double ly, std::uint32_t rawPad)
 		{
-			static bool was[8]{}, lmbWas = false;
+			static bool was[11]{}, lmbWas = false;
 			static std::uint32_t padWas = 0;
 			static int lastPerLine = 0, lastPerPage = 0;
-			constexpr int keys[8] = { 'E', VK_RETURN, VK_SPACE, VK_ESCAPE, VK_LEFT, VK_RIGHT, VK_PRIOR, VK_NEXT };
-			bool fresh[8]{};
-			for (int i = 0; i < 8; ++i) { const bool held = appFocused && (GetAsyncKeyState(keys[i]) & 0x8000) != 0; fresh[i] = held && !was[i]; was[i] = held; }
+			constexpr int keys[11] = { 'E', VK_RETURN, VK_SPACE, VK_ESCAPE, VK_LEFT, VK_RIGHT, VK_PRIOR, VK_NEXT, 'R', VK_UP, VK_DOWN };
+			bool fresh[11]{};
+			for (int i = 0; i < 11; ++i) { const bool held = appFocused && (GetAsyncKeyState(keys[i]) & 0x8000) != 0; fresh[i] = held && !was[i]; was[i] = held; }
 			const bool lmb = appFocused && !navigating && (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
 			const bool lmbFresh = lmb && !lmbWas; lmbWas = lmb;
 			const std::uint32_t pad = appFocused ? rawPad : 0u, padFresh = pad & ~padWas; padWas = pad;
 			if (!g_msg.IsOpen()) return;
-			const auto size = editormessage::Layout(g_ui.width, g_ui.height, 0);
+			const auto size = MessageShape(0);
 			if (size.perLine != lastPerLine || size.perPage != lastPerPage) { lastPerLine = size.perLine; lastPerPage = size.perPage; g_msg.Rewrap(size.perLine, size.perPage); }
 			const auto g = MessageGeometry();
 			editormessage::Input in;
@@ -5915,31 +5943,54 @@ namespace routeedit
 			in.padAccept = (padFresh & bindlogic::kA) != 0; in.padBack = (padFresh & bindlogic::kB) != 0;
 			in.prevPage = fresh[4] || fresh[6] || (padFresh & bindlogic::kDLeft) != 0;
 			in.nextPage = fresh[5] || fresh[7] || (padFresh & bindlogic::kDRight) != 0;
+			bool toReadme = g_msgKind == MsgKind::First && fresh[8];
+			int topic = -1;
+			if (g_msgKind == MsgKind::Readme) {
+				if (fresh[9] || (padFresh & bindlogic::kDUp)) topic = std::max(0, g_msgTopic - 1);
+				if (fresh[10] || (padFresh & bindlogic::kDDown)) topic = std::min(editormessage::kTopicCount - 1, g_msgTopic + 1);
+			}
 			if (lmbFresh) {
-				if (g.ok.Contains(lx, ly)) in.okClicked = true;
+				if (editormessage::Rect{ g.ok.x - 24, g.ok.y, g.ok.w + 24, g.ok.h }.Contains(lx, ly)) in.okClicked = true;
+				else if (g_msgKind == MsgKind::First && editormessage::Rect{ g.ok.x - 154, g.ok.y, 118, g.ok.h }.Contains(lx, ly)) toReadme = true;
 				else if (g_msg.PageCount() > 1 && g.prev.Contains(lx, ly)) in.prevPage = true;
 				else if (g_msg.PageCount() > 1 && g.next.Contains(lx, ly)) in.nextPage = true;
+				else if (g_msgKind == MsgKind::Readme) for (int i = 0; i < editormessage::kTopicCount; ++i) if (MessageTopicRect(g, i).Contains(lx, ly)) topic = i;
 			}
+			if (toReadme) { ShowTopic(0); return; }
+			if (topic >= 0 && topic != g_msgTopic) { ShowTopic(topic); return; }
 			const auto result = g_msg.Update(in);
 			if (result.closed) logger::Write("OBS routeedit.message event=close by=%s", in.okClicked ? "click_ok" : in.padAccept ? "pad_accept" : in.padBack ? "pad_back" : in.e ? "key_e" : in.enter ? "key_enter" : in.space ? "key_space" : "key_escape");
 		}
-		// The panel's picture, after the dock was laid out: the editor's dim cover, one centred glass box, wrapped text, the OK and page buttons. Everything the dock
+		// The panel's picture, after the dock was laid out: the editor's dim cover, one centred framed box, its text, key caps and buttons. Everything the dock
 		// or the old panels laid out this frame is dropped, so there is nothing under the pointer to click.
 		void MessageLayout()
 		{
-			g_ui.buttons.clear(); g_ui.polygons.clear(); g_ui.boxes.clear(); g_panelText.clear(); g_ed.menu = 0;
+			g_ui.buttons.clear(); g_ui.polygons.clear(); g_ui.boxes.clear(); g_panelText.clear(); g_contextRects.clear(); g_ed.menu = 0;
 			const auto g = MessageGeometry();
-			g_ui.boxes.push_back({ -20, -20, g_ui.width + 40, g_ui.height + 40, 0x05080C, .55, 0, 0 });
-			g_ui.boxes.push_back({ g.panel.x, g.panel.y, g.panel.w, g.panel.h, 0x141C29, .97, 0x3A4658, 1 });
-			DockText(g_msg.Title(), g.titleX, g.titleY, g.textW, kTeal);
+			g_ui.boxes.push_back({ -20, -20, g_ui.width + 40, g_ui.height + 40, 0x05080C, .45, 0, 0 });
+			g_ui.boxes.push_back({ g.panel.x, g.panel.y, g.panel.w, g.panel.h, kHudFill, .9, kHudEdge, .8 });
+			if (g_msgKind == MsgKind::Readme) {
+				for (int i = 0; i < editormessage::kTopicCount; ++i) { const auto t = MessageTopicRect(g, i);
+					DockButton(kMsgTopic + i, t.x, t.y, t.w, t.h, editormessage::kTopics[i].name, i == g_msgTopic, true, 23, 0, {}, kText); }
+				g_ui.boxes.push_back({ g.textX - 16, g.panel.y + 16, 1, g.panel.h - 32, kHudEdge, .35, 0, 0 });
+			}
+			DockText(g_msg.Title(), g.titleX, g.titleY, g.textW, g_msgKind == MsgKind::Script ? kAmber : kTeal, kUnit * 1.4);
 			double y = g.textY;
 			for (const auto& line : g_msg.Lines()) { if (!line.empty()) DockText(line, g.textX, y, g.textW, kText); y += editormessage::kLineH; }
+			const bool readmeKeys = g_msgKind == MsgKind::Readme && g_msgTopic == 0;
+			if ((g_msgKind == MsgKind::First || readmeKeys) && g_msg.Page() == 0) {
+				y += 8;
+				for (const auto& k : readmeKeys ? editormessage::kBasicsKeys : editormessage::kFirstKeys) {
+					DockButton(0, g.textX, y, 120, 24, k.cap, false, true, 23, 0, {}, kText); DockText(k.what, g.textX + 134, y + 2, g.textW - 134, kText); y += 30;
+				}
+			}
 			if (g_msg.PageCount() > 1) {
-				DockButton(kMsgPrev, g.prev.x, g.prev.y, g.prev.w, g.prev.h, "Previous", false, g_msg.Page() > 0, 0);
-				DockButton(kMsgNext, g.next.x, g.next.y, g.next.w, g.next.h, "Next", false, g_msg.Page() + 1 < g_msg.PageCount(), 0);
+				DockButton(kMsgPrev, g.prev.x, g.prev.y, g.prev.w, g.prev.h, "Previous", false, g_msg.Page() > 0, 23, 0, {}, kText);
+				DockButton(kMsgNext, g.next.x, g.next.y, g.next.w, g.next.h, "Next", false, g_msg.Page() + 1 < g_msg.PageCount(), 23, 0, {}, kText);
 				DockText("Page " + std::to_string(g_msg.Page() + 1) + " / " + std::to_string(g_msg.PageCount()), g.next.x + g.next.w + 14, g.ok.y + 6, 120, kDim);
 			}
-			DockButton(kMsgOk, g.ok.x, g.ok.y, g.ok.w, g.ok.h, "OK [E]", true, true, 0);
+			if (g_msgKind == MsgKind::First) DockButton(kMsgReadme, g.ok.x - 154, g.ok.y, 118, g.ok.h, "Readme [R]", false, true, 23, 0, {}, kText);
+			DockButton(kMsgOk, g.ok.x - 24, g.ok.y, g.ok.w + 24, g.ok.h, g_msgKind == MsgKind::Readme ? "Close [Esc]" : "Got it [Enter]", false, true, 23, 0, {}, kText);
 		}
 		void FirstMapMessage(bool focused)
 		{
@@ -5953,7 +6004,7 @@ namespace routeedit
 			float& value = *reinterpret_cast<float*>(seen + 0x48);
 			if (value != 0.f) return;
 			value = 1.f;
-			ShowMessage("first_time", editormessage::kFirstTitle, editormessage::kFirstBody);
+			ShowMessage("first_time", MsgKind::First, 0, editormessage::kFirstTitle, editormessage::kFirstBody);
 			logger::Write("Route editor: first-time Traffic Manager message shown");
 		}
 
@@ -5971,7 +6022,7 @@ namespace routeedit
             auto draw=[&](const trafficdata::Route& route,int index){
                 const auto line=EditorLine(route);const auto color=RouteColor(route,index);
                 DrawRoute(lines,c,line,color,2,.75,RouteFlies(route));
-                RouteName(movie,c,line,route.label.empty()?route.name:route.label,color);
+                RouteName(movie,c,line,route.label.empty()?f7layers::PlainName(route.name):route.label,color);
             };
             int index=0;
             // Saved working routes, never an uncommitted drag preview.
@@ -5981,6 +6032,315 @@ namespace routeedit
             for(const auto& spot:g_ed.saved.spawns)DrawConeMark(lines,c,{spot.at.x,spot.at.y,spot.at.z},6,{0xC58BFF,0x5B349A},.85);
             FlushText();
         }
+
+		// 2026-12-27: the screen's panels, bar and text, moved unchanged out of WorkBody so the offline preview (work/fvo-keel/tools/f7preview) draws with the game's own code.
+		void DrawScreenUi(uptr movie, Pen& panel, const routemap::Camera& c, const trafficdata::Route* shown, bool timeKnown, int minute, double lx, double ly, bool haveMouse, bool altHeld, bool shift, ULONGLONG now)
+		{
+			// ---- toolbar, menus and panel (stage 2) ----
+			g_f7Clock = GetTickCount64() * .001; LoadF7Layout();
+			{
+				int nearest = -1; double best = 1e300;
+				if (shown) for (int i = 0; i < int(shown->points.size()); ++i) { double x = 0, y = 0; const auto& p = shown->points[std::size_t(i)];
+					if (Local(c, { p.x, p.y, p.z }, x, y)) { const double d = std::hypot(x - g_ui.width * .5, y - g_ui.height * .5); if (d < best) { best = d; nearest = i; } } }
+				g_f7Nearest = nearest;
+				static std::string lastSelection;
+				const std::string selection = std::string(g_ed.point >= 0 ? "pinned" : "nearest") + "/" + std::to_string(g_ed.point >= 0 ? g_ed.point : nearest) + "/" + (shown ? shown->name : std::string());
+				if (selection != lastSelection) {
+					if (lastSelection.rfind(g_ed.point >= 0 ? "nearest" : "pinned", 0) == 0) g_f7Divider = false;
+					lastSelection = selection; g_f7Highlight = -1;
+					logger::Write("OBS system=f7.select mode=%s kind=%s point=%d route=%s", g_ed.point >= 0 ? "pinned" : "nearest", g_ed.link >= 0 ? "link" : g_ed.spot >= 0 ? "place" : g_ed.zone >= 0 ? "zone" : "point",
+						(g_ed.point >= 0 ? g_ed.point : nearest) + 1, shown ? shown->name.c_str() : "");
+				}
+			}
+			if (g_dock.on) { Layout(shown, timeKnown, minute); DockLayout(shown, c); }  // the F7 dock (2026-11-06) replaces the side panel and context layers
+			else { Layout(shown, timeKnown, minute);ContextLayout(shown,c);BasicFilter(); }
+			if (g_msg.IsOpen()) MessageLayout();  // the message panel replaces everything laid out above while it is open
+			constexpr unsigned kGlassTint = kDockBg, kGlassAmber = kAmber, kGlassEmerald = kEmerald;  // Constellation Slate smoked glass
+			// Multi-colour on states: Drive green, Hover blue, Both violet, Save emerald, Allow/PermSave gold, delete coral, nav/active cyan.
+			auto isGlassOn = [&](unsigned f) { return f == kTeal || f == kGlassAmber || f == kGlassEmerald || f == kCoral || f == roadvisual::kDriveTint || f == roadvisual::kHoverTint || f == roadvisual::kBothTint; };
+			auto lighten = [](unsigned c) { const unsigned r = ((c >> 16) & 255) + (255 - ((c >> 16) & 255)) * 55 / 100, g = ((c >> 8) & 255) + (255 - ((c >> 8) & 255)) * 55 / 100, b = (c & 255) + (255 - (c & 255)) * 55 / 100; return (r << 16) | (g << 8) | b; };
+			auto glassOf = [&](const std::string& word) -> unsigned {
+				if (word == "Drive") return roadvisual::kDriveTint; if (word == "Hover") return roadvisual::kHoverTint; if (word == "Both") return roadvisual::kBothTint;
+				if (word == "Allow") return kGlassAmber; if (word == "Save") return kGlassEmerald; return kTeal; };
+			auto frame = [&](double x, double y, double w, double h, unsigned fill, double alpha, unsigned edge, double edgeAlpha) {
+				if (fill == kHudFill) {  // 2026-12-26 look: a thin rounded frame over a light fill
+					if (edgeAlpha > 0) panel.Style(1.5, edge, edgeAlpha); else panel.NoLine();
+					panel.Fill(fill, alpha); panel.RoundRect(x, y, w, h, std::min(20.0, h * .6)); panel.End(); panel.NoLine(); return;
+				}
+				// UI_RULES 3: containers 12 px with a bevel, controls 5 px flat, list rows and hairlines square.
+				const bool container = w >= 200 && h >= 46, row = (w >= 200 && h < 46) || h <= 6 || w <= 6;
+				const double radius = container ? std::min({ 12.0, w * .5, h * .5 }) : row ? 0.0 : std::min({ 5.0, w * .5, h * .5 });
+				const bool surface = container && (fill == kDockBg || fill == kWellBg || fill == 0x141C29 || fill == 0x0B1119 || fill == kRowA || fill == kRowB);
+				if (surface) {
+					panel.NoLine(); panel.Fill(kGlassTint, std::min(alpha, .78)); panel.RoundRect(x, y, w, h, 2 * radius); panel.End();
+					if (w > 6 && h > 6) {
+						auto cx = [&](double v) { return std::clamp(v, x + radius, x + w - radius); };
+						const double bw = std::min(w * .16, 130.0), lean = std::min(h * .5, 70.0), x0 = x + w * .05;
+						panel.NoLine(); panel.Fill(0xFFFFFF, .04);  // subtle glare band
+						panel.Move(cx(x0), y + h - 1); panel.Line(cx(x0 + bw), y + h - 1); panel.Line(cx(x0 + bw + lean), y + 1); panel.Line(cx(x0 + lean), y + 1); panel.End();
+						panel.NoLine();
+						panel.Style(2, kTeal, .08); panel.RoundRect(x + 2, y + 2, w - 4, h - 4, 2 * std::max(0.0, radius - 2));  // subtle Constellation cyan inner glow
+						panel.Style(1, kDockBorder, .70); panel.RoundRect(x + .5, y + .5, w - 1, h - 1, 2 * radius);  // crisp slate rim
+						panel.Style(1, 0xFFFFFF, .32); panel.Move(x + radius, y + 1.5); panel.Line(x + w - radius, y + 1.5);  // top bevel highlight
+						panel.Style(1, 0xFFFFFF, .08); panel.Move(x + radius, y + h - 1.5); panel.Line(x + w - radius, y + h - 1.5);
+					}
+					if (edgeAlpha > 0) { panel.Style(1, edge, edgeAlpha * .45); panel.RoundRect(x, y, w, h, 2 * radius); }
+					panel.NoLine();
+					return;
+				}
+				// Controls are glass too: subtle dark-slate tint when idle, semantic Constellation glass when active.
+				const bool control = !container && !row && w >= 24 && h >= 18;
+				const bool glassIdle = control && (fill == kRowA || fill == kRowB || fill == kDockBg || fill == kWellBg || fill == 0x1A2331 || fill == 0x141C29);
+				const bool glassOn = control && isGlassOn(fill) && alpha >= .99;
+				if (glassIdle || glassOn) {
+					const unsigned tint = glassOn ? fill : (fill == kWellBg ? kWellBg : 0xFFFFFF);
+					panel.NoLine(); panel.Fill(tint, glassOn ? .62 : (fill == kWellBg ? .65 : .08)); panel.RoundRect(x, y, w, h, 2 * radius); panel.End();
+					const bool accentEdge = edgeAlpha > 0 && (edge == kTeal || edge == kEmerald || edge == kAmber || edge == kCoral);
+					if (accentEdge) panel.Style(1, edge, edgeAlpha);
+					else if (glassOn) panel.Style(1, lighten(fill), .85);
+					else panel.Style(1, kDockBorder, edgeAlpha > 0 ? .75 : .45);
+					panel.RoundRect(x, y, w, h, 2 * radius);
+					panel.Style(1, 0xFFFFFF, glassOn ? .50 : .20); panel.Move(x + radius + 1, y + 1.5); panel.Line(x + w - radius - 1, y + 1.5);
+					panel.NoLine();
+					return;
+				}
+				if (edgeAlpha > 0) panel.Style(1, edge, edgeAlpha); else panel.NoLine();
+				panel.Fill(fill, alpha); panel.RoundRect(x, y, w, h, 2 * radius); panel.End();
+				panel.NoLine();
+			};
+			const double px = PanelX();
+			if (g_f7NodeView) DrawNodeView(panel, c, movie);  // Node view: the network over the dimmed map, under the UI
+			if (g_dock.on && !g_msg.IsOpen()) {  // a soft faint fade at the bottom of the screen, strongest in the middle
+				panel.NoLine();
+				auto shade = [&](const f7layers::Outline2& o, double a) { panel.Fill(0x090C07, a); panel.Move(o.front().first, o.front().second); for (const auto& p : o) panel.Line(p.first, p.second); panel.End(); };
+				constexpr double kPi = 3.141592653589793;
+				for (int i = 0; i < 8; ++i) shade(f7layers::Ellipse(g_ui.width / 2, g_ui.height, g_ui.width * .29 * (1 - .1 * i), g_ui.height * .24 * (1 - .1 * i), kPi, 2 * kPi), .065);
+				for (int i = 0; i < 8; ++i) shade(f7layers::Ellipse(g_ui.barX + g_ui.barW / 2, g_ui.barY + g_ui.barH / 2, g_ui.barW * .72 * (1 - .09 * i), g_ui.barH * 1.25 * (1 - .09 * i), 0, 2 * kPi), .08);
+			}
+if (!g_dock.on || g_msg.IsOpen()) frame(g_ui.barX, g_ui.barY, g_ui.barW, g_ui.barH, kDockBg, 0.95, kDockBorder, 1);  // the dock's top tools have only a soft shade
+			if(g_contextPanel)frame(px, 12, kPanelW, g_ui.panelBottom - 12, kDockBg, 0.94, kDockBorder, 1);
+			if(g_contextPanel)frame(px, 12, kPanelW, 62, kWellBg, 0.85, 0, 0);
+			for (const auto& bx : g_ui.boxes) frame(bx.x, bx.y, bx.w, bx.h, bx.fill, bx.alpha, bx.line, bx.lineAlpha);
+            for(const auto& polygon:g_ui.polygons)if(polygon.points.size()>2){panel.Style(1,polygon.color,.9);panel.Fill(polygon.color,polygon.alpha);panel.Move(polygon.points.front().first,polygon.points.front().second);for(const auto& p:polygon.points)panel.Line(p.first,p.second);panel.Line(polygon.points.front().first,polygon.points.front().second);panel.End();panel.NoLine();}
+
+			if (g_ed.menu) frame(g_ui.menuX, g_ui.menuY, g_ui.menuW, g_ui.menuH, kDockBg, 0.97, kDockBorder, 1);
+			for (const auto& b : g_ui.buttons) {
+				const unsigned textColor = !b.enabled ? 0x5C6876u : b.active && (b.style == 0 || b.style == 1 || b.style == 5) ? 0x07211Fu : kText;
+				const double tw = TextWidth(b.text);
+				switch (b.style) {
+				case 20: {  // 2026-12-26: a key cap with its small label under it (tools and prompts); text = key, value = label
+					const double ks = std::clamp(g_ui.height / 1080.0, .65, 2.0), ul = 1.45 * ks, us = 1.5 * ks;
+					const double capW = std::max(30.0 * ks, TextWidth(b.text, us) + 14 * ks), capH = 25 * ks, cx0 = b.x + (b.w - capW) / 2;
+					const unsigned col = !b.enabled ? 0x6A747Cu : b.active ? kTeal : kHudEdge;
+					panel.Style(1.5, col, .95); panel.Fill(kHudFill, .38); panel.RoundRect(cx0, b.y, capW, capH, 13 * ks); panel.End(); panel.NoLine();
+					Text(movie, b.text, b.x + (b.w - TextWidth(b.text, us)) / 2, b.y + (capH - 6 * us) / 2 - 5, b.active ? kTeal : kText, b.w + 4, false, us);
+					Text(movie, b.value, b.x + (b.w - TextWidth(b.value, ul)) / 2, b.y + capH + 9 * ks - 5, col, b.w + 4, false, ul);
+					break;
+				}
+				case 21: {  // a tile of the bar: small label, value under it; swatch = the value's colour
+					const double ks = std::clamp(g_ui.height / 1080.0, .65, 2.0), ul = 1.35 * ks, uv = 2.0 * ks;
+					const bool over = haveMouse && lx >= b.x && lx <= b.x + b.w && ly >= b.y && ly <= b.y + b.h;
+					if (b.active || over) { panel.Style(1.5, b.active ? kTeal : kText, b.active ? 1 : .4); panel.RoundRect(b.x, b.y, b.w, b.h, 14 * ks); panel.NoLine(); }
+					const unsigned label = !b.enabled ? 0x6A747Cu : b.active ? kTeal : 0xD5DCDCu, value = !b.enabled ? 0x6A747Cu : b.swatch ? b.swatch : b.active ? kTeal : kText;
+					Text(movie, b.text, b.x + (b.w - TextWidth(b.text, ul)) / 2, b.y + 6 * ks - 5, label, b.w + 4, false, ul);
+					Text(movie, b.value, b.x + (b.w - TextWidth(b.value, uv)) / 2, b.y + 26 * ks - 5, value, b.w + 4, false, uv);
+					break;
+				}
+				case 22: {  // a bubble of the bar: text names the icon (routes, places, city)
+					const double r = b.w / 2, cx0 = b.x + r, cy0 = b.y + b.h / 2, k = b.w / 40.0;
+					panel.Style(1.5, b.active ? kText : kHudEdge, 1); panel.Fill(b.active ? kText : kHudFill, b.active ? 1 : .2); panel.Circle(cx0, cy0, r); panel.End();
+					panel.Style(1.6, b.active ? 0x10140Fu : kText, 1);
+					auto px = [&](double v) { return cx0 + (v - 12) * k * 1.15; };
+					auto py = [&](double v) { return cy0 + (v - 12) * k * 1.15; };
+					auto path = [&](std::initializer_list<std::pair<double, double>> pts) { bool first = true; for (const auto& p : pts) { if (first) panel.Move(px(p.first), py(p.second)); else panel.Line(px(p.first), py(p.second)); first = false; } };
+					if (b.text == "routes") { path({ { 8, 17 }, { 16, 17 }, { 18, 14 }, { 16, 11 }, { 8, 11 }, { 6, 8 }, { 8, 5 }, { 16, 5 } }); panel.Circle(px(6), py(17), 2 * k); panel.Circle(px(18), py(5), 2 * k); }
+					else if (b.text == "places") { path({ { 12, 21 }, { 6, 13 }, { 5, 9 }, { 8, 4 }, { 12, 3 }, { 16, 4 }, { 19, 9 }, { 18, 13 }, { 12, 21 } }); panel.Circle(px(12), py(10), 2.5 * k); }
+					else { path({ { 3, 17 }, { 3, 14 }, { 6, 9 }, { 18, 9 }, { 21, 14 }, { 21, 17 }, { 3, 17 } }); path({ { 3, 14 }, { 21, 14 } }); panel.Circle(px(7), py(18), 2 * k); panel.Circle(px(17), py(18), 2 * k); }
+					panel.NoLine();
+					break;
+				}
+				case 23: {  // a thin rounded tag; swatch = its colour
+					const double ks = std::clamp(g_ui.height / 1080.0, .65, 2.0), uc = (b.text == "-" || b.text == "+" ? 2.4 : 1.5) * ks;
+					const unsigned col = !b.enabled ? 0x6A747Cu : b.active ? kTeal : b.swatch ? b.swatch : kText;
+					panel.Style(1.5, col, .95); panel.Fill(kHudFill, .38); panel.RoundRect(b.x, b.y, b.w, b.h, 14 * ks); panel.End(); panel.NoLine();
+					Text(movie, b.text, b.x + (b.w - TextWidth(b.text, uc)) / 2, b.y + (b.h - 6 * uc) / 2 - 5, col, b.w + 4, false, uc);
+					break;
+				}
+				case 24: {  // words that can be pressed (breadcrumb, the typed number)
+					const double ks = std::clamp(g_ui.height / 1080.0, .65, 2.0), uc = (b.value == "big" ? 2.4 : 1.5) * ks;
+					const bool over = haveMouse && lx >= b.x && lx <= b.x + b.w && ly >= b.y && ly <= b.y + b.h;
+					Text(movie, b.text, b.x + (b.w - TextWidth(b.text, uc)) / 2, b.y + (b.h - 6 * uc) / 2 - 5, over || b.active ? kText : b.swatch ? b.swatch : kText, b.w + 4, false, uc);
+					break;
+				}
+				case 26: {  // Help: a mildly tilted box at the right of the bar
+					const double ks = std::clamp(g_ui.height / 1080.0, .65, 2.0), ul = 1.45 * ks, ub = 3.6 * ks;
+					const unsigned col = b.active ? kTeal : kHudEdge;
+					const auto o = f7layers::HelpOutline(b.x, b.y, b.w, b.h, ks);
+					panel.Style(1.5, col, .9); panel.Fill(kHudFill, .38); panel.Move(o.front().first, o.front().second); for (const auto& p : o) panel.Line(p.first, p.second); panel.Line(o.front().first, o.front().second); panel.End(); panel.NoLine();
+					Text(movie, b.text, b.x + (b.w - TextWidth(b.text, ub)) / 2, b.y + 10 * ks - 5, b.active ? kTeal : kText, b.w + 4, false, ub);
+					Text(movie, b.value, b.x + (b.w - TextWidth(b.value, ul)) / 2, b.y + 40 * ks - 5, b.active ? kTeal : kText, b.w + 4, false, ul);
+					break;
+				}
+				case 1: {  // toolbar tool: its name, its key under it
+					if (b.active) frame(b.x, b.y, b.w, b.h, kTeal, 1, 0, 0);
+					panel.Style(1, 0x3A4658, 1); panel.Move(b.x + b.w, b.y); panel.Line(b.x + b.w, b.y + b.h); panel.NoLine();
+					Text(movie, b.text, b.x + (b.w - tw) / 2, b.y + 7, textColor, b.w);
+					if (!b.key.empty()) Text(movie, b.key, b.x + (b.w - TextWidth(b.key)) / 2, b.y + 24, b.active ? 0x1D4F4A : kDim, b.w);
+					break;
+				}
+				case 2: {  // folded group: a triangle, its name, its one-line summary
+					const double ty = b.y + b.h / 2;
+					panel.NoLine(); panel.Fill(b.active ? kTeal : kText, 1);
+					if (b.active) { panel.Move(b.x + 2, ty - 3); panel.Line(b.x + 12, ty - 3); panel.Line(b.x + 7, ty + 3); }
+					else { panel.Move(b.x + 4, ty - 5); panel.Line(b.x + 10, ty); panel.Line(b.x + 4, ty + 5); }
+					panel.End();
+					Text(movie, b.text, b.x + 18, b.y + 4, b.active ? kTeal : kText, 140);
+					if (!b.value.empty()) Text(movie, b.value, b.x + b.w - std::min(TextWidth(b.value), b.w - 150), b.y + 4, kDim, b.w - 150);
+					break;
+				}
+				case 3: {  // a line of the routes list
+					if (b.active) { frame(b.x, b.y, b.w, b.h, kTeal, 0.17, 0, 0); frame(b.x, b.y, 2, b.h, kTeal, 1, 0, 0); }
+					double tx = b.x + 8;
+					if (b.swatch) { frame(b.x + 8, b.y + 10, 18, 3, b.swatch, 1, 0, 0); tx = b.x + 34; }
+					const double vw = TextWidth(b.value);
+					Text(movie, b.text, tx, b.y + 3, b.swatch ? kText : kTeal, b.w - (tx - b.x) - vw - 12);
+					if (!b.value.empty()) Text(movie, b.value, b.x + b.w - vw - 8, b.y + 3, kDim, vw + 4);
+					break;
+				}
+				case 4: {  // a menu line
+					panel.Style(1, 0x3A4658, 1); panel.Move(b.x, b.y + b.h); panel.Line(b.x + b.w, b.y + b.h); panel.NoLine();
+					Text(movie, b.text, b.x + 12, b.y + 5, b.enabled ? kText : 0x5C6876, b.w - 24);
+					const std::string right = !b.key.empty() ? b.key : b.value;
+					if (!right.empty()) Text(movie, right, b.x + b.w - TextWidth(right) - 10, b.y + 5, kDim, TextWidth(right) + 4);
+					break;
+				}
+				case 5:  // one of a row's choices
+					frame(b.x, b.y, b.w, b.h, b.active ? glassOf(b.text) : 0x141C29, b.active ? 1 : 0.6, 0x3A4658, b.active ? 0 : 1);
+					Text(movie, b.text, b.x + (b.w - tw) / 2, b.y + 3, !b.enabled ? 0x5C6876u : b.active ? 0x07211Fu : kDim, b.w);
+					break;
+				case 7:  // delete: red outline; red when it is asking for the second click
+					frame(b.x, b.y, b.w, b.h, b.active ? kCoral : 0x141C29, b.active ? 1 : 0.6, kCoral, b.active ? 0 : 1);
+					Text(movie, b.text, b.x + (b.w - tw) / 2, b.y + (b.h - 16) / 2, b.active ? 0x260A05u : kCoral, b.w);
+					break;
+				case 8: {  // a dock card: its name, its summary under it
+					frame(b.x, b.y, b.w, b.h, !b.enabled ? kWellBg : kRowA, 1, b.active ? kTeal : kDockBorder, 1);
+					double tx = b.x + 12;
+					if (b.swatch) { frame(tx, b.y + 15, 18, 3, b.swatch, 1, 0, 0); tx += 26; }
+					Text(movie, b.text, tx, b.y + 9, b.enabled ? kText : 0x5C6876u, b.w - (tx - b.x) - 30);
+					if (!b.value.empty()) Text(movie, b.value, b.x + 12, b.y + 31, kDim, b.w - 42);
+					break;
+				}
+				case 9:  // a dock value: recessed Constellation well; cyan ring while typing
+					frame(b.x, b.y, b.w, b.h, kWellBg, 1, b.active ? kTeal : kDockBorder, b.active ? 1 : .75);
+					Text(movie, b.text, b.x + (b.w - tw) / 2, b.y + (b.h - 16) / 2, !b.enabled ? 0x5C6876u : b.active ? kTeal : kText, b.w);
+					break;
+				case 6:  // the problems badge
+					frame(b.x, b.y, b.w, b.h, kAmber, b.active ? 0.75 : 1, 0, 0);
+					Text(movie, b.text, b.x + 8, b.y + 3, 0x1A1102, b.w - 16);
+					break;
+				default: {  // a panel button; semantic Constellation edges for Save (emerald), Perm Save (gold), Test (cyan)
+					const bool isSaveBtn = b.id == kSave;
+					const bool isPermBtn = b.id == kPermanentSave;
+					const bool isTestBtn = b.id == kDockTest;
+					const unsigned fillC = !b.enabled ? kWellBg : isSaveBtn && b.active ? kGlassEmerald : b.active ? glassOf(b.text) : kRowA;
+					const unsigned edgeC = !b.enabled ? kDockBorder : isSaveBtn ? kEmerald : isPermBtn ? kAmber : isTestBtn ? kTeal : kDockBorder;
+					const double edgeA = b.active ? 0.0 : (isSaveBtn || isPermBtn || isTestBtn ? 0.85 : 1.0);
+					const unsigned txtC = !b.enabled ? 0x5C6876u : b.active ? 0x07131Au : isSaveBtn ? kEmerald : isPermBtn ? kAmber : isTestBtn ? kTeal : textColor;
+					frame(b.x, b.y, b.w, b.h, fillC, 1, edgeC, edgeA);
+					const double kw = TextWidth(b.key);
+					if (b.nav == 2 && b.enabled) { Text(movie, b.text, b.x + 30 + 14, b.y + (b.h - 16) / 2, txtC, b.w - 30 - 20); break; }  // split button: the arrow square, a divider, then the name
+					if (!b.key.empty() && tw + kw + 16 <= b.w) {
+						Text(movie, b.text, b.x + 8, b.y + (b.h - 16) / 2, txtC, b.w - kw - 12);
+						Text(movie, b.key, b.x + b.w - kw - 6, b.y + (b.h - 16) / 2, b.active ? 0x1D4F4A : kDim, kw + 4);
+					}
+					else Text(movie, b.text, b.x + (b.w - tw) / 2, b.y + (b.h - 16) / 2, txtC, b.w);
+					break;
+				}
+				}
+				// The dock's doors (user, 2026-11-06): anything that moves you to another menu has a teal frame and a solid teal tab with an
+				// arrow, > going down (right edge), < going up (left edge), so it never reads as an ordinary control.
+				if (b.nav && b.enabled) {
+					frame(b.x, b.y, b.w, b.h, kTeal, .10, kTeal, .75);
+					const double tab = std::min(30.0, b.w * .4), tx = b.nav == 2 ? b.x : b.x + b.w - tab, dividerX = b.nav == 2 ? tx + tab : tx;
+					panel.NoLine(); panel.Fill(kTeal, .20); panel.Move(tx + 1, b.y + 1); panel.Line(tx + tab - 1, b.y + 1); panel.Line(tx + tab - 1, b.y + b.h - 1); panel.Line(tx + 1, b.y + b.h - 1); panel.End();
+					panel.Style(1, 0xFFFFFF, .26); panel.Move(dividerX, b.y + 4); panel.Line(dividerX, b.y + b.h - 4); panel.NoLine();
+					Text(movie, b.nav == 2 ? "<" : ">", tx + (tab - TextWidth(">")) / 2, b.y + (b.h - 16) / 2, kTeal, tab);
+				}
+			}
+			for (const auto& t : g_panelText) Text(movie, t.text, t.x, t.y, t.color, t.w, false, t.unit);
+
+			// Messages: one box under the toolbar (naming first), gone after 12 s.
+			{
+				std::vector<std::pair<std::string, unsigned>> msg;
+				if (g_ed.naming) { msg.push_back({ "Name: " + g_ed.nameBuf + "_", 0xFFE15A }); msg.push_back({ "Enter keeps it, Esc cancels", kDim }); }
+				if (!g_ed.status.empty() && now - g_ed.statusAt < 12000)
+					for (const auto& l : strokefont::Wrap(g_ed.status, strokefont::Fit(g_dock.on && g_dock.noteY > 0 ? 500 : 200, kUnit))) msg.push_back({ l, kText });
+				if (!g_ui.calibrated) msg.push_back({ "Move the mouse across the map once to line the overlay up", kAmber });
+				if (msg.size() > 4) msg.resize(4);
+				if (!msg.empty() && !g_msg.IsOpen()) {
+										const double mh = 14 + kLine * double(msg.size()); double mw = std::clamp((g_f7AreaRect[1].w > 0 ? g_f7AreaRect[1].x - 20 : 520.0) - 12 - g_f7Offset[3].dx, 220.0, 520.0);
+					double mx = std::clamp(12 + g_f7Offset[3].dx, 12.0, std::max(12.0, g_ui.width - mw - 12)), my = std::clamp(g_ui.height - 12 - mh + g_f7Offset[3].dy, 12.0, std::max(12.0, g_ui.height - mh - 12));
+					if (g_dock.on && g_dock.noteY > 0) { double widest = 0; for (const auto& m : msg) widest = std::max(widest, TextWidth(m.first)); mw = widest + 24; mx = (g_ui.width - mw) / 2; my = g_dock.noteY; }  // the dock: messages sit under the selection line
+					g_f7AreaRect[3] = { mx, my, mw, mh };
+					frame(mx, my, mw, mh, kHudFill, 0.7, kHudEdge, .7);
+					double yy = my + 4;
+					for (const auto& [t, col] : msg) { Text(movie, t, mx + 10, yy, col, mw - 20); yy += kLine; }
+				}
+			}
+			if (g_f7Arrange) {
+				const char* names[]{ "Toolbar", "Dock", "Side panel", "Messages" };
+				for (int a = 0; a < 4; ++a) { const auto r = g_f7AreaRect[std::size_t(a)]; if (r.w <= 0) continue;
+					for (double x = r.x; x < r.x + r.w; x += 14) { frame(x, r.y - 3, 7, 2, kAmber, 1, 0, 0); frame(x, r.y + r.h + 1, 7, 2, kAmber, 1, 0, 0); }
+					for (double y = r.y; y < r.y + r.h; y += 14) { frame(r.x - 3, y, 2, 7, kAmber, 1, 0, 0); frame(r.x + r.w + 1, y, 2, 7, kAmber, 1, 0, 0); }
+					Text(movie, std::string(names[a]) + ": drag to move", r.x + 8, r.y + 2, kAmber, std::max(60.0, r.w - 90));
+					frame(r.x + r.w - 66, r.y + 2, 60, 20, 0x141C29, .95, kAmber, 1); Text(movie, "Reset", r.x + r.w - 58, r.y + 3, kAmber, 52); }
+			}
+			// Key hints (as the mockup has them): one row of boxed keys for the tool in use, left of the map's own buttons
+			// (Database, Missions, Return, Fast travel, Back), which start at about x 1050 of 1920.
+			{
+				std::vector<std::pair<const char*, const char*>> hints;
+				switch (g_ed.mode) {
+				case Mode::Drop: hints = { { "Click", "Add point" }, { "Wheel", "Height" }, { "R-drag", "Turn map" }, { "Ins", "Add anywhere" } }; break;
+				case Mode::Drag: hints = { { "Drag", "Move" }, { "Ctrl+click", "Add to selection" }, { "Alt+drag", "Up/down" }, { "Wheel", "Height" } }; break;
+				case Mode::Route: hints = { { "Drag", "Move route" }, { "Handle", "Turn" }, { "Wheel", "Raise" }, { "Ctrl+wheel", "Size" } }; break;
+				case Mode::Connect: hints = { { "Click a route", "Join the selected end" }, { "- / +", "Share" } }; break;
+				case Mode::Landing: hints = { { "Click", "Place" }, { "Drag", "Move" }, { "Alt+drag", "Up/down" }, { "Wheel", "Turn" } }; break;
+				case Mode::Zone: hints = { { "Click", "Place" }, { "Drag", "Move" }, { "Alt+drag", "Up/down" }, { "Wheel", "Size" } }; break;
+				case Mode::Hazard: hints = { { "Click", g_ed.hazardLine.active ? "Set length and direction" : "Set it down" }, { "Esc", "Cancel" }, { "Q / R", "Select / Move it" }, { "Sizes", "in the dock" } }; break;
+				case Mode::Spawn: hints = { { "Click", "Place" }, { "Drag", "Move" }, { "Alt+drag", "Up/down" } }; break;
+				case Mode::Shape: hints = { { "Click", g_ed.shapeAt ? "Set its size" : "Place its centre" }, { "R-drag", "Turn map" } }; break;
+				default: hints = { { "Click", "Select" }, { "Ctrl+click", "Add to selection" }, { "Del", "Delete" }, { "R-drag", "Turn map" } }; break;
+				}
+				if (g_dock.on && (g_ed.mode == Mode::Select || g_ed.mode == Mode::Drag))  // the dock's selection rules (user, 2026-11-06)
+					hints = { { "Click", "Point / tile" }, { "Dbl-click", "All of them" }, { "Ctrl+click", "Add / remove" }, { "Esc", "Up a level" } };
+				if (altHeld) hints = !g_photoHost && shift ? std::vector<std::pair<const char*, const char*>>{ { "W S", "Tilt map" }, { "A D", "Turn map" }, { "Mouse", "Both" } }
+					: std::vector<std::pair<const char*, const char*>>{ { "WASD", "Move" }, { "Q E", "Down, up" }, { "Z C", "Turn" }, { "Ctrl", "Fine" }, { "Shift", "Fast" } };
+				else hints.push_back({ "Alt", "Move keys" });
+				hints.insert(hints.begin(), {"Hold RMB / L3", "Camera"});
+                for(auto& hint:hints)if(std::strcmp(hint.second,"Turn map")==0)hint={"Ctrl+RMB / LMB","Camera up / down"};
+                hints.insert(hints.begin()+1, {"Shift / LB", "150x speed"});
+                double hx = g_ui.barX;
+const double hy = g_ui.barY + g_ui.barH + 8, limit = std::min(PanelX() - 12, g_ui.barX + 900.0);
+if (g_dock.on) {
+	double y = g_ui.height - 130;
+	if (!g_msg.IsOpen()) for (auto hint = hints.rbegin(); hint != hints.rend(); ++hint) {
+		const double kw = TextWidth(hint->first) + 12;
+		frame(24, y, kw, 20, kHudFill, 0.45, kHudEdge, .7);
+		Text(movie, hint->first, 30, y + 2, kText, kw, true);
+		Text(movie, hint->second, 24 + kw + 7, y + 2, kText, TextWidth(hint->second) + 4, true);
+		y -= 26;
+	}
+}
+else for (const auto& [key, what] : hints) {
+					const double kw = TextWidth(key) + 12, ww = TextWidth(what);
+					if (hx + kw + 7 + ww > limit) break;
+					frame(hx, hy, kw, 20, 0x0B1620, 0.55, 0x9AA6B5, 1);
+					Text(movie, key, hx + 6, hy + 2, 0xE8EEF3, kw, true);
+					Text(movie, what, hx + kw + 7, hy + 2, 0xE8EEF3, ww + 4, true);
+					hx += kw + 7 + ww + 16;
+				}
+			}
+		}
 
 		void WorkBody(uptr menu, uptr movie)
 		{
@@ -6554,7 +6914,7 @@ namespace routeedit
 				const bool keyZ = g_keys.Pressed('Z', focused), keyY = g_keys.Pressed('Y', focused), keyS = g_keys.Pressed('S', focused);
 				if (ctrl && !altHeld && keyZ && UndoAny()) Status("Undone");
 				if (ctrl && !altHeld && keyY && RedoAny()) Status("Redone");
-				if (ctrl && !altHeld && keyS) Save();
+				if (ctrl && !altHeld && keyS) Save(shift);
 				if (!ctrl && !altHeld && keyY) g_ed.menu = g_ed.menu == 2 ? 0 : 2;
 				if (!ctrl && !altHeld && keyZ) Press(kZoneTool, c);
 				(void)keyS;
@@ -6631,7 +6991,7 @@ namespace routeedit
 				DrawRoute(lines, c, o.line, color, sel ? 3 : 2, sel ? 0.95 : 0.6, RouteLineStyle(o.route));
 				const auto d = routeschedule::Evaluate(o.route.schedule, timeKnown, minute, trafficdata::DemandLength(o.route));
 				if (g_ed.view.flow) DrawFlow(flow, c, o.line, std::clamp(o.route.lanes, 1, 2), o.route.speed, color, d.active ? d.vehicles : 0);
-				if (g_ed.view.names) RouteName(movie, c, o.line, o.route.label.empty() ? o.name : o.route.label, color);
+				if (g_ed.view.names) RouteName(movie, c, o.line, o.route.label.empty() ? f7layers::PlainName(o.name) : o.route.label, color);
 			}
 			for (std::size_t k = 0; k < g_ed.file.routes.size(); ++k) {
 				if (g_ed.draft && int(k) == g_ed.draftIndex) continue;
@@ -6645,7 +7005,7 @@ namespace routeedit
 				DrawRoute(lines, c, line, color, sel ? 3 : 2, d.active ? 0.9 : 0.45, RouteLineStyle(t));
 				// A branch fed by junctions has no vehicles of its own: a couple of markers still show which way it runs.
 				if (g_ed.view.flow) DrawFlow(flow, c, line, std::clamp(t.lanes, 1, 2), t.speed, color, d.active ? d.vehicles : FlowShare(t.name) < 1.0 ? 2 : 0);
-				if (g_ed.view.names) RouteName(movie, c, line, t.label.empty() ? t.name : t.label, color);
+				if (g_ed.view.names) RouteName(movie, c, line, t.label.empty() ? f7layers::PlainName(t.name) : t.label, color);
 			}
 			if (shown) {
 				auto r = *shown;
@@ -6684,7 +7044,7 @@ namespace routeedit
 					DrawRoute(lines, c, line, color, 3, 0.95, RouteLineStyle(r));
 					const int planned = routeschedule::PeakVehicles(r.schedule, trafficdata::DemandLength(r));
 					if (g_ed.view.flow) DrawFlow(flow, c, line, std::clamp(r.lanes, 1, 2), r.speed, color, planned);
-					if (g_ed.view.names) RouteName(movie, c, line, r.label.empty() ? r.name : r.label, color);
+					if (g_ed.view.names) RouteName(movie, c, line, r.label.empty() ? f7layers::PlainName(r.name) : r.label, color);
 				}
 				for (std::size_t i = 0; i < r.points.size(); ++i) {
 					double x, yy;
@@ -6697,7 +7057,7 @@ namespace routeedit
 					const auto mapped = navmap::At(p.x, p.y, p.z);
 					if (!under && !r.ring) under = &SurfaceUnder(p.x, p.y, p.z);
 					const bool warning = mapped.blocked || mapped.objBlocked || (under && (under->covered || under->buried));
-					DrawBall(lines, x, yy, radius, warning ? Ball{ kClearanceRed, 0xA82020 } : sel ? Ball{ 0xFFE15A, 0xB08A1C } : i == 0 ? Ball{ 0x7CFF8A, 0x2E9E48 } : Ball{ 0xF4F7FA, 0x7D8896 }, 1.0);
+					DrawBall(lines, x, yy, radius, warning ? Ball{ kClearanceRed, 0xA82020 } : sel ? Ball{ 0x62BFE0, 0x2B6E8C } : i == 0 ? Ball{ 0x7CFF8A, 0x2E9E48 } : Ball{ 0xF4F7FA, 0x7D8896 }, 1.0);
 					const bool over = haveMouse && std::hypot(lx - x, ly - yy) < radius + 6;  // a whole route of numbers would hide the map: the selected one and the one under the cursor
 					if (!sel && !over && !g_ed.view.numbers) continue;
 					char b[128];
@@ -6705,7 +7065,7 @@ namespace routeedit
 					else std::snprintf(b, sizeof b, "%zu", i + 1);
 					const bool rounded = i < r.rounding.size() && r.rounding[i] > 0 && (r.closed || (i > 0 && i + 1 < r.points.size()));
 					if (rounded) { const std::size_t used = std::strlen(b); std::snprintf(b + used, sizeof b - used, "  R %.0f m", r.rounding[i]); }  // 2026-11-19: the corner radius beside its point
-					Text(movie, b, x + radius + 4, yy - 10, warning ? kClearanceRed : sel ? 0xFFE15A : 0xFFFFFF, sel || over ? 300 : rounded ? 90 : 40, true);
+					Text(movie, b, x + radius + 4, yy - 10, warning ? kClearanceRed : sel ? kTeal : 0xFFFFFF, sel || over ? 300 : rounded ? 90 : 40, true);
 				}
 			}
 			// Add: a faint copy of the next point under the cursor, joined to where it would go, with its stem (2026-10-30, 3D placement).
@@ -6958,236 +7318,7 @@ const Surface* jointUnder = g_ed.view.stems ? DrawStem(lines, c, { at.x, at.y, a
 			// (any mode: the editor owns map clicks while it is open)
 			cover.NoLine(); cover.Fill(0x000000, 0.01); cover.Rect(0, 0, g_ui.width, g_ui.height); cover.End();
 
-			// ---- toolbar, menus and panel (stage 2) ----
-			g_f7Clock = GetTickCount64() * .001; LoadF7Layout();
-			{
-				int nearest = -1; double best = 1e300;
-				if (shown) for (int i = 0; i < int(shown->points.size()); ++i) { double x = 0, y = 0; const auto& p = shown->points[std::size_t(i)];
-					if (Local(c, { p.x, p.y, p.z }, x, y)) { const double d = std::hypot(x - g_ui.width * .5, y - g_ui.height * .5); if (d < best) { best = d; nearest = i; } } }
-				g_f7Nearest = nearest;
-				static std::string lastSelection;
-				const std::string selection = std::string(g_ed.point >= 0 ? "pinned" : "nearest") + "/" + std::to_string(g_ed.point >= 0 ? g_ed.point : nearest) + "/" + (shown ? shown->name : std::string());
-				if (selection != lastSelection) {
-					if (lastSelection.rfind(g_ed.point >= 0 ? "nearest" : "pinned", 0) == 0) g_f7Divider = false;
-					lastSelection = selection; g_f7Highlight = -1;
-					logger::Write("OBS system=f7.select mode=%s kind=%s point=%d route=%s", g_ed.point >= 0 ? "pinned" : "nearest", g_ed.link >= 0 ? "link" : g_ed.spot >= 0 ? "place" : g_ed.zone >= 0 ? "zone" : "point",
-						(g_ed.point >= 0 ? g_ed.point : nearest) + 1, shown ? shown->name.c_str() : "");
-				}
-			}
-			if (g_dock.on) { Layout(shown, timeKnown, minute); DockLayout(shown, c); }  // the F7 dock (2026-11-06) replaces the side panel and context layers
-			else { Layout(shown, timeKnown, minute);ContextLayout(shown,c);BasicFilter(); }
-			if (g_msg.IsOpen()) MessageLayout();  // the message panel replaces everything laid out above while it is open
-			constexpr unsigned kGlassTint = kDockBg, kGlassAmber = kAmber, kGlassEmerald = kEmerald;  // Constellation Slate smoked glass
-			// Multi-colour on states: Drive green, Hover blue, Both violet, Save emerald, Allow/PermSave gold, delete coral, nav/active cyan.
-			auto isGlassOn = [&](unsigned f) { return f == kTeal || f == kGlassAmber || f == kGlassEmerald || f == kCoral || f == roadvisual::kDriveTint || f == roadvisual::kHoverTint || f == roadvisual::kBothTint; };
-			auto lighten = [](unsigned c) { const unsigned r = ((c >> 16) & 255) + (255 - ((c >> 16) & 255)) * 55 / 100, g = ((c >> 8) & 255) + (255 - ((c >> 8) & 255)) * 55 / 100, b = (c & 255) + (255 - (c & 255)) * 55 / 100; return (r << 16) | (g << 8) | b; };
-			auto glassOf = [&](const std::string& word) -> unsigned {
-				if (word == "Drive") return roadvisual::kDriveTint; if (word == "Hover") return roadvisual::kHoverTint; if (word == "Both") return roadvisual::kBothTint;
-				if (word == "Allow") return kGlassAmber; if (word == "Save") return kGlassEmerald; return kTeal; };
-			auto frame = [&](double x, double y, double w, double h, unsigned fill, double alpha, unsigned edge, double edgeAlpha) {
-				// UI_RULES 3: containers 12 px with a bevel, controls 5 px flat, list rows and hairlines square.
-				const bool container = w >= 200 && h >= 46, row = (w >= 200 && h < 46) || h <= 6 || w <= 6;
-				const double radius = container ? std::min({ 12.0, w * .5, h * .5 }) : row ? 0.0 : std::min({ 5.0, w * .5, h * .5 });
-				const bool surface = container && (fill == kDockBg || fill == kWellBg || fill == 0x141C29 || fill == 0x0B1119 || fill == kRowA || fill == kRowB);
-				if (surface) {
-					panel.NoLine(); panel.Fill(kGlassTint, std::min(alpha, .78)); panel.RoundRect(x, y, w, h, 2 * radius); panel.End();
-					if (w > 6 && h > 6) {
-						auto cx = [&](double v) { return std::clamp(v, x + radius, x + w - radius); };
-						const double bw = std::min(w * .16, 130.0), lean = std::min(h * .5, 70.0), x0 = x + w * .05;
-						panel.NoLine(); panel.Fill(0xFFFFFF, .04);  // subtle glare band
-						panel.Move(cx(x0), y + h - 1); panel.Line(cx(x0 + bw), y + h - 1); panel.Line(cx(x0 + bw + lean), y + 1); panel.Line(cx(x0 + lean), y + 1); panel.End();
-						panel.NoLine();
-						panel.Style(2, kTeal, .08); panel.RoundRect(x + 2, y + 2, w - 4, h - 4, 2 * std::max(0.0, radius - 2));  // subtle Constellation cyan inner glow
-						panel.Style(1, kDockBorder, .70); panel.RoundRect(x + .5, y + .5, w - 1, h - 1, 2 * radius);  // crisp slate rim
-						panel.Style(1, 0xFFFFFF, .32); panel.Move(x + radius, y + 1.5); panel.Line(x + w - radius, y + 1.5);  // top bevel highlight
-						panel.Style(1, 0xFFFFFF, .08); panel.Move(x + radius, y + h - 1.5); panel.Line(x + w - radius, y + h - 1.5);
-					}
-					if (edgeAlpha > 0) { panel.Style(1, edge, edgeAlpha * .45); panel.RoundRect(x, y, w, h, 2 * radius); }
-					panel.NoLine();
-					return;
-				}
-				// Controls are glass too: subtle dark-slate tint when idle, semantic Constellation glass when active.
-				const bool control = !container && !row && w >= 24 && h >= 18;
-				const bool glassIdle = control && (fill == kRowA || fill == kRowB || fill == kDockBg || fill == kWellBg || fill == 0x1A2331 || fill == 0x141C29);
-				const bool glassOn = control && isGlassOn(fill) && alpha >= .99;
-				if (glassIdle || glassOn) {
-					const unsigned tint = glassOn ? fill : (fill == kWellBg ? kWellBg : 0xFFFFFF);
-					panel.NoLine(); panel.Fill(tint, glassOn ? .62 : (fill == kWellBg ? .65 : .08)); panel.RoundRect(x, y, w, h, 2 * radius); panel.End();
-					const bool accentEdge = edgeAlpha > 0 && (edge == kTeal || edge == kEmerald || edge == kAmber || edge == kCoral);
-					if (accentEdge) panel.Style(1, edge, edgeAlpha);
-					else if (glassOn) panel.Style(1, lighten(fill), .85);
-					else panel.Style(1, kDockBorder, edgeAlpha > 0 ? .75 : .45);
-					panel.RoundRect(x, y, w, h, 2 * radius);
-					panel.Style(1, 0xFFFFFF, glassOn ? .50 : .20); panel.Move(x + radius + 1, y + 1.5); panel.Line(x + w - radius - 1, y + 1.5);
-					panel.NoLine();
-					return;
-				}
-				if (edgeAlpha > 0) panel.Style(1, edge, edgeAlpha); else panel.NoLine();
-				panel.Fill(fill, alpha); panel.RoundRect(x, y, w, h, 2 * radius); panel.End();
-				panel.NoLine();
-			};
-			const double px = PanelX();
-			if (g_f7NodeView) DrawNodeView(panel, c, movie);  // Node view: the network over the dimmed map, under the UI
-			frame(g_ui.barX, g_ui.barY, g_ui.barW, g_ui.barH, kDockBg, 0.95, kDockBorder, 1);
-			if(g_contextPanel)frame(px, 12, kPanelW, g_ui.panelBottom - 12, kDockBg, 0.94, kDockBorder, 1);
-			if(g_contextPanel)frame(px, 12, kPanelW, 62, kWellBg, 0.85, 0, 0);
-			for (const auto& bx : g_ui.boxes) frame(bx.x, bx.y, bx.w, bx.h, bx.fill, bx.alpha, bx.line, bx.lineAlpha);
-            for(const auto& polygon:g_ui.polygons)if(polygon.points.size()>2){panel.Style(1,polygon.color,.9);panel.Fill(polygon.color,polygon.alpha);panel.Move(polygon.points.front().first,polygon.points.front().second);for(const auto& p:polygon.points)panel.Line(p.first,p.second);panel.Line(polygon.points.front().first,polygon.points.front().second);panel.End();panel.NoLine();}
-
-			if (g_ed.menu) frame(g_ui.menuX, g_ui.menuY, g_ui.menuW, g_ui.menuH, kDockBg, 0.97, kDockBorder, 1);
-			for (const auto& b : g_ui.buttons) {
-				const unsigned textColor = !b.enabled ? 0x5C6876u : b.active && (b.style == 0 || b.style == 1 || b.style == 5) ? 0x07211Fu : kText;
-				const double tw = TextWidth(b.text);
-				switch (b.style) {
-				case 1: {  // toolbar tool: its name, its key under it
-					if (b.active) frame(b.x, b.y, b.w, b.h, kTeal, 1, 0, 0);
-					panel.Style(1, 0x3A4658, 1); panel.Move(b.x + b.w, b.y); panel.Line(b.x + b.w, b.y + b.h); panel.NoLine();
-					Text(movie, b.text, b.x + (b.w - tw) / 2, b.y + 7, textColor, b.w);
-					if (!b.key.empty()) Text(movie, b.key, b.x + (b.w - TextWidth(b.key)) / 2, b.y + 24, b.active ? 0x1D4F4A : kDim, b.w);
-					break;
-				}
-				case 2: {  // folded group: a triangle, its name, its one-line summary
-					const double ty = b.y + b.h / 2;
-					panel.NoLine(); panel.Fill(b.active ? kTeal : kText, 1);
-					if (b.active) { panel.Move(b.x + 2, ty - 3); panel.Line(b.x + 12, ty - 3); panel.Line(b.x + 7, ty + 3); }
-					else { panel.Move(b.x + 4, ty - 5); panel.Line(b.x + 10, ty); panel.Line(b.x + 4, ty + 5); }
-					panel.End();
-					Text(movie, b.text, b.x + 18, b.y + 4, b.active ? kTeal : kText, 140);
-					if (!b.value.empty()) Text(movie, b.value, b.x + b.w - std::min(TextWidth(b.value), b.w - 150), b.y + 4, kDim, b.w - 150);
-					break;
-				}
-				case 3: {  // a line of the routes list
-					if (b.active) { frame(b.x, b.y, b.w, b.h, kTeal, 0.17, 0, 0); frame(b.x, b.y, 2, b.h, kTeal, 1, 0, 0); }
-					double tx = b.x + 8;
-					if (b.swatch) { frame(b.x + 8, b.y + 10, 18, 3, b.swatch, 1, 0, 0); tx = b.x + 34; }
-					const double vw = TextWidth(b.value);
-					Text(movie, b.text, tx, b.y + 3, b.swatch ? kText : kTeal, b.w - (tx - b.x) - vw - 12);
-					if (!b.value.empty()) Text(movie, b.value, b.x + b.w - vw - 8, b.y + 3, kDim, vw + 4);
-					break;
-				}
-				case 4: {  // a menu line
-					panel.Style(1, 0x3A4658, 1); panel.Move(b.x, b.y + b.h); panel.Line(b.x + b.w, b.y + b.h); panel.NoLine();
-					Text(movie, b.text, b.x + 12, b.y + 5, b.enabled ? kText : 0x5C6876, b.w - 24);
-					const std::string right = !b.key.empty() ? b.key : b.value;
-					if (!right.empty()) Text(movie, right, b.x + b.w - TextWidth(right) - 10, b.y + 5, kDim, TextWidth(right) + 4);
-					break;
-				}
-				case 5:  // one of a row's choices
-					frame(b.x, b.y, b.w, b.h, b.active ? glassOf(b.text) : 0x141C29, b.active ? 1 : 0.6, 0x3A4658, b.active ? 0 : 1);
-					Text(movie, b.text, b.x + (b.w - tw) / 2, b.y + 3, !b.enabled ? 0x5C6876u : b.active ? 0x07211Fu : kDim, b.w);
-					break;
-				case 7:  // delete: red outline; red when it is asking for the second click
-					frame(b.x, b.y, b.w, b.h, b.active ? kCoral : 0x141C29, b.active ? 1 : 0.6, kCoral, b.active ? 0 : 1);
-					Text(movie, b.text, b.x + (b.w - tw) / 2, b.y + (b.h - 16) / 2, b.active ? 0x260A05u : kCoral, b.w);
-					break;
-				case 8: {  // a dock card: its name, its summary under it
-					frame(b.x, b.y, b.w, b.h, !b.enabled ? kWellBg : kRowA, 1, b.active ? kTeal : kDockBorder, 1);
-					double tx = b.x + 12;
-					if (b.swatch) { frame(tx, b.y + 15, 18, 3, b.swatch, 1, 0, 0); tx += 26; }
-					Text(movie, b.text, tx, b.y + 9, b.enabled ? kText : 0x5C6876u, b.w - (tx - b.x) - 30);
-					if (!b.value.empty()) Text(movie, b.value, b.x + 12, b.y + 31, kDim, b.w - 42);
-					break;
-				}
-				case 9:  // a dock value: recessed Constellation well; cyan ring while typing
-					frame(b.x, b.y, b.w, b.h, kWellBg, 1, b.active ? kTeal : kDockBorder, b.active ? 1 : .75);
-					Text(movie, b.text, b.x + (b.w - tw) / 2, b.y + (b.h - 16) / 2, !b.enabled ? 0x5C6876u : b.active ? kTeal : kText, b.w);
-					break;
-				case 6:  // the problems badge
-					frame(b.x, b.y, b.w, b.h, kAmber, b.active ? 0.75 : 1, 0, 0);
-					Text(movie, b.text, b.x + 8, b.y + 3, 0x1A1102, b.w - 16);
-					break;
-				default: {  // a panel button; semantic Constellation edges for Save (emerald), Perm Save (gold), Test (cyan)
-					const bool isSaveBtn = b.id == kSave;
-					const bool isPermBtn = b.id == kPermanentSave;
-					const bool isTestBtn = b.id == kDockTest;
-					const unsigned fillC = !b.enabled ? kWellBg : isSaveBtn && b.active ? kGlassEmerald : b.active ? glassOf(b.text) : kRowA;
-					const unsigned edgeC = !b.enabled ? kDockBorder : isSaveBtn ? kEmerald : isPermBtn ? kAmber : isTestBtn ? kTeal : kDockBorder;
-					const double edgeA = b.active ? 0.0 : (isSaveBtn || isPermBtn || isTestBtn ? 0.85 : 1.0);
-					const unsigned txtC = !b.enabled ? 0x5C6876u : b.active ? 0x07131Au : isSaveBtn ? kEmerald : isPermBtn ? kAmber : isTestBtn ? kTeal : textColor;
-					frame(b.x, b.y, b.w, b.h, fillC, 1, edgeC, edgeA);
-					const double kw = TextWidth(b.key);
-					if (b.nav == 2 && b.enabled) { Text(movie, b.text, b.x + 30 + 14, b.y + (b.h - 16) / 2, txtC, b.w - 30 - 20); break; }  // split button: the arrow square, a divider, then the name
-					if (!b.key.empty() && tw + kw + 16 <= b.w) {
-						Text(movie, b.text, b.x + 8, b.y + (b.h - 16) / 2, txtC, b.w - kw - 12);
-						Text(movie, b.key, b.x + b.w - kw - 6, b.y + (b.h - 16) / 2, b.active ? 0x1D4F4A : kDim, kw + 4);
-					}
-					else Text(movie, b.text, b.x + (b.w - tw) / 2, b.y + (b.h - 16) / 2, txtC, b.w);
-					break;
-				}
-				}
-				// The dock's doors (user, 2026-11-06): anything that moves you to another menu has a teal frame and a solid teal tab with an
-				// arrow, > going down (right edge), < going up (left edge), so it never reads as an ordinary control.
-				if (b.nav && b.enabled) {
-					frame(b.x, b.y, b.w, b.h, kTeal, .10, kTeal, .75);
-					const double tab = std::min(30.0, b.w * .4), tx = b.nav == 2 ? b.x : b.x + b.w - tab, dividerX = b.nav == 2 ? tx + tab : tx;
-					panel.NoLine(); panel.Fill(kTeal, .20); panel.Move(tx + 1, b.y + 1); panel.Line(tx + tab - 1, b.y + 1); panel.Line(tx + tab - 1, b.y + b.h - 1); panel.Line(tx + 1, b.y + b.h - 1); panel.End();
-					panel.Style(1, 0xFFFFFF, .26); panel.Move(dividerX, b.y + 4); panel.Line(dividerX, b.y + b.h - 4); panel.NoLine();
-					Text(movie, b.nav == 2 ? "<" : ">", tx + (tab - TextWidth(">")) / 2, b.y + (b.h - 16) / 2, kTeal, tab);
-				}
-			}
-			for (const auto& t : g_panelText) Text(movie, t.text, t.x, t.y, t.color, t.w, false, t.unit);
-
-			// Messages: one box under the toolbar (naming first), gone after 12 s.
-			{
-				std::vector<std::pair<std::string, unsigned>> msg;
-				if (g_ed.naming) { msg.push_back({ "Name: " + g_ed.nameBuf + "_", 0xFFE15A }); msg.push_back({ "Enter keeps it, Esc cancels", kDim }); }
-				if (!g_ed.status.empty() && now - g_ed.statusAt < 12000)
-					for (const auto& l : strokefont::Wrap(g_ed.status, strokefont::Fit(380, kUnit))) msg.push_back({ l, kText });
-				if (!g_ui.calibrated) msg.push_back({ "Move the mouse across the map once to line the overlay up", kAmber });
-				if (msg.size() > 4) msg.resize(4);
-				if (!msg.empty()) {
-					const double mh = 14 + kLine * double(msg.size()), mw = std::clamp((g_f7AreaRect[1].w > 0 ? g_f7AreaRect[1].x - 20 : 520.0) - 12 - g_f7Offset[3].dx, 220.0, 520.0);
-					double mx = std::clamp(12 + g_f7Offset[3].dx, 12.0, std::max(12.0, g_ui.width - mw - 12)), my = std::clamp(g_ui.height - 12 - mh + g_f7Offset[3].dy, 12.0, std::max(12.0, g_ui.height - mh - 12));
-					if (g_dock.on && g_dock.rect.w > 0) { mx = g_dock.rect.x; my = std::max(12.0, g_dock.rect.y - 8 - mh); }  // the dock: messages sit on top of it
-					g_f7AreaRect[3] = { mx, my, mw, mh };
-					frame(mx, my, mw, mh, 0x141C29, 0.94, 0x3A4658, 1);
-					double yy = my + 4;
-					for (const auto& [t, col] : msg) { Text(movie, t, mx + 10, yy, col, mw - 20); yy += kLine; }
-				}
-			}
-			if (g_f7Arrange) {
-				const char* names[]{ "Toolbar", "Dock", "Side panel", "Messages" };
-				for (int a = 0; a < 4; ++a) { const auto r = g_f7AreaRect[std::size_t(a)]; if (r.w <= 0) continue;
-					for (double x = r.x; x < r.x + r.w; x += 14) { frame(x, r.y - 3, 7, 2, kAmber, 1, 0, 0); frame(x, r.y + r.h + 1, 7, 2, kAmber, 1, 0, 0); }
-					for (double y = r.y; y < r.y + r.h; y += 14) { frame(r.x - 3, y, 2, 7, kAmber, 1, 0, 0); frame(r.x + r.w + 1, y, 2, 7, kAmber, 1, 0, 0); }
-					Text(movie, std::string(names[a]) + ": drag to move", r.x + 8, r.y + 2, kAmber, std::max(60.0, r.w - 90));
-					frame(r.x + r.w - 66, r.y + 2, 60, 20, 0x141C29, .95, kAmber, 1); Text(movie, "Reset", r.x + r.w - 58, r.y + 3, kAmber, 52); }
-			}
-			// Key hints (as the mockup has them): one row of boxed keys for the tool in use, left of the map's own buttons
-			// (Database, Missions, Return, Fast travel, Back), which start at about x 1050 of 1920.
-			{
-				std::vector<std::pair<const char*, const char*>> hints;
-				switch (g_ed.mode) {
-				case Mode::Drop: hints = { { "Click", "Add point" }, { "Wheel", "Height" }, { "R-drag", "Turn map" }, { "Ins", "Add anywhere" } }; break;
-				case Mode::Drag: hints = { { "Drag", "Move" }, { "Ctrl+click", "Add to selection" }, { "Alt+drag", "Up/down" }, { "Wheel", "Height" } }; break;
-				case Mode::Route: hints = { { "Drag", "Move route" }, { "Handle", "Turn" }, { "Wheel", "Raise" }, { "Ctrl+wheel", "Size" } }; break;
-				case Mode::Connect: hints = { { "Click a route", "Join the selected end" }, { "- / +", "Share" } }; break;
-				case Mode::Landing: hints = { { "Click", "Place" }, { "Drag", "Move" }, { "Alt+drag", "Up/down" }, { "Wheel", "Turn" } }; break;
-				case Mode::Zone: hints = { { "Click", "Place" }, { "Drag", "Move" }, { "Alt+drag", "Up/down" }, { "Wheel", "Size" } }; break;
-				case Mode::Hazard: hints = { { "Click", g_ed.hazardLine.active ? "Set length and direction" : "Set it down" }, { "Esc", "Cancel" }, { "Q / R", "Select / Move it" }, { "Sizes", "in the dock" } }; break;
-				case Mode::Spawn: hints = { { "Click", "Place" }, { "Drag", "Move" }, { "Alt+drag", "Up/down" } }; break;
-				case Mode::Shape: hints = { { "Click", g_ed.shapeAt ? "Set its size" : "Place its centre" }, { "R-drag", "Turn map" } }; break;
-				default: hints = { { "Click", "Select" }, { "Ctrl+click", "Add to selection" }, { "Del", "Delete" }, { "R-drag", "Turn map" } }; break;
-				}
-				if (g_dock.on && (g_ed.mode == Mode::Select || g_ed.mode == Mode::Drag))  // the dock's selection rules (user, 2026-11-06)
-					hints = { { "Click", "Point / tile" }, { "Dbl-click", "All of them" }, { "Ctrl+click", "Add / remove" }, { "Esc", "Up a level" } };
-				if (altHeld) hints = !g_photoHost && shift ? std::vector<std::pair<const char*, const char*>>{ { "W S", "Tilt map" }, { "A D", "Turn map" }, { "Mouse", "Both" } }
-					: std::vector<std::pair<const char*, const char*>>{ { "WASD", "Move" }, { "Q E", "Down, up" }, { "Z C", "Turn" }, { "Ctrl", "Fine" }, { "Shift", "Fast" } };
-				else hints.push_back({ "Alt", "Move keys" });
-				hints.insert(hints.begin(), {"Hold RMB / L3", "Camera"});
-                for(auto& hint:hints)if(std::strcmp(hint.second,"Turn map")==0)hint={"Ctrl+RMB / LMB","Camera up / down"};
-                hints.insert(hints.begin()+1, {"Shift / LB", "150x speed"});
-                double hx = g_ui.barX;
-				const double hy = g_ui.barY + g_ui.barH + 8, limit = std::min(PanelX() - 12, g_ui.barX + 900.0);
-				for (const auto& [key, what] : hints) {
-					const double kw = TextWidth(key) + 12, ww = TextWidth(what);
-					if (hx + kw + 7 + ww > limit) break;
-					frame(hx, hy, kw, 20, 0x0B1620, 0.55, 0x9AA6B5, 1);
-					Text(movie, key, hx + 6, hy + 2, 0xE8EEF3, kw, true);
-					Text(movie, what, hx + kw + 7, hy + 2, 0xE8EEF3, ww + 4, true);
-					hx += kw + 7 + ww + 16;
-				}
-			}
+			DrawScreenUi(movie, panel, c, shown, timeKnown, minute, lx, ly, haveMouse, altHeld, shift, now);
 			FlushText();
 		}
 	}

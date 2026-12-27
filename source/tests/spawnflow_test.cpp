@@ -1,6 +1,12 @@
+#include "healthlogic.h"
+#include "farrail.h"
 // Spawn flow v3 (src/traffic/spawnflow.h): each step alone, then the flow cases from notes/SPAWN_FLOW_20261106.html.
 // Offline logic only: never proof of behaviour in game.
+#include "handoffledger.h"
+#include "../src/virtualdriver.h"
+#include "holdrules.h"
 #include "traffic/spawnflow.h"
+#include "traffic/continuity.h"
 #include "traffic/leaderrule.h"
 #include "traffic/retiringrecord.h"
 #include "handoff.h"
@@ -17,11 +23,54 @@ static void Check(bool ok, const char* what) { ++checks; std::printf("%s %s\n", 
 static bool Near(double a, double b, double e = .05) { return std::fabs(a - b) <= e; }
 using namespace spawnflow;
 
+static const auto groundThere = [](double) { return true; };
 static FvoFieldBoxV1 FlatBox(double cz, double w = 10, double h = 5, std::uint32_t faces = 1) {
     FvoFieldBoxV1 f; f.version = 2; f.cx = 0; f.cy = 20; f.cz = cz + h / 2; f.halfWidth = w / 2; f.halfLength = 20; f.halfHeight = h / 2; f.faces = faces; return f;
 }
 
 int main() {
+    {
+        using namespace trafficcontinuity;
+        ObservedWait exit;
+        for(unsigned i=1;i<=12;++i)
+            Check(!GroundExit(exit,true,true,i%2==0,true,i%2==1,true,1000*i),"streaming seat loss stays managed");
+        for(unsigned i=13;i<=17;++i)GroundExit(exit,true,true,true,true,true,true,1000*i);
+        Check(exit.elapsed>=2500 && !GroundExit(exit,false,true,true,true,true,true,18000),"confirmed dismount and reseat");
+        Progress leader;leader.queuedUntil=9000;
+        bool requested=false;
+        for(unsigned i=1;i<=8;i++)requested=leader.Stalled(i*1000,1,2,3,true);
+        Check(requested && !leader.Stalled(8500,1,7,3,true),"queued leader gets an early recovery request until movement");
+        Check(!leader.Stalled(8700,1,7,3,false),"traffic hold resets the timer");
+        const Pose foot{0,0,0,0},car{10,0,-3.5,0};
+        auto previous=car;
+        for(int i=1;i<=6;i++){
+            auto sample=MergePoint(Pose{0,4.*i,0,0},foot,car,4.*i);
+            Check(sample.y>previous.y && std::fabs(sample.x-previous.x)<=2.51 && sample.x<=previous.x,
+                  "ramp rejoin moves forward instead of targeting a perpendicular point");
+            previous=sample;
+        }
+        Check(previous.x==0 && previous.z==0 && previous.y==24,"merge continues on original lane");
+        const spawnflow::Pose rear{0,-4,0,0},mid{0,0,0,0},steep{0,4,5,0},front{0,4,0,0};
+        Check(SiteCost(rear,mid,front,8)<SiteCost(rear,mid,steep,0),"siting prefers a nearby stable lane span");
+        Check(SiteCost(rear,mid,front,0)<SiteCost(rear,mid,front,4),"siting retains stable seed");
+        std::map<unsigned,int> working{{0xFF10001D,1},{0xFF10001C,2}};
+        const auto snapshot=working;
+        Check(FreshBirth(working,0xFF10001D) && working.size()==1 && working.contains(0xFF10001C) &&
+              snapshot.size()==2 && !FreshBirth(working,0),"fresh ID cannot restore a stale journey or modify snapshot");
+        spawnflow::Facts f; f.canRejoin=true; f.misplaced=true;
+        Check(spawnflow::Judge(f).verdict==spawnflow::Verdict::Recovering,"misplaced vehicle keeps its identity");
+        f.misplaced=false; f.bad=f.badWaitOver=true;
+        Check(spawnflow::Judge(f).verdict==spawnflow::Verdict::Recovering,"off-path remains in recovery after timeout");
+        f.taken=true;
+        Check(spawnflow::Judge(f).verdict==spawnflow::Verdict::World,"player takeover outranks recovery");
+        f.taken=false;f.fault="no_physics_body";
+        Check(spawnflow::Judge(f).verdict==spawnflow::Verdict::Broken,"no body retains native safety guards");
+        Progress p;bool stuck=false;
+        for(unsigned i=1;i<=20;++i)stuck=p.Stalled(1000*i,double(i%2),0,0,true);
+        Check(stuck && !p.Stalled(21000,8,0,0,true),"oscillation detected and actual motion clears timer");
+        Check(!p.Stalled(50000,8,0,0,true)&&!p.Stalled(51000,8,0,0,false),"pause and holds cannot cause recovery");
+        Check(DeckGap(0,-87,-167,true,4)==0 && DeckGap(0,-87,-90,true,4)==2 && DeckGap(2,-87,0,false,4)==2,"avoid a sudden switch to lower deck");
+    }
     // R2: leaders
     Check(leaderrule::Decide(false,false)==leaderrule::Skip::None, "R2 healthy released car leads");
     Check(leaderrule::Decide(true,true)==leaderrule::Skip::NotReleased, "R2 held wins over broken");
@@ -98,7 +147,7 @@ int main() {
     Check(handoff.Observe(true,true,true,false,true,true,10)==Phase::Driving,"a fresh later step confirms driving");
     Check(handoff.Observe(false,true,true,false,true,true,11)==Phase::Seat,"loss of seat evidence sends a pending handoff back to seat proof");
 
-    struct Pedals { float steer=0,accel=0,brake=0;bool boost=false,vert=false; };
+    struct Pedals { float steer=0,accel=0,brake=0;bool boost=false,vert=false; bool direct=false; };
     handoff::WheelMailbox<Pedals> mailbox;
     std::atomic<bool> done=false, coherent=true;
     mailbox.Publish(12,{0,0,0,true,false},1);
@@ -118,7 +167,8 @@ int main() {
     Pedals read;std::uint64_t authority=0;
     Check(!mailbox.Read(12,read,authority),"a cleared pilot cannot return an old wheel frame");
     const auto lease = handoff::wheelGeneration.load();
-    mailbox.PublishAdmitted(12,{0,.5f,0,false,false},{true,lease});
+    mailbox.PublishAdmitted(12,{0,.5f,0,false,false,true},{true,lease});
+    Check(mailbox.Read(12,read,authority) && read.direct,"direct steering arrives with its command");
     Check(mailbox.Read(12,read,authority) && handoff::WheelGrantCurrent(authority) && read.accel == .5f,
           "an admitted handoff uses the shared wheel publisher");
     ++handoff::wheelGeneration;
@@ -238,6 +288,9 @@ int main() {
     {   const auto w = Window{true, false, "diagnostic"};   // DW-2: the global live pause is gone; the arbiter's per-tick limit is a parameter, the in-flight cap is the rule
         Check(MayCreate(w, 0, 0) && !MayCreate(w, 1, 0) && MayCreate(w, 3, 0, 4) && !MayCreate(w, 4, 0, 4) && !MayCreate(w, 0, rules::maxWaitingPlay, 4), "arbiter: in play one create per tick by default, more only when the caller raises the limit; the in-flight cap stays rules::maxWaitingPlay");
         BirthBudget b; b.limit = 3; Check(b.Admit(w, false) && b.Admit(w, false) && b.Admit(w, false) && !b.Admit(w, false), "arbiter: the birth budget follows its per-tick limit"); }
+    {   const auto play = WindowNow(1, false, false, true);
+        Check(play.open && !play.cover && CreateLimit(play) == 1 && !MayCreate(play, 1, 0) && MayCreate(play, 0, 1) && !MayCreate(play, 0, rules::maxWaitingPlay), "play: one unseen car at a time, two on the way at most");
+        Check(UnseenSpot(2, 150) && !UnseenSpot(1, 150) && !UnseenSpot(0, 150) && !UnseenSpot(2, 60) && !UnseenSpot(2, 400), "play: only out of sight, not close, and where the ground is loaded"); }
     const auto loading = WindowNow(3, false, false);
     const auto panel = WindowNow(2, true, true);
     BirthBudget repairFirst, fleetFirst, play;
@@ -336,27 +389,31 @@ int main() {
     }
     // Simple traffic step 1: the spot's height is the route's own (box floor inside its tile, else the lane point); the box never refuses.
     Pose lane{ 2, 20, 99, 0 };
-    auto s = SimpleSite(true, FlatBox(10), lane, .9);
+    {   // 2026-12-26, the two spots of the 21:31 run: a box 27 m under its road with nothing there, and one 8 m under a line that hangs over the ground
+        const auto nothing = [](double) { return false; }; const auto slab = [](double z) { return std::fabs(z + 61.7) <= 2; };
+        const auto deep = SimpleSite(true, FlatBox(-109), { 0, 20, -82, 0 }, .9, nothing); Check(deep.ok && std::fabs(deep.floor + 82) < .01, "siting: a box under the road with no ground there is not its floor");
+        const auto foot = SimpleSite(true, FlatBox(-61.7), { 0, 20, -53.7, 0 }, .9, slab); Check(foot.ok && std::fabs(foot.floor + 61.7) < .01, "siting: a box on real ground under a hanging line is its floor"); }
+    auto s = SimpleSite(true, FlatBox(10), lane, .9, groundThere);
     Check(s.ok && Near(s.floor, 10) && Near(s.pose.z, 10 + .9 + rules::dropMargin) && !std::strcmp(s.why, "authored_box_floor"), "siting: box floor + rest height + drop margin");
     Check(Near(s.pose.x, 2) && Near(s.pose.y, 20), "siting: on the lane point");
-    {   const auto none = SimpleSite(false, {}, lane, .9);
+    {   const auto none = SimpleSite(false, {}, lane, .9, groundThere);
         Check(none.ok && Near(none.floor, 99) && !std::strcmp(none.why, "lane_point_height"), "siting: no box: the lane point's height, still a birth"); }
-    {   const auto outside = SimpleSite(true, FlatBox(10), { 0, 80, 50, 0 }, .9);
+    {   const auto outside = SimpleSite(true, FlatBox(10), { 0, 80, 50, 0 }, .9, groundThere);
         Check(outside.ok && Near(outside.floor, 50) && !std::strcmp(outside.why, "lane_point_height"), "siting: a lane point outside its tile uses its own height (was refused: 18 of 46 empty slots, 22:11 run)"); }
-    {   const auto narrow = SimpleSite(true, FlatBox(10, 2, 1), lane, .9);
+    {   const auto narrow = SimpleSite(true, FlatBox(10, 2, 1), lane, .9, groundThere);
         Check(narrow.ok, "siting: box size never refuses (the field-box rules are gone)"); }
-    Check(!SimpleSite(true, FlatBox(10), { NAN, 20, 0, 0 }, .9).ok, "siting: an invalid lane point is refused");
+    Check(!SimpleSite(true, FlatBox(10), { NAN, 20, 0, 0 }, .9, groundThere).ok, "siting: an invalid lane point is refused");
     {   auto f = FlatBox(10); f.pitch = std::atan2(4.0, 40.0);   // rising 4 m over the tile
-        auto up = SimpleSite(true, f, { 0, 30, 0, 0 }, .9);
+        auto up = SimpleSite(true, f, { 0, 30, 0, 0 }, .9, groundThere);
         Check(up.ok && up.floor > 10.9 && up.floor < 11.1, "siting: a pitched floor gives its height at the lane point"); }
     {   // Default box (tilebox) for a route with no road_boxes: the same Siting answer, flagged default.
         trafficdata::Route r; r.ring = false; r.lanes = 2; r.corridor = 5; r.travel = routepolicy::Travel::Drive; r.points = { { 0, 0, 10 }, { 0, 40, 10 } };
         const auto line = trafficroute::Build(r); FvoFieldBoxV1 f;
         Check(tilebox::TileBox(r, line, 0, f) && fieldboxapi::IsDefault(f), "siting: an old route gets the default box");
-        const auto d = SimpleSite(true, f, { 0, 20, 10, 0 }, .9);
+        const auto d = SimpleSite(true, f, { 0, 20, 10, 0 }, .9, groundThere);
         Check(d.ok && d.defaultBox && Near(d.floor, 10, .3) && !std::strcmp(d.why, "default_box_floor"), "siting: default box floor at the route height");
         r.travel = routepolicy::Travel::Hover; FvoFieldBoxV1 g; tilebox::TileBox(r, line, 0, g);
-        { const auto h = SimpleSite(true, g, { 0, 20, 10, 0 }, .9);
+        { const auto h = SimpleSite(true, g, { 0, 20, 10, 0 }, .9, groundThere);
           Check(h.ok && Near(h.floor, 10, .3), "siting: a hover-only route is sited like any route (user, 2026-11-22)"); } }
 
     // 7 Health verdicts
@@ -406,7 +463,7 @@ int main() {
         Check(j.life == Life::World && !Allowed(j.life, Life::Retiring) && !MayRemove(true, true, true).now, "flow: a stolen car is never retired"); }
     // Flow: "New car to the road": window -> arbiter -> siting -> born -> driving (no driver needed).
     {   const auto w = WindowNow(3, false, false); Check(MayCreate(w, 0, 0), "flow: window open, arbiter may create");
-        const auto site = SimpleSite(true, FlatBox(10), lane, .9); Check(site.ok, "flow: sited");
+        const auto site = SimpleSite(true, FlatBox(10), lane, .9, groundThere); Check(site.ok, "flow: sited");
         Check(Allowed(Life::None, Life::Born) && Allowed(Life::Born, Life::Driving), "flow: born, driving");
         Facts p; Check(Judge(p).life == Life::Driving, "flow: a car with nobody in it is healthy and drives"); }
     // SR-3 Demand: a new pair only with trip room left on its route.
@@ -433,6 +490,108 @@ int main() {
       Check(!JudgeFall(false, true, false, false), "not relocating: a floor discrepancy without descent is still not a fall");
       Check(DeepBelowBase(true, 10.0, -300.0) && !DeepBelowBase(true, 10.0, 0.0) && !DeepBelowBase(false, 10.0, -300.0), "the fall baseline: deep below it, not near it, and none known means none");
       Check(!DeepBelowBase(true, -88.0, -90.0) && DeepBelowBase(true, -88.0, -400.0), "re-based to a destination far below the birth height, a fall is judged from there"); }
+    // 2026-12-25: frozen time and the parking sink floor
+    { std::uint64_t stamp = 1000; holdrules::Skip(stamp, 500, 5000); Check(stamp == 1500, "frozen time is taken out of a timer");
+      std::uint64_t unset = 0; holdrules::Skip(unset, 500, 5000); Check(unset == 0, "an unset timer stays unset");
+      std::uint64_t fresh = 4900; holdrules::Skip(fresh, 500, 5000); Check(fresh == 5000, "a timer never passes now");
+      const double floor = holdrules::ParkFloor(20.0, std::nan(""));
+      double z = 20.0; for (int i = 0; i < 100; ++i) z = holdrules::ParkSink(z, floor);
+      Check(z == -20.0, "with no destination height the parking sink stops 40 m down");
+      double y = 330.0; for (int i = 0; i < 100; ++i) y = holdrules::ParkSink(y, holdrules::ParkFloor(330.0, 2.0));
+      Check(y == 2.0, "a high arrival still sinks to its destination"); }
+    { holdrules::Wedge w; int fired = 0;
+      for (std::uint64_t t = 1000; t <= 41000; t += 1000) fired += w.Stuck((t / 1000) % 2 ? 0.0 : 2.0, 0, 0, t, true);
+      Check(fired == 1, "rocking in place for 30 s of driving is wedged, once");
+      holdrules::Wedge m; fired = 0;
+      for (std::uint64_t t = 1000; t <= 90000; t += 1000) fired += m.Stuck(double(t) / 1000.0, 0, 0, t, true);
+      Check(fired == 0, "a car creeping 1 m/s is not wedged");
+      holdrules::Wedge h; fired = 0;
+      for (std::uint64_t t = 1000; t <= 90000; t += 1000) fired += h.Stuck(0, 0, 0, t, t % 20000 != 0);
+      Check(fired == 0, "a car stopped on purpose or frozen starts the count again"); }
+    { // drawn-only driver: the seat offset is kept on any other car pose (2026-12-26)
+      const float car[16] = {0,1,0,0, -1,0,0,0, 0,0,1,0, 10,20,30,1};            // turned 90 degrees
+      const float man[16] = {0,1,0,0, -1,0,0,0, 0,0,1,0, 9,20.5f,30.4f,1};       // same heading, seated near it
+      float local[16]{};
+      Check(virtualdriver::Relative(car, man, local), "a seated driver gives a local transform");
+      Check(std::fabs(local[0] - 1) < 1e-5 && std::fabs(local[5] - 1) < 1e-5 && std::fabs(local[1]) < 1e-5, "facing the same way as the car");
+      Check(std::fabs(local[12] - .5f) < 1e-4 && std::fabs(local[13] - 1) < 1e-4 && std::fabs(local[14] - .4f) < 1e-4, "offset is in the car's own axes");
+      // the numbers of run 00:29: the game reported the seat offset as -0.35, 0.01, 0.60
+      const float c2[16] = {-.691f,-.723f,0,0, .723f,-.691f,0,0, 0,0,1,0, -877.67f,1583.69f,-161.40f,1};
+      const float d2[16] = {-.691f,-.723f,0,0, .723f,-.691f,0,0, 0,0,1,0, -877.43f,1583.94f,-160.80f,1};
+      Check(virtualdriver::Relative(c2, d2, local) && std::fabs(local[12] + .35f) < .02f && std::fabs(local[13]) < .02f && std::fabs(local[14] - .6f) < .02f, "run 00:29: the offset matches the game's measured seat");
+      // drawn back the engine's way (rows), it lands where the driver sat
+      Check(std::fabs(local[12] * c2[0] + local[13] * c2[4] - .24f) < .01f && std::fabs(local[12] * c2[1] + local[13] * c2[5] - .25f) < .01f, "run 00:29: the copy lands on the driver's spot");
+      float bad[16]{}; std::memcpy(bad, car, sizeof bad); bad[15] = 0;
+      Check(!virtualdriver::Relative(bad, man, local), "a car with no scale is refused"); }
+    { // the copy under a hull node lands on the seat and stays with the hull when the hull moves (2026-12-26)
+      const float base[16] = {-.691f,-.723f,0,0, .723f,-.691f,0,0, 0,0,1,0, 100,200,30,1};
+      const float seat[16] = {1,0,0,0, 0,1,0,0, 0,0,1,0, -.35f,0,.6f,1};
+      const float hull[16] = {0,1,0,0, -1,0,0,0, 0,0,1,0, 101,201,30.5f,1};
+      float seatWorld[16]{}, local[16]{}, back[16]{};
+      virtualdriver::Compose(base, seat, seatWorld);
+      Check(virtualdriver::Relative(hull, seatWorld, local), "the seat is expressed on the hull node");
+      virtualdriver::Compose(hull, local, back);
+      Check(std::fabs(back[12] - seatWorld[12]) < 1e-3 && std::fabs(back[13] - seatWorld[13]) < 1e-3 && std::fabs(back[14] - seatWorld[14]) < 1e-3, "hung from the hull it is on the seat");
+      float moved[16]{}; std::memcpy(moved, hull, sizeof moved); moved[12] += 7;
+      virtualdriver::Compose(moved, local, back);
+      Check(std::fabs(back[12] - seatWorld[12] - 7) < 1e-3, "the hull moves 7 m and the copy goes with it"); }
+    { // one handoff module (2026-12-26): order, waiting, rollback, emergency, reused ids, the standing rules
+      using namespace handoffledger;
+      Engine e; std::string did; Answer move = Answer::Ready; bool real = true;
+      const char* names = "RMDC";
+      for (int s = 0; s < kSystems; ++s) {
+          e.systems[s].change = [&, s](std::uint32_t, Side, std::uint32_t) { did += names[s]; };
+          e.systems[s].undo = [&, s](std::uint32_t, Side, std::uint32_t) { did += char(names[s] + 32); };
+      }
+      e.systems[int(Sys::Movement)].check = [&](std::uint32_t, Side, std::uint32_t) { return move; };
+      e.systems[int(Sys::Driver)].verify = [&](std::uint32_t, Side) { return real; };
+      e.See(1, 7, Side::Near, 0);
+      e.Want(1, Side::Far, 500); Check(!e.Find(1)->busy, "it stays a while before it may switch again");
+      e.Want(1, Side::Far, 3000); e.Tick(3000, 8);
+      Check(did == "RMDC" && e.Find(1)->side == Side::Far, "far: route, movement, driver, controls");
+      did.clear(); move = Answer::NotYet; e.Want(1, Side::Near, 6000); e.Tick(6000, 8);
+      Check(did == "DCR" && e.Find(1)->busy && e.Find(1)->side == Side::Far, "near: the driver first, and physics waits until it is ready");
+      did.clear(); e.Tick(17000, 8);
+      Check(did == "rcd" && !e.Find(1)->busy && e.Find(1)->side == Side::Far, "too slow: undone, the old side stays");
+      move = Answer::Ready; real = false; did.clear(); e.Want(1, Side::Near, 30000); e.Tick(30000, 8);
+      Check(e.Find(1)->side == Side::Far && e.Totals().rolledBack == 2, "a switch that did not really happen is rolled back");
+      move = Answer::Failed; did.clear(); e.Emergency(1, 31000); e.Tick(31000, 8);
+      Check(did == "DCRM" && e.Find(1)->side == Side::Near, "wrecked or taken: near at once, checks or not");
+      e.See(1, 9, Side::Near, 32000);
+      Check(e.Totals().stale == 1 && e.Find(1)->identity == 9, "a reused id gets a new ledger");
+      Check(!Broken(true, false, false, true, true) && !Broken(false, true, true, false, true), "one mover and one driver is right");
+      Check(Broken(false, true, true, true, true) && Broken(true, true, false, true, true) && Broken(false, true, false, false, true), "two or none is wrong"); }
+    { // the gradual handoff (2026-12-26): no step at either end, halfway in the middle, never outside 0..1
+      Check(farrail::BlendShare(1, 0, 0, 1.5) == 1 && farrail::BlendShare(1, 0, 1.5, 1.5) == 0 && farrail::BlendShare(1, 0, 9, 1.5) == 0, "physics eases out to nothing");
+      Check(std::fabs(farrail::BlendShare(1, 0, 0.75, 1.5) - 0.5) < 1e-9 && farrail::BlendShare(1, 0, 0.05, 1.5) > 0.99, "it starts gently");
+      Check(farrail::BlendShare(0, 1, 0.3, 1.5) > 0 && farrail::BlendShare(0, 1, 0.3, 1.5) < farrail::BlendShare(0, 1, 0.9, 1.5), "and eases back in");
+      Check(farrail::BlendShare(0, 0, 0, 0) == 0, "no blend asked: the rail alone"); }
+    { // a switch that takes time: the engine waits for it, and the next system waits too (2026-12-26)
+      using namespace handoffledger;
+      Engine e; std::string did; Answer blend = Answer::NotYet;
+      for (int s = 0; s < kSystems; ++s) e.systems[s].change = [&, s](std::uint32_t, Side, std::uint32_t) { did += "RMDC"[s]; };
+      e.systems[int(Sys::Movement)].settled = [&](std::uint32_t, Side, std::uint32_t) { return blend; };
+      e.See(1, 7, Side::Near, 0); e.Want(1, Side::Far, 3000); e.Tick(3000, 8); e.Tick(3500, 8);
+      Check(did == "RM" && e.Find(1)->busy, "the movement is switched once and the driver waits for the blend");
+      blend = Answer::Ready; e.Tick(4500, 8);
+      Check(did == "RMDC" && !e.Find(1)->busy && e.Find(1)->side == Side::Far, "then the rest, and it is complete");
+      blend = Answer::Failed; did.clear(); e.Want(1, Side::Near, 9000); e.Tick(9000, 8);
+      Check(!e.Find(1)->busy && e.Find(1)->side == Side::Far && e.Totals().rolledBack == 1, "a blend that fails keeps the old side"); }
+    { // health: a car with a model and no chassis is rebuilt, a few times, not at once
+      using namespace healthlogic; ChassisCare c;
+      Check(!ChassisDue(c, true, false, 1000) && !ChassisDue(c, true, false, 5000), "the game's own attach gets its chance first");
+      Check(ChassisDue(c, true, false, 6000) && !ChassisDue(c, true, false, 11000), "then one rebuild, and a wait");
+      Check(ChassisDue(c, true, false, 21000) && ChassisDue(c, true, false, 36000) && !ChassisDue(c, true, false, 90000), "three tries at most");
+      Check(!ChassisDue(c, true, true, 91000) && c.tries == 0, "a chassis seen starts afresh");
+      Check(!ChassisDue(c, false, false, 92000) && !c.missingSince, "no model, nothing to do"); }
+    { // health: a car's other bad states are recovered after a while, and left alone once well
+      using namespace healthlogic; AilCare c;
+      Check(!RecoveryDue(c, Ail::Tipped, true, 1000) && !RecoveryDue(c, Ail::Tipped, true, 3000), "not at once");
+      Check(RecoveryDue(c, Ail::Tipped, true, 6000) && !RecoveryDue(c, Ail::Tipped, true, 9000), "then once, and a wait");
+      Check(!RecoveryDue(c, Ail::Tipped, false, 10000) && c.tries == 0, "well again starts afresh");
+      AilCare s; RecoveryDue(s, Ail::StoppedUnloaded, true, 1000);
+      int n = 0; for (std::uint64_t at = 16000; at <= 41000; at += 1000) n += RecoveryDue(s, Ail::StoppedUnloaded, true, at);
+      Check(n == 6, "a stopped car is moved on every five seconds for as long as it stands"); }
     std::printf("spawnflow_test: %d checks, %d failed\n%s\n", checks, failed, failed ? "FAILED" : "ALL PASS");
     return failed ? 1 : 0;
 }

@@ -1,5 +1,8 @@
 #include "vehiclecamera.h"
 #include "vehicleflight.h"
+#include "passenger.h"
+#include "npcvehicles.h"
+#include <cmath>
 #include "cameraroll.h"
 #include "addresses.h"
 #include "game.h"
@@ -79,6 +82,55 @@ namespace vehiclecamera
             g_lastBank[view].store(float(bank),std::memory_order_relaxed);
             g_applied[view].fetch_add(1,std::memory_order_relaxed);
         }
+        // Passenger seat view (2026-12-26): the game places the first-person eye at the DRIVER's head (vehicle origin plus the
+        // vehicle's camera offset; FUN_140FB7090), so a passenger looked from the wrong seat. FUN_140FB59F0 takes that transform
+        // (row 0 = right, row 3 = position): the eye moves by where you sit relative to the driver, else mirrors across the car.
+        using Place = void(*)(std::uintptr_t, float*, float);
+        Place g_place = nullptr;
+        bool SeatShift(std::uint32_t riding, std::uint32_t driverId, const float* xf, float (&by)[3], float (&seen)[4]) {
+            __try {
+                const auto lookup = reinterpret_cast<std::uintptr_t(*)(std::uint32_t)>(game::Base() + addr::kLookupFormById);
+                const auto player = *reinterpret_cast<std::uintptr_t*>(game::Base() + addr::kPlayerCharacterPtr);
+                const auto vehicle = lookup(riding);
+                const auto driver = driverId ? lookup(driverId) : 0;
+                if (!player || !vehicle) return false;
+                const float* r = xf;
+                const auto at = reinterpret_cast<const float*>(vehicle + off::kRefPosition);
+                const float eyeRight = (xf[12] - at[0]) * r[0] + (xf[13] - at[1]) * r[1] + (xf[14] - at[2]) * r[2];
+                auto root = [](std::uintptr_t ref) -> std::uintptr_t {
+                    const auto data = ref ? *reinterpret_cast<std::uintptr_t*>(ref + off::kRefLoadedData) : 0;
+                    return data ? *reinterpret_cast<std::uintptr_t*>(data + off::kLoadedData3D) : 0;
+                };
+                const auto mine = root(player), theirs = root(driver);
+                float d[3] = {}; float length = 0;
+                if (mine && theirs) {
+                    for (int i = 0; i < 3; ++i)
+                        d[i] = reinterpret_cast<float*>(mine + off::kNodeWorldT)[i] - reinterpret_cast<float*>(theirs + off::kNodeWorldT)[i];
+                    length = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+                }
+                const bool measured = length > 0.3f && length < 2.5f;
+                for (int i = 0; i < 3; ++i) by[i] = measured ? d[i] : -2.0f * eyeRight * r[i];
+                seen[0] = eyeRight; seen[1] = d[0] * r[0] + d[1] * r[1] + d[2] * r[2]; seen[2] = length; seen[3] = measured ? 1.0f : 0.0f;
+                return std::isfinite(by[0]) && std::isfinite(by[1]) && std::isfinite(by[2]) && std::fabs(by[0]) + std::fabs(by[1]) + std::fabs(by[2]) < 6.0f;
+            } __except(EXCEPTION_EXECUTE_HANDLER) { return false; }
+        }
+        bool FirstPersonState(std::uintptr_t state) {
+            __try { return state && *reinterpret_cast<std::uint8_t*>(state + 0x74) == 1; } __except(EXCEPTION_EXECUTE_HANDLER) { return false; }
+        }
+        void PlaceEye(std::uintptr_t state, float* xf, float dt) {
+            const auto riding = xf && FirstPersonState(state) ? passenger::RidingVehicle() : 0;
+            float by[3] = {}, seen[4] = {};
+            if (riding && SeatShift(riding, npcvehicles::VehicleDriverId(riding), xf, by, seen)) {
+                for (int i = 0; i < 3; ++i) xf[12 + i] += by[i];
+                static std::uint32_t told = 0;
+                if (told != riding) {
+                    told = riding;
+                    logger::Write("OBS system=camera.passenger vehicle=%08X eye_right=%.2f seat_right=%.2f seat_apart=%.2f by=%s",
+                        riding, seen[0], seen[1], seen[2], seen[3] > 0 ? "seats" : "mirror");
+                }
+            }
+            g_place(state, xf, dt);
+        }
         void ThirdPerson(float* out, float yaw, float pitch, float roll) {
             g_euler(out,yaw,pitch,roll); Apply(out,0);
         }
@@ -132,6 +184,9 @@ namespace vehiclecamera
         const bool third=hook::RedirectCall(game::Base()+0x00FB6CA2,reinterpret_cast<void*>(g_euler),reinterpret_cast<void*>(&ThirdPerson));
         const bool first=hook::RedirectCall(game::Base()+0x00FB68C4,reinterpret_cast<void*>(g_euler),reinterpret_cast<void*>(&FirstPerson));
         g_ready.store(third&&first,std::memory_order_release);
+        g_place=reinterpret_cast<Place>(game::Base()+0x00FB59F0);
+        const bool eye=hook::RedirectCall(game::Base()+0x00FB75D2,reinterpret_cast<void*>(g_place),reinterpret_cast<void*>(&PlaceEye));
+        logger::Write("Passenger seat view: %s",eye?"ready":"disabled");
         logger::Write("Physical VTOL camera: %s (third %d, first %d); smoothed full bank, vehicle view only",third&&first?"ready":"disabled",third,first);
         return third&&first;
     }

@@ -1,6 +1,6 @@
 #pragma once
 // BO-1 (2026-11-19): Speed's "possible speed" with the game's forward boost, for a car on its wheels. Pure: no game calls, no globals.
-// Place in the design (notes/VEHICLE_DECISION_DESIGN_20261106.md): Route says the wanted speed, the energy plan chose its speed, Speed works out what
+// Place in the design (notes/VEHICLE_DECISION_DESIGN_20261106.md): Route says the wanted speed, the driving chose its speed, Speed works out what
 // the car can hold. When the wheels cannot reach that speed (thrust-limited: a grade, a heavy car, a weak start) the possible speed is raised by
 // the boost the car has. The decision value is a request (drive::Output::boost) beside the plan's speed; the numbers are in planbranch::rules
 // (planrules.h, BO-1); the actuator in Fly() only executes it (Input block +0x1C). The plan stays the one decider; nothing here reads or changes

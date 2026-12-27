@@ -72,6 +72,7 @@ namespace bindings
 		std::atomic<unsigned> g_generation{0};
 		int g_captureAction=-1;
 		bindlogic::Capture g_capture;
+		std::vector<Action> g_captureShared;  // the other actions of the row being captured
 		ULONGLONG g_captureAt=0;
 		bool g_suppressInput=false;
         commandinput::PadRelease g_padRelease;
@@ -255,6 +256,13 @@ namespace bindings
 					WritePrivateProfileStringW(L"bindings", kDefs[i].key, def.c_str(), path.c_str());
 					logger::Write("Bindings: ride_along migrated off @scanner so 'G' opens Local Map in scanner");
 				}
+				// The garage opens on foot with or without the scanner (2026-12-26); an untouched line from the scanner-only build follows.
+				if (Action(i) == Action::Garage && bindlogic::Same(was, "default-key:double@scanner")) {
+					spec = kDefs[i].spec;
+					const std::wstring def(spec.begin(), spec.end());
+					WritePrivateProfileStringW(L"bindings", kDefs[i].key, def.c_str(), path.c_str());
+					logger::Write("Bindings: garage now opens in normal play too (%s)", spec.c_str());
+				}
 				if (const auto semi = spec.find(';'); semi != std::string::npos && semi > 0 && spec[semi - 1] == ' ') spec.resize(semi);  // a trailing "; comment"
 				std::string bad;
                 g_bind[i] = bindlogic::Parse(spec, &bad);
@@ -273,7 +281,7 @@ namespace bindings
             g_suppressInput=true;g_commands.Reset();g_triggerEvents.Reset();g_startEvents.Reset();
 			g_loaded = true;
 			g_generation.fetch_add(1);
-			if (reloaded) notify::Show(problems ? "Controls reloaded (%d line(s) partly not understood, see the log)" : "Controls reloaded from bindings.ini", problems);
+			if (reloaded) notify::Show(problems ? "Some keys in bindings.ini are wrong. Check the file" : "Controls reloaded");
 		}
 
 		void GamePads(ULONGLONG now)
@@ -508,6 +516,8 @@ namespace bindings
             // never gets the passenger's movement, boost or jump keys.
             if(passenger::RidingVehicle())for(const int vk:{int('W'),int('A'),int('S'),int('D'),VK_SPACE,VK_LSHIFT,VK_SHIFT})keys[std::size_t(vk)]=true;
             inputgate::SetBlocked(g_connected?blocked:0);
+            // The garage panel takes its keys from the game while it is open.
+            if(g_panelKeys.load())for(const int vk:{VK_UP,VK_DOWN,int('E'),VK_ESCAPE})keys[std::size_t(vk)]=true;
             inputgate::SetBlockedKeys(keys);
             if(blocked!=g_blockedShown){g_blockedShown=blocked;logger::Write("Bindings: situation %u, owned controller buttons: %s",unsigned(ctx),PadList(blocked).c_str());}
         }
@@ -642,10 +652,11 @@ namespace bindings
 		if(!g_defaultSeen[i])for(const auto& b:g_bind[i])if(b.useDefault&&b.defaultKeyboard){text=text=="unbound"?"Default":"Default / "+text;break;}
 		return text;
 	}
-	void BeginCapture(Action a)
+	void BeginCapture(Action a, std::vector<Action> shared)
 	{
 		if(std::size_t(a)>=std::size(kDefs))return;
 		std::lock_guard lk(g_lock);if(!g_loaded)Load(false);
+		g_captureShared=std::move(shared);
 		g_capturePad=PadInUse();g_captureAction=int(a);g_capture={};g_captureAt=GetTickCount64();g_suppressInput=true;g_generation.fetch_add(1);
 	}
 	void CancelCapture()
@@ -662,20 +673,38 @@ namespace bindings
         DWORD process=0;GetWindowThreadProcessId(GetForegroundWindow(),&process);
         if(process!=GetCurrentProcessId()){CancelCapture();return;}
         const auto now=GetTickCount64();PollPad(now);
-        bindlogic::Capture::Result result;Action action;bool targetPad=false;
+        bindlogic::Capture::Result result;Action action;bool targetPad=false;std::vector<Action> shared;
         {
             std::lock_guard lk(g_lock);if(g_captureAction<0)return;
             result=g_capture.Update(CaptureKey(),g_pad.load());
             if(result.kind==bindlogic::Capture::Kind::Wait&&now-g_captureAt<8000)return;
-            action=Action(g_captureAction);targetPad=g_capturePad;g_captureAction=-1;g_generation.fetch_add(1);
+            action=Action(g_captureAction);targetPad=g_capturePad;shared=g_captureShared;g_captureAction=-1;g_generation.fetch_add(1);
         }
-        if(result.kind==bindlogic::Capture::Kind::Key||result.kind==bindlogic::Capture::Kind::Pad)
-            Assign(action,result.kind==bindlogic::Capture::Kind::Pad,0,{result.alt.vk,result.alt.pad,result.alt.mod});
-        else if(result.kind==bindlogic::Capture::Kind::Clear)ClearSlot(action,targetPad,0);
+        const bool set=result.kind==bindlogic::Capture::Kind::Key||result.kind==bindlogic::Capture::Kind::Pad;
+        const bool pad=set?result.kind==bindlogic::Capture::Kind::Pad:targetPad;
+        const bindlogic::Input in{result.alt.vk,result.alt.pad,result.alt.mod};
+        std::vector<Action> row{action};
+        if(!shared.empty()){
+            // On a controller a row's commands can sit on different buttons; only those on the first one's button move with it.
+            const auto first=Slots(action,pad);
+            for(const auto other:shared){
+                const auto slots=Slots(other,pad);
+                const bool same=slots.empty()?first.empty():!first.empty()&&slots[0].vk==first[0].vk&&slots[0].pad==first[0].pad&&slots[0].mod==first[0].mod;
+                if(!pad||same||result.kind==bindlogic::Capture::Kind::Default)row.push_back(other);
+            }
+        }
+        if(set){
+            // All or nothing: the first clash is reported by Assign and no command of the row changes.
+            for(const auto a:row)if(!CanAssign(a,pad,0,in)){Assign(a,pad,0,in);return;}
+            for(const auto a:row)Assign(a,pad,0,in);
+        }
+        else if(result.kind==bindlogic::Capture::Kind::Clear)for(const auto a:row)ClearSlot(a,pad,0);
         else if(result.kind==bindlogic::Capture::Kind::Default){
-            std::lock_guard lk(g_lock);const auto i=std::size_t(action);
-            const auto next=commandinput::RestoreDevice(g_bind[i],bindlogic::Parse(kDefs[i].spec),targetPad);
-            SaveLocked(i,next);
+            std::lock_guard lk(g_lock);
+            for(const auto a:row){
+                const auto i=std::size_t(a);
+                SaveLocked(i,commandinput::RestoreDevice(g_bind[i],bindlogic::Parse(kDefs[i].spec),pad));
+            }
         }
     }
 
@@ -760,7 +789,7 @@ namespace bindings
         const auto proposed=commandinput::ScopedSlot(next[i],bindlogic::Parse(kDefs[i].spec),pad,slot,in,g_defaultVk[i],g_gamePad[i]);
         const auto conflict=commandinput::FindConflict(i,proposed,next,g_defaultVk,g_gamePad,pad);
         if(conflict!=commandinput::Count){
-            notify::Show("Binding unchanged: conflicts with %s",kNames[conflict]);
+            notify::Show("Key already used by: %s. Pick another",kNames[conflict]);
             logger::Write("Bindings: assignment refused: %s overlaps %s",kNames[i],kNames[conflict]);return false;
         }
         next[i]=proposed;

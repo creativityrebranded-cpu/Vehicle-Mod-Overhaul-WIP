@@ -14,6 +14,8 @@
 // controls (W/S speed lever, mouse yaw with hysteresis, A/D slide, Space/Ctrl move the hold height), with the
 // predictive terrain assist. Applied as velocity in the rover's own physics step (FUN_1423cb260): Havok still resolves
 // every collision. The rover is kept upright (yaw only).
+#include "bicycle.h"
+
 namespace vehicleflight
 {
 	bool EmptyHeld(std::uint32_t vehicleId);  // an empty far vehicle FVO is holding still (any thread)
@@ -24,11 +26,17 @@ namespace vehicleflight
 	bool FleetRailActive(std::uint32_t vehicleId);
 	bool FleetRailReferenceMode(std::uint32_t vehicleId);
 	bool Active();
+	void RequestSummon();  // as a press of Summon (a used garage key)
     bool RouteTripActive(std::uint32_t vehicleId);
     bool BirthControlReady(std::uint32_t vehicleId);
     bool PilotHolds(std::uint32_t vehicleId);
     int PilotLive(std::uint32_t vehicleId);  // -1 no pilot, 0 a pilot but no physics steps, 1 stepping (or a scripted or physical flight, which does not use them)
+    int TrafficCars(std::uint32_t* vehicles, int max);  // traffic's cars on the road, also those without a driver yet (planowner.h)
     bool PlayerDriving(std::uint32_t vehicle);
+    bool CarDrive(std::uint32_t vehicle, carcap::Drive& out);  // this car's (or its model's) engine, gears, brakes, wheels from the game
+    bool CarSpecOf(std::uint32_t vehicle, bicycle::Spec& spec);  // true: this car's steering as measured; false: left at the fallback
+    bool OutOfView(double x, double y);  // the same view test the far rail uses
+    double PlanetGravity();  // m/s^2, measured from the player's own body
     fleetownershipstore::PlayerControl PlayerControlForSave();
     void ResumeSavedControl(fleetownershipstore::PlayerControl control);  // RS-1: resume the player's saved Auto/Cruise once on load
 	std::uint64_t NativeStepCount(); // load trace: vehicle physics steps seen by the step hook so far
@@ -45,11 +53,17 @@ namespace vehicleflight
 	bool PilotFly(int pilot, std::uintptr_t vehicle, const vcontract::Goal& goal, unsigned timeoutMs = 0, bool keepGoing = true);
 	bool PilotActive(int pilot);
 	// Rail first (2026-12-24): the car this pilot slot flies with nobody's job (0: none). Main thread.
-	std::uint32_t VehicleOwnedPilot(int pilot);
+	std::uint32_t CarOnItsRoute(int pilot);                       // the traffic car this pilot flies along its route, nobody's job giving its goal (0: none)
+	bool PilotSlotFor(int pilot, std::uint32_t vehicle);         // may a job for this vehicle sit in this slot (carpilot.h); vehicle 0: a job that drives nothing
 	// A traffic pilot held still far from the player (1 km or more; it flies on within 900 m): its job and trip wait, not stuck.
 	bool PilotHeldFar(int pilot);
 	// Height of `vehicle` over the ground this pilot last read (0 = the player's rover); NaN when not known.
 	double PilotAboveGround(int pilot, std::uintptr_t vehicle);
+	// A follower's vehicle, brought to them out of your sight (never through your summon).
+	void FetchCar(std::uint32_t npc, std::uint32_t car);
+	bool Fetching(std::uint32_t npc);
+	void CancelFetch(std::uint32_t npc);
+	void PilotGroundOnly(int pilot, bool on);  // a follower's ordered car: it stays on the ground when its goal is on the ground
 	struct PhysicsStatus { bool bound = false, live = false; std::uint64_t serial = 0; };
 	// Fresh successful steps for the current bound instance; never saved.
 	PhysicsStatus PilotPhysics(int pilot);
@@ -60,12 +74,14 @@ namespace vehicleflight
 #endif
 	const char* PilotEndReason(int pilot);  // why the pilot last stopped ("arrived", "stuck", ...)
 	void PilotStop(int pilot, const char* why);
+	void PilotDriverLost(int pilot, std::uint32_t vehicle);  // a traffic car drives on without it; any other car stops
+	std::uint32_t LinkedOwnRoverId();
 	std::uint32_t OwnRoverId();  // the player's own vehicle (form id), never flown by an NPC
 	// The player's view heading (world yaw, atan2(x, y)); false when unreadable. For a passenger steering an NPC pilot.
 	bool ViewHeading(double& yaw);
 	// Drive mode (hover off, the game's own controls): the controls an autopilot wants for this vehicle right now. For the
 	// input block of an NPC-driven vehicle (npcvehicles) and for the player's vehicle while Auto drives it.
-	struct DriveInput { float steer = 0, accel = 0, brake = 0; bool boost = false, vert = false; };  // steer + is right
+	struct DriveInput { float steer = 0, accel = 0, brake = 0; bool boost = false, vert = false, direct = false; };  // steer + is right; direct: a share of the wheels' lock, set past the game's steering controller (SetSteering)
 	bool DriveFor(std::uint32_t vehicleFormId, DriveInput& out);
 	// The player's custom map marker as a point in `vehicle`'s world (false: none, not loaded, another worldspace, too far).
 	// Hold T on a place (on foot): the player's own vehicle (empty, or its crew driver) holds that point and defends from it; false when there is
@@ -188,11 +204,14 @@ namespace vehicleflight
 			bool active = false, terrainKnown = false;
 			std::uint64_t steps = 0, faults = 0, holds = 0, missed = 0;
 			double s = 0, x = 0, y = 0, z = 0, target = 0;
+			double share = 0;  // physics' share: 0 the rail alone, 1 physics alone
 			const char* fault = "";
 		};
 		// nullptr = started. x0,y0 and dirX,dirY: the path (dir is a unit vector); s0: path length where the chassis is now; z0: its height.
 		const char* RailStart(std::uint32_t vehicleId, double x0, double y0, double dirX, double dirY, double s0, double z0, double speed, double ride);
 		void RailStop();
+		void RailBlend(double from, double to, double seconds);  // physics' share of the running rail eases from -> to
+		bool OnRail(std::uint32_t vehicleId);       // the car is moved by a rail now (test or far traffic), not by physics
 		bool RailRead(RailFacts& out);
 		void RailSetTerrain(int index, double z);   // profile sample at path length index * 8 m (main thread)
 		void RailClearTerrain();

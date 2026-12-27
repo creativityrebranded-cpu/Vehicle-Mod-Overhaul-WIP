@@ -48,7 +48,7 @@ class WheelMailbox {
     std::atomic<std::uint64_t> version{0};
     std::atomic<unsigned> vehicle{0};
     std::atomic<float> steer{0}, accel{0}, brake{0};
-    std::atomic<bool> boost{false}, vert{false};
+    std::atomic<bool> boost{false}, vert{false}; std::atomic<bool> direct{false};
     std::atomic<std::uint64_t> authority{0};
 public:
     bool Active() const { return vehicle.load(std::memory_order_relaxed) != 0; }
@@ -60,7 +60,7 @@ public:
         accel.store(input.accel);
         brake.store(input.brake);
         boost.store(input.boost);
-        vert.store(input.vert);
+        vert.store(input.vert); direct.store(input.direct);
         authority.store(generation);
         vehicle.store(id);
         ++version;
@@ -84,7 +84,7 @@ public:
             const auto before = version.load();
             if (before & 1) continue;
             const auto owner = vehicle.load();
-            const Input value{steer.load(), accel.load(), brake.load(), boost.load(), vert.load()};
+            const Input value{steer.load(), accel.load(), brake.load(), boost.load(), vert.load(), direct.load()};
             const auto grant = authority.load();
             if (before != version.load()) continue;
             if (owner != id) return false;

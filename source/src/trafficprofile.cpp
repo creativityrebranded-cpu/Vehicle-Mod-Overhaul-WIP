@@ -94,7 +94,7 @@ void SaveFleetState(const std::filesystem::path& path, const std::string& conten
 }
 void SaveFleetOwnership(const std::filesystem::path& routes) {
     SaveFleetState(routes / fleetownershipstore::kFileName,
-                   fleetownershipstore::Write(trafficpool::SavePlayerTakeovers()));
+                   fleetownershipstore::Write({}));
     SaveFleetState(routes / fleetownershipstore::kPlayerControlFileName,
                    fleetownershipstore::WritePlayerControl(vehicleflight::PlayerControlForSave()));
 }
@@ -136,7 +136,7 @@ void SaveReady(bool ready) {
     g_saveReady = ready;
     if (!ready) {
         g_allowed = false;
-        g_notice = "Traffic snapshots unavailable: game save hook could not be installed. Traffic is paused.";
+        g_notice = "Traffic is paused. Restart the game";
     }
 }
 void Report() { if (const auto text = g_notice.exchange(nullptr)) notify::Show("%s", text); }
@@ -203,7 +203,7 @@ void BeforeSave() {
         logger::Write("Traffic snapshot: game save captures %u", saved.id);
     } catch (const std::exception& error) {
         logger::Important("Traffic snapshot: %s; this game save retains the previous traffic snapshot", error.what());
-        g_notice = "Traffic snapshot could not be saved. This game save keeps the previous traffic setup; your current edits remain active.";
+        g_notice = "Traffic changes not saved. Save the game again";
     }
 }
 void AfterSave() {
@@ -216,7 +216,7 @@ void WritePermanentCache(const std::filesystem::path& path,const std::string& te
 std::filesystem::path PermanentRoot(){return std::filesystem::path(Storage())/L"TrafficProfiles"/L"Permanent"/L"routes";}
 }
 std::wstring PermanentDir(){Guard lock(g_lock);if(Routes().empty())return {};const auto path=PermanentRoot();try{std::filesystem::create_directories(path);return path.wstring();}catch(...){return {};}}
-bool RefreshPermanent(std::string& why){Guard lock(g_lock);if(g_cachedRoutes.empty()){why="No editable traffic profile is active";return false;}try{trafficpermanent::Sync(PermanentRoot(),g_cachedRoutes,WritePermanentCache);return true;}catch(const std::exception& error){why=error.what();return false;}}
+bool RefreshPermanent(std::string& why){Guard lock(g_lock);if(g_cachedRoutes.empty()){why="No editable traffic profile is active";return false;}try{trafficpermanent::Sync(PermanentRoot(),g_cachedRoutes,WritePermanentCache);trafficpermanent::Replace(PermanentRoot(),g_cachedRoutes);return true;}catch(const std::exception& error){why=error.what();return false;}}
 std::wstring Routes() {
     if (!g_allowed.load(std::memory_order_acquire)) return {};
     std::lock_guard lock(g_lock);
@@ -243,6 +243,7 @@ std::wstring Routes() {
         } else routes = trafficprofilestore::Open(root, id);
         const auto working = trafficprofilestore::Clone(root / L"Working", routes, Seed());
         trafficpermanent::Sync(PermanentRoot(),working.routes,WritePermanentCache);
+        trafficpermanent::Replace(PermanentRoot(),working.routes);
 #ifndef FVO_TRAFFICPROFILE_TEST
         RestoreFleetOwnership(working.routes);
 #endif
@@ -255,7 +256,7 @@ std::wstring Routes() {
         if (!g_reported) {
             g_reported = true;
             logger::Important("Traffic profile: %s; traffic remains paused", error.what());
-            g_notice = "Traffic setup unavailable. Check FVO_NPCPilots.esm and this save's TrafficProfiles folder.";
+            g_notice = "Traffic is off. Check FVO_NPCPilots.esm is enabled";
         }
         return {};
     }

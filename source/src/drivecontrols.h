@@ -1,6 +1,6 @@
 #pragma once
-// The car's control channels and the per-update reading of the car (removal 2026-11-14). Types only, no decision: the energy plan
-// (planenergy.h, step 7 in vehicleflight.cpp) is the one decider and writes Output; the actuators in Fly() read it.
+// The car's control channels and the per-update reading of the car (removal 2026-11-14). Types only, no decision: the driving
+// (drivedesk.h) is the one decider and writes Output; the actuators in Fly() read it.
 // Moved out of the old autopilot (autodrive.h, removed 2026-11-14, kept outside FVO in fvo-removed-20261114/deciders).
 #include <cmath>
 #include <cstdint>
@@ -75,7 +75,7 @@ namespace drive
 		bool waterAhead = false;
 		bool hoverPossible = true;      // false under 30 % health (the hover fails)
 		double ceiling = 1e9;           // m free above the vehicle's top; 1e9: open sky
-		bool preferAir = false;         // the moment prefers the air (a fight, fleeing, a long summon); the energy plan prices it
+		bool preferAir = false;         // the moment prefers the air (a fight, fleeing, a long summon); the driving prices it
 		const char* preferWhy = "";
 		bool onWheels = true;           // on the game's own wheels
 		bool contact = false;           // a side contact this frame
@@ -90,7 +90,7 @@ namespace drive
 		Limits limits;
 	};
 
-	// The control channels the actuators read (the energy plan's decision this update).
+	// The control channels the actuators read (the driving's decision this update).
 	struct Output
 	{
 		Mode mode = Mode::Drive;

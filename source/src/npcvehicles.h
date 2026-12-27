@@ -16,6 +16,7 @@ namespace npcvehicles
 {
     // Queue the game's animated passenger entry; true means accepted, completion is logged later.
     bool RequestPassengerBoard(std::uintptr_t player, std::uintptr_t vehicle);
+    std::uint32_t PlayerBoarding();  // the car you are getting into now (0: none); it stands until you are in
     // Dedicated timetable owns decisions; normal combat/escort AI must not touch this leased job.
     int ClaimScheduled(std::uintptr_t actor,std::uintptr_t vehicle);
     void ReleaseScheduled(int pilot,std::uint32_t expectedVehicle);
@@ -28,6 +29,7 @@ namespace npcvehicles
 	// Rail first (2026-12-24): a car drives without an NPC job. A job's pilot slot, and the cases where a person at the car stops the
 	// traffic movers: getting out, the job settling, or a dead driver still in the seat. Main thread.
 	bool PilotSlotUsed(int pilot);
+	bool DriverKilled(std::uint32_t vehicle);  // the driver it was made with is dead: its seat stays empty and it stays where it is
 	bool CarYields(std::uint32_t vehicleId);
 	bool UsesVehicle(std::uint32_t vehicleId);  // an NPC job is boarding / driving it
 	bool IsTrafficDriver(std::uint32_t driverId);  // an active cold-start traffic job owns this NPC driver
@@ -63,9 +65,8 @@ namespace npcvehicles
     // -1 fault, 0 no interaction, 1 interaction built but not snapped, 2 seated.
     int SeatNewborn(std::uintptr_t actor,std::uintptr_t vehicle);
     int SitState(std::uintptr_t actor);   // 0 not sitting, -1 unreadable, else the game's sit state
-    int SnapNow(std::uintptr_t actor,std::uintptr_t vehicle);  // instant seat on a loaded actor (also when already linked)
+    int SeatDriver(std::uintptr_t actor,std::uintptr_t vehicle);  // the one way into the seat of their own car: 2 seated, 1 on the way, 0 not yet, -3 out in the world
 	// A driver not sitting, too far for a snap, written straight to the vehicle: from there the snap can seat them. True: moved.
-	bool BringToVehicle(std::uintptr_t actor,std::uintptr_t vehicle);
 	void HoldAtVehicle(std::uintptr_t actor,std::uintptr_t vehicle);  // a linked driver, not by the game's mover (FUN_142062F50 releases the seat): position written, model along with it
 	double SeatDistance(std::uintptr_t actor,std::uintptr_t vehicle);  // models' distance when both are loaded: a flying driver's reference lags behind
 	bool DriverLeaving(std::uintptr_t actor);  // on the way out: an exit in progress, a pull-out standing up, or a job in a leaving phase
@@ -74,6 +75,9 @@ namespace npcvehicles
 	// ---- For the context engine (context.cpp): main thread only.
 	bool IsInCombat(std::uintptr_t actor);
 	bool IsDead(std::uintptr_t actor);
+	std::vector<std::uint32_t> JobVehicles();  // cars an NPC job is using
+	std::vector<std::uint32_t> FollowerVehicles();  // cars one of the player's followers is assigned to
+	bool OwnedByPlayer(std::uintptr_t vehicle);
 	// The actor's combat state for the context engine: IsInCombat (vtable +0xB58) and the combat target handle (+0x298, the invalid handle = none). `fighting` = either one.
 	struct CombatState { bool inCombat; std::uint32_t target; bool hasTarget; bool fighting; };
 	CombatState CombatOf(std::uintptr_t actor);
@@ -101,11 +105,25 @@ namespace npcvehicles
 	// does the Auto behaviour there (vehicleflight::GetAutoMode: stop / orbit / patrol).
 	// Recall (N), Cover (U) and Guard (T while covering) are the player's overrides (overrides.h): Recall drives to the player and the driver gets out
 	// for the player; Cover follows and defends the player without chasing; Guard holds the point set by SetCrewGuard and defends from there.
+	void Continuity();  // per-save record of follower driving orders (flightsave)
+	// Follower orders on a held scanner button (2026-12-26): attack / get in / get out / regroup / pick a follower.
+	void FollowerOrdersTick();
+	// What a tap of the follower key would do now (the label under the follower bars). Main thread.
+	struct FollowerPrompt { const char* tap = ""; bool attackOnDouble = false; std::uint32_t picked = 0; };
+	FollowerPrompt CurrentFollowerPrompt();
+	// A bounty when someone sees you take a car that nobody owns. Main thread.
+	void CrimeTick();
+	// A key item per garage car: handed out, taken back, and using one summons the car. Main thread.
+	void GarageKeyTick();
+	// For the follower life bars (UI). Main thread. vehicleHealth < 0 = on foot. order is a static string.
+	struct FollowerStatus { std::uint32_t id = 0; char name[48] = ""; float health = 1.0f; const char* order = ""; float vehicleHealth = -1.0f; };
+	int FollowerStatuses(FollowerStatus* out, int max);  // how many were written
 	enum class CrewOrder : int { None = 0, Follow = 1, Marker = 2, Hold = 3, Recall = 4, Cover = 5, Guard = 6 };
 	// A follower free to drive (on foot, not busy, alive) within `range` metres of (x, y); 0 when none.
 	std::uintptr_t FreeFollower(std::uintptr_t player, double x, double y, double range);
 	// That follower walks to `vehicle` (the player's own one allowed) and drives it with `order`; false when nobody could be sent.
 	bool CrewBoard(std::uintptr_t player, std::uintptr_t vehicle, CrewOrder order);
+	void BoardFollower(std::uint32_t npc, std::uint32_t vehicle);  // that follower gets in (0: the nearest free car)
 	CrewOrder CrewOrderOf(std::uint32_t vehicleId);       // None: no crew job on that vehicle
 	void SetCrewOrder(std::uint32_t vehicleId, CrewOrder order);
 	bool SetCrewGuard(std::uint32_t vehicleId, double x, double y, double z);  // Guard at (x, y, z); false: no crew job on that vehicle
@@ -168,6 +186,10 @@ namespace npcvehicles
 	const char* ScriptedRefusal(std::uintptr_t actor, std::uintptr_t vehicle);
 	// Ends the NPC job driving this vehicle (the traffic model restart); the driver stays aboard. False: no job had it.
 	bool EndJobOf(std::uint32_t vehicleId, const char* why);
+	// The player took this car: civil trips and scheduled leases on it end (crew orders and fights stay).
+	void LetGoForPlayer(std::uint32_t vehicleId);
+	// The car's owner is one particular person (not a faction, not the player).
+	bool OwnedByPerson(std::uintptr_t vehicle);
 	// Recall: every escort drops its fight for `ms` and comes back into formation.
 	void Recall(unsigned ms);
 	// The player's stance (the stance key, 2026-10-21): it sets the Combat and Weapons classes of the player's own vehicle and every follower's

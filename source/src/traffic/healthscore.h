@@ -66,6 +66,17 @@ namespace healthscore
         const char* why = "healthy";
     };
 
+    // Reuse the existing 8 s / 8 m driving proof. A missed lane or a
+    // stale spot result must not permanently latch a healthy chassis as broken.
+    inline void TrackRejoin(Account& a) {
+        if (a.decisive==Kind::None || a.decisive==Kind::Fell || a.decisive==Kind::NoBody) return;
+        a.since[int(a.decisive)]=0;
+        a.decisive=Kind::None;
+        a.brokenByScore=true;
+        a.goodMs=0;
+        a.goodMoved=0;
+    }
+
     // One judgement. now: ms clock; the account remembers the last one.
     inline State Step(Account& a, const Input& in, unsigned long long now)
     {

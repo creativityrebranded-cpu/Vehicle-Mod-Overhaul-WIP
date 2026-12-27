@@ -53,7 +53,7 @@ inline const char* Glyph(char c)
     case ':': return "21 22|25 26";
     case ';': return "21 22|25 16";
     case '-': return "13 33";
-    case '+': return "13 33|22 24";
+    case '+': return "03 43|21 25";
     case '/': return "06 40";
     case '(': return "30 21 25 36";
     case ')': return "10 21 25 16";
@@ -66,6 +66,8 @@ inline const char* Glyph(char c)
     case '\'': return "20 21";
     case '"': return "10 11|30 31";
     case '_': return "06 46";
+    case '|': return "20 26";  // 2026-12-27: the traffic summary writes both
+    case '~': return "03 12 33 42";
     case '?': return "01 10 30 41 42 23 24|25 26";
     case '!': return "20 24|25 26";
     case '#': return "11 15|31 35|02 42|04 44";
@@ -75,48 +77,49 @@ inline const char* Glyph(char c)
     default: return "";  // space and anything unknown: a gap
     }
 }
+// 2026-12-27 (the accepted design uses Consolas): curved bowls, and the A stands as tall as its neighbours.
 // The Future face (2026-11-11, user: "change font ... make it something more futuristic and nice"): squared letters with
 // cut corners, straight sides and open counters, on a half-unit grid of 8 x 12 (hex digits 0-9, a-c), drawn in the same
 // 4 x 6 cell as Classic. Characters it does not define fall back to the Classic glyph. The F7 editor draws this face.
 inline const char* FutureGlyph(char c)
 {
     switch (std::toupper(static_cast<unsigned char>(c))) {
-    case 'A': return "0c 04 22 62 84 8c|07 87";
-    case 'B': return "06 66 84 82 60 00 0c 6c 8a 88 66";
-    case 'C': return "80 20 02 0a 2c 8c";
-    case 'D': return "00 60 82 8a 6c 0c 00";
+    case 'A': return "0c 04 12 30 50 72 84 8c|07 87";
+    case 'B': return "0c 00 50 71 82 83 74 56 06|56 77 88 89 7b 5c 0c";
+    case 'C': return "81 60 30 11 03 09 1b 3c 6c 8b";
+    case 'D': return "00 40 71 83 89 7b 4c 0c 00";
     case 'E': return "80 00 0c 8c|06 56";
     case 'F': return "80 00 0c|06 56";
-    case 'G': return "80 20 02 0a 2c 6c 8a 87 47";
+    case 'G': return "81 60 30 11 03 09 1b 3c 6c 8a 87 47";
     case 'H': return "00 0c|80 8c|06 86";
     case 'I': return "20 60|40 4c|2c 6c";
-    case 'J': return "80 8a 6c 2c 0a 08";
+    case 'J': return "80 89 7b 5c 3c 1b 09";
     case 'K': return "00 0c|06 36 80|36 8c";
     case 'L': return "00 0c 8c";
     case 'M': return "0c 00 20 46 60 80 8c";
     case 'N': return "0c 00 20 8c 80";
-    case 'O': return "20 60 82 8a 6c 2c 0a 02 20";
-    case 'P': return "0c 00 60 82 84 66 06";
-    case 'Q': return "20 60 82 8a 6c 2c 0a 02 20|59 8c";
-    case 'R': return "0c 00 60 82 84 66 06|46 8c";
-    case 'S': return "80 20 02 04 26 66 88 8a 6c 0c";
+    case 'O': return "30 50 71 83 89 7b 5c 3c 1b 09 03 11 30";
+    case 'P': return "0c 00 50 71 82 84 75 56 06";
+    case 'Q': return "30 50 71 83 89 7b 5c 3c 1b 09 03 11 30|59 8c";
+    case 'R': return "0c 00 50 71 82 84 75 56 06|46 8c";
+    case 'S': return "81 60 30 11 02 04 15 36 56 77 88 8a 7b 5c 2c 0a";
     case 'T': return "00 80|40 4c";
-    case 'U': return "00 0a 2c 6c 8a 80";
+    case 'U': return "00 09 1b 3c 5c 7b 89 80";
     case 'V': return "00 06 4c 86 80";
     case 'W': return "00 0c 2c 46 6c 8c 80";
-    case 'X': return "00 06 8c|80 86 0c";
+    case 'X': return "00 8c|80 0c";
     case 'Y': return "00 04 46 84 80|46 4c";
     case 'Z': return "00 80 0c 8c";
-    case '0': return "20 60 82 8a 6c 2c 0a 02 20|28 64";
+    case '0': return "30 50 71 83 89 7b 5c 3c 1b 09 03 11 30|28 64";
     case '1': return "22 40 4c|2c 6c";
-    case '2': return "00 60 82 84 66 26 08 0c 8c";
-    case '3': return "00 60 82 84 66 26|66 88 8a 6c 0c";
+    case '2': return "02 11 30 50 71 82 83 75 08 0c 8c";
+    case '3': return "01 20 50 71 82 83 74 56 26|56 77 88 8a 7b 5c 2c 0b";
     case '4': return "00 06 86|64 6c";
-    case '5': return "80 00 06 66 88 8a 6c 0c";
-    case '6': return "60 20 02 0a 2c 6c 8a 88 66 06";
+    case '5': return "80 00 05 56 77 88 89 7b 5c 2c 0b";
+    case '6': return "71 50 30 11 03 09 1b 3c 5c 7b 89 88 77 56 26 07";
     case '7': return "00 80 82 3c";
-    case '8': return "20 60 82 84 66 26 04 02 20|26 08 0a 2c 6c 8a 88 66";
-    case '9': return "86 26 04 02 20 60 82 8a 6c 2c";
+    case '8': return "30 50 71 82 83 74 56 36 14 03 02 11 30|36 17 08 09 1b 3c 5c 7b 89 88 77 56";
+    case '9': return "85 66 36 15 04 03 11 30 50 71 83 89 7b 5c 3c 1b";
     default: return "";
     }
 }

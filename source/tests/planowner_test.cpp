@@ -6,6 +6,16 @@ static int failed = 0;
 static void Check(bool ok, const char* what) { std::printf("%s %s\n", ok ? "PASS" : "FAIL", what); if (!ok) ++failed; }
 
 int main() {
+    {
+        Table a; const std::uint32_t car = 0xFF100062;
+        Check(a.TrafficMayTake(car, 0), "traffic may take a car nobody holds");
+        a.Claim(car, Owner::Parked, trafficrank::Rank::Parked, -1, 0, "parked"); Check(a.TrafficMayTake(car, 0.5), "a parked car too");
+        a.Claim(car, Owner::Job, trafficrank::Rank::Scripted, -1, 1, "follower_order"); Check(!a.TrafficMayTake(car, 1), "not while a follower's order holds it");
+        for (int i = 1; i <= 100; ++i) a.Claim(car, Owner::Job, trafficrank::Rank::Scripted, -1, 1 + i * 0.1, "follower_order");
+        Check(!a.TrafficMayTake(car, 11), "a claim refreshed each frame never lapses");
+        a.Claim(car, Owner::Player, trafficrank::Rank::Player, -1, 11, "you"); Check(!a.TrafficMayTake(car, 11.5), "never while you hold it");
+        Check(a.TrafficMayTake(car, 20), "once the reason ends the claim lapses");
+    }
     Table t;
     auto c = t.Claim(0xFF001234, Owner::Traffic, trafficrank::Rank::Traffic, 3, 0, "traffic lane");
     Check(c.changed && c.to == Owner::Traffic && t.Of(0xFF001234, 0)->pilot == 3, "traffic claims a car");

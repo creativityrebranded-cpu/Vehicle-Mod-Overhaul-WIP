@@ -1,3 +1,5 @@
+#include "hudslots.h"
+#include "vehicleicons.h"
 #include "hoverui.h"
 #include "trafficpool.h"
 #include "passenger.h"
@@ -5,7 +7,6 @@
 #include "hudprompts.h"
 #include "hudchildren.h"
 #include "huddefaults.h"
-#include "hudspread.h"
 #include "features.h"
 
 #include "addresses.h"
@@ -18,6 +19,10 @@
 #include "vehiclecamera.h"
 #include "cameraroll.h"
 #include "routeedit.h"
+#include "vehiclehits.h"
+#include "inputgate.h"
+#include "npcvehicles.h"
+#include "vehicleflight.h"
 
 #include "fvopaths.h"
 
@@ -147,13 +152,20 @@ namespace hoverui
 		//  - Gear box: a key box with the gear number only, by its centre (gx, gy).
 		// Saved to Documents\My Games\Starfield\SFSE\Logs\FlyingVehicleOverhaul\hoverui.ini.
 		enum { kW, kA, kS, kD, kGearDown, kGearUp, kHover, kGear, kButtons };
-		// Editor selections: each element (W, A, S, D, Descend, Gear, Hover, Gear box, Trip status, Target), each of the
-		// rover widget's own clips (kSelNative + i, e.g. the Exit button), then the groups.
-		enum { kSelLine = kButtons, kSelTarget, kSelRows, kSelCluster, kSelColumn, kSelExtras, kSelAll, kSelRoute = 90, kSelAttitude = 91, kSelAttitudeText = 92, kSelNative = 100 };
+		// Editor selections: the added HUD rows (kSelHud ...), W A S D, the VTOL instrument, each of the rover widget's own
+		// clips (kSelNative + i, e.g. the Exit button) and All. The other names are kept for the saved layout's data.
+		enum { kSelLine = kButtons, kSelTarget, kSelRows, kSelCluster, kSelColumn, kSelExtras, kSelAll, kSelRoute = 90, kSelAttitude = 91, kSelAttitudeText = 92,
+			kSelHud = 94, kSelAim = 95, kSelScanActions = 96, kSelRouteInfo = 97, kSelNative = 100 };
 		constexpr int kFootEls = 8, kCarEls = 3;
-		constexpr double kBaseScale = 0.75;
+		constexpr double kBaseScale = hudslots::kBaseScale;
 		// Each element has its own size (F7 editor: + / - on the selection; hoverui.ini "size_<name>"). 1 = the default look.
 		constexpr double kMinSize = 0.5, kMaxSize = 2.5;
+		// One factor for the mod's HUD, everything together: key caps and their letters, words, bars, icons and the space
+		// between them (2026-12-26: "a lot of the UI elements are small"). Join / Steal keep the game's own prompt size.
+		constexpr double kUiScale = hudslots::kUiScale;
+		// The top of the mod's block above the game's health meters, in stage pixels: the scanner's action row stays over it.
+		std::atomic<int> g_hudTopStage{ 0 };
+		std::atomic<ULONGLONG> g_hudTopAt{ 0 };
 		double OverlayScale() { return kBaseScale; }
 		const char* const kButtonNames[kButtons] = { "W", "A", "S", "D", "geardown", "gearup", "hover", "gear" };
 		// Legacy gang layout keys retain the exact saved position now used by Target.
@@ -185,6 +197,8 @@ namespace hoverui
 			bool haveScanRoute=false;
 			double attitudeX=kDefAttX,attitudeY=kDefAttY,attitudeSize=kDefAttSize; // offset from screen centre, in HUD coordinates
 			double attitudeTextX=kDefAttTextX,attitudeTextY=kDefAttTextY,attitudeTextSize=kDefAttTextSize; // the P/B readout, same frame
+			// The 2026-12-26 HUD's own offsets from its design places (hud_row, hud_aim, hud_actions, hud_info; size_hud_*).
+			double hudX=0,hudY=0,hudSize=1,aimX=0,aimY=0,aimSize=1,scanX=0,scanY=0,scanSize=1,infoX=0,infoY=0,infoSize=1;
 			int msel = 3;                    // scanner editor: 0 Summon, 1 Follow, 2 status, 3 all
 			// The contextual HUD (2026-10-17): the on-foot panel (Summon, Follow, Get in, status, target) in RightMeters_mc's
 			// coordinates (Summon's key centre; measured from the rover widget once), and the in-vehicle extras' offset.
@@ -210,17 +224,17 @@ namespace hoverui
             hudchildren::Layout children=huddefaults::Children();
 			bool edit = false;
 			int sel = kSelAll;
-			int fsel = kFootEls;  // on foot: 0..4 one element, 5 the whole panel
+			int fsel = kSelHud;   // on foot
 		} g_lay;
 
-		// The streamlined HUD (2026-10-21, the user): one status card, only the prompts that work now, the basic controls
-		// (WASD, Alt, Hover, gear box) on the first rides and for 10 s after getting in, and a key that shows everything.
-		std::atomic<bool> g_showAll{ true }, g_editOn{ false };  // every hint shown by default (the user's game, 2026-10-25)
+				std::atomic<bool> g_showAll{ true }, g_editOn{ false };
 		std::atomic<ULONGLONG> g_boardedAt{ 0 };
-		std::atomic<int> g_rides{ 0 }, g_hintsKey{ 0 };
+		std::atomic<int> g_rides{ 0 };
 		constexpr int kTeachRides = 3;
 		constexpr ULONGLONG kTeachMs = 10000;
-		bool BasicsVisible() { return g_showAll || g_editOn || g_rides <= kTeachRides || GetTickCount64() - g_boardedAt < kTeachMs; }
+		// The entry keys (WASD and the game's own Exit prompt): briefly after getting in, and while editing. show_all and rides
+		// are still read and saved for older builds; the Hints screen they drove is gone (2026-12-26).
+		bool BasicsVisible() { return g_editOn || GetTickCount64() - g_boardedAt < kTeachMs; }
 
 		std::wstring IniPath()
 		{
@@ -237,8 +251,6 @@ namespace hoverui
 
         std::string SelName(bool inVehicle);
         void RenderCommands(uptr menu,uptr movie,bool scanner);
-        inlinehints::View CurrentHints();
-        void SetInlineLabel(const Value& button,const std::string& text,double width=280);
 
 		void SaveLayout()  // caller holds g_lay.lock
 		{
@@ -266,6 +278,8 @@ namespace hoverui
 			out << line;
 			std::snprintf(line,sizeof(line),"route = %.1f %.1f\n",g_lay.routeX,g_lay.routeY);out<<line;
 			std::snprintf(line,sizeof(line),"route_scanner = %.1f %.1f   ; the route group while the scanner is held\n",g_lay.routeSX,g_lay.routeSY);out<<line;
+			std::snprintf(line,sizeof(line),"hud_row = %.1f %.1f\nhud_aim = %.1f %.1f\n",g_lay.hudX,g_lay.hudY,g_lay.aimX,g_lay.aimY);out<<line;
+			std::snprintf(line,sizeof(line),"hud_actions = %.1f %.1f\nhud_info = %.1f %.1f\n",g_lay.scanX,g_lay.scanY,g_lay.infoX,g_lay.infoY);out<<line;
 			std::snprintf(line,sizeof(line),"attitude = %.1f %.1f\n",g_lay.attitudeX,g_lay.attitudeY);out<<line;
 			std::snprintf(line,sizeof(line),"attitude_text = %.1f %.1f\n",g_lay.attitudeTextX,g_lay.attitudeTextY);out<<line;
 			std::snprintf(line,sizeof(line),"rides = %d   ; vehicle boardings seen (the basic controls show for the first %d)\n",g_rides.load(),kTeachRides);out<<line;
@@ -279,6 +293,7 @@ namespace hoverui
 			size("route_scanner",g_lay.routeSSize);
 			size("attitude",g_lay.attitudeSize);
 			size("attitude_text",g_lay.attitudeTextSize);
+			size("hud_row",g_lay.hudSize);size("hud_aim",g_lay.aimSize);size("hud_actions",g_lay.scanSize);size("hud_info",g_lay.infoSize);
 			if (g_lay.haveFoot) {
 				std::snprintf(line, sizeof(line), "foot = %.1f %.1f   ; on-foot panel: Summon's key centre x y\n", g_lay.fpx, g_lay.fpy);
 				out << line;
@@ -322,6 +337,10 @@ namespace hoverui
 				else if (std::sscanf(line.c_str(),"route_scanner = %lf %lf",&a,&b)==2 && std::isfinite(a) && std::isfinite(b)) {g_lay.routeSX=a;g_lay.routeSY=b;g_lay.haveScanRoute=true;}
 				else if (std::sscanf(line.c_str(),"attitude = %lf %lf",&a,&b)==2 && std::isfinite(a) && std::isfinite(b)) {g_lay.attitudeX=a;g_lay.attitudeY=b;haveAttitude=true;}
 				else if (std::sscanf(line.c_str(),"attitude_text = %lf %lf",&a,&b)==2 && std::isfinite(a) && std::isfinite(b)) {g_lay.attitudeTextX=a;g_lay.attitudeTextY=b;haveAttText=true;}
+				else if (std::sscanf(line.c_str(),"hud_row = %lf %lf",&a,&b)==2 && std::isfinite(a) && std::isfinite(b)) {g_lay.hudX=a;g_lay.hudY=b;}
+				else if (std::sscanf(line.c_str(),"hud_aim = %lf %lf",&a,&b)==2 && std::isfinite(a) && std::isfinite(b)) {g_lay.aimX=a;g_lay.aimY=b;}
+				else if (std::sscanf(line.c_str(),"hud_actions = %lf %lf",&a,&b)==2 && std::isfinite(a) && std::isfinite(b)) {g_lay.scanX=a;g_lay.scanY=b;}
+				else if (std::sscanf(line.c_str(),"hud_info = %lf %lf",&a,&b)==2 && std::isfinite(a) && std::isfinite(b)) {g_lay.infoX=a;g_lay.infoY=b;}
 				else if (std::sscanf(line.c_str(),"rides = %d",&i)==1) g_rides=std::max(0,i);
 				else if (std::sscanf(line.c_str(),"show_all = %d",&i)==1) g_showAll=i!=0;
 				else if (line.rfind("size_",0)==0) {
@@ -335,6 +354,10 @@ namespace hoverui
 						if(n=="route_scanner")g_lay.routeSSize=a;
 						if(n=="attitude")g_lay.attitudeSize=a;
 						if(n=="attitude_text")g_lay.attitudeTextSize=a;
+						if(n=="hud_row")g_lay.hudSize=a;
+						if(n=="hud_aim")g_lay.aimSize=a;
+						if(n=="hud_actions")g_lay.scanSize=a;
+						if(n=="hud_info")g_lay.infoSize=a;
 					}
 				}
 				else if (line.rfind("nudge_", 0) == 0) {
@@ -411,6 +434,7 @@ namespace hoverui
 
 		// ---- State (main thread -> HUD update) ----
 		std::atomic<bool> g_inVehicle{ false }, g_hovering{ false }, g_reset{ false }, g_accelHeld{ false };
+		std::atomic<bool> g_garageHudGone{ false };  // the HUD's movie changed: the garage panel's clips went with it
 		struct Context
 		{
 			std::mutex lock;
@@ -423,8 +447,11 @@ namespace hoverui
 			std::string vbarName;  // the vehicle bar under the game's enemy bar (empty: hidden)
 			float vbarShare = 0;
 		} g_ctx;
-		std::atomic<bool> g_footShown{ false };
 		std::atomic<int> g_gear{ 2 };
+		// Main thread -> HUD: the health of the vehicle you are in (or your own, on foot), and since when Steal is held.
+		std::atomic<float> g_vehShare{ 1.0f };
+		std::atomic<bool> g_vehKnown{ false }, g_vehWrecked{ false };
+		std::atomic<ULONGLONG> g_stealSince{ 0 };
 		std::mutex g_keyLock;
 		std::string g_accelName = "W", g_brakeName = "S";
 
@@ -442,19 +469,10 @@ namespace hoverui
 		MovieDtor_t g_movieDtorOriginal = nullptr;
 		// Layout defaults from the player's screenshot, in units of the native [E] button's height (32 px there).
 		constexpr double kShotE = 32.0, kShotBarRight = 311.0, kShotAboveLabel = 50.0, kShotRow = 30.0;
-		const char* const kEvents[kButtons] = { "Vehicle:VehicleAccel", "Vehicle:VehicleTurnLeft", "Vehicle:VehicleBrake", "Vehicle:VehicleTurnRight",
-			"Vehicle:VehicleBoost", "Vehicle:VehicleBoost", "Vehicle:VehicleVertBoost", "Vehicle:VehicleBoost" };
 		struct Ui
 		{
 			uptr movie = 0;
 			Value widget;              // HUDVehicle_mc
-			Value buttons[kButtons];   // BasicButton instances
-			Value data[kButtons];      // their ButtonBaseData (kept alive)
-			int gearShown = -1;
-			unsigned gearFrames = 0;
-			int hoverTint = -1;        // the Hover key box's tint applied (0 white, 1 blue), -1 none yet
-			char text[kButtons][64] = {};
-			bool shown[kButtons] = {};
 			bool built = false, failed = false;
 			// The rover widget's own clips (not ours), with where the game put them (the nudges add to that).
 			struct Nat
@@ -471,20 +489,10 @@ namespace hoverui
 		unsigned g_calls = 0;
 		ULONGLONG g_lastReport = 0;
 
-		void DropExtras(bool release);
+		void DropHud(bool release);
 		void DropAttitude(bool release);
 		void Drop(bool release)
 		{
-			for (int i = 0; i < kButtons; ++i) {
-				if (release) {
-					Release(g_ui.data[i]);
-					Release(g_ui.buttons[i]);
-				}
-				g_ui.data[i] = Value{};
-				g_ui.buttons[i] = Value{};
-				g_ui.text[i][0] = 0;
-				g_ui.shown[i] = false;
-			}
 			for (int i = 0; i < g_ui.natCount; ++i) {
 				auto& n = g_ui.nat[i];
 				if (release && IsObject(n.clip)) {
@@ -499,36 +507,9 @@ namespace hoverui
 			g_ui.natCount = 0;
 			if (release) Release(g_ui.widget);
 			g_ui.widget = Value{};
-			DropExtras(release);
+			DropHud(release);
 			DropAttitude(release);
-			g_ui.gearShown = -1;
-			g_ui.hoverTint = -1;
 			g_ui.built = false;
-		}
-
-		bool SetButton(int i, const char* label)
-		{
-			if (std::strcmp(g_ui.text[i], label) == 0 && IsObject(g_ui.data[i])) return true;
-			Value ued;
-			const Value uedArgs[1] = { Str(i==kGear||i==kGearDown||i==kGearUp||i==kHover?"":kEvents[i]) };
-			if (!CreateObject(g_ui.movie, &ued, "Shared.Components.ButtonControls.ButtonData.UserEventData", uedArgs, 1)) {
-				logger::Write("Hover UI: could not create UserEventData (%s)", kEvents[i]);
-				return false;
-			}
-			// Managed values are linked into the movie's value list by their own address: create them where they live
-			// and never copy or move them afterwards.
-			Release(g_ui.data[i]);
-			const Value dataArgs[2] = { Str(label), Arg(ued) };
-			const bool ok = CreateObject(g_ui.movie, &g_ui.data[i], "Shared.Components.ButtonControls.ButtonData.ButtonBaseData", dataArgs, 2);
-			Release(ued);
-			if (!ok) {
-				logger::Write("Hover UI: could not create ButtonBaseData (%s)", label);
-				return false;
-			}
-			const Value setArgs[1] = { Arg(g_ui.data[i]) };
-			Invoke(g_ui.buttons[i], "SetButtonData", setArgs, 1);
-			std::snprintf(g_ui.text[i], sizeof(g_ui.text[i]), "%s", label);
-			return true;
 		}
 
 		bool GetNumber(const Value& o, const char* name, double& out)
@@ -544,75 +525,6 @@ namespace hoverui
 			Release(v);
 			return ok;
 		}
-
-		void Show(int i, bool on)
-		{
-			if (g_ui.shown[i] == on || !IsObject(g_ui.buttons[i])) return;
-			SetMember(g_ui.buttons[i], "visible", Bool(on));
-			g_ui.shown[i] = on;
-		}
-
-		// The Gear button's key box shows the gear number instead of its key (PCButton_mc.ButtonInstance_mc.SetText).
-		// Re-asserted every 60 frames: the button rewrites its key text when the control map changes.
-		void SetGearText(int gear)
-		{
-			// Custom gear text must win over native binding refreshes every frame.
-			const Value& btn = g_ui.buttons[kGear];
-			if (!IsObject(btn)) return;
-			char t[16];
-			std::snprintf(t, sizeof(t), "GEAR %d", gear);
-			const Value args[1] = { Str(t) };
-			Value pc, inst;
-			bool ok = false;
-			if (GetMember(btn, "PCButton_mc", &pc) && IsObject(pc) && GetMember(pc, "ButtonInstance_mc", &inst) && IsObject(inst)) {
-				SetMember(pc,"visible",Bool(true));SetMember(inst,"visible",Bool(true));
-				ok = Invoke(inst, "SetText", args, 1);
-			}
-			Release(inst);
-			Release(pc);
-			if (!ok) {
-				static bool told = false;
-				if (!told) { told = true; logger::Write("Hover UI: gear number: PCButton_mc.ButtonInstance_mc.SetText not reached"); }
-			}
-			g_ui.gearShown = gear;
-		}
-
-		// Constellation Drive HUD semantic tint palette (2026-11-24, user approved):
-		// 0=Ivory (idle), 1=Cyan (Hover), 2=Gold (Auto/Cruise/Gear), 3=Emerald (Healthy), 4=Coral (Low health warning).
-		void ApplyConstellationTint(uptr movie, const Value& button, int tintMode)
-		{
-			if (!IsObject(button)) return;
-			Value pc, tr, ct;
-			if (GetMember(button, "PCButton_mc", &pc) && IsObject(pc) && GetMember(pc, "transform", &tr) && IsObject(tr)) {
-				double rm = 0.95, gm = 0.94, bm = 0.91, ro = 0.0, go = 0.0, bo = 0.0;
-				switch (tintMode) {
-				case 1: rm = 0.38; gm = 0.80; bm = 1.00; ro =  6.0; go = 24.0; bo = 42.0; break;  // Constellation Cyan (#38BDF8)
-				case 2: rm = 1.00; gm = 0.76; bm = 0.22; ro = 24.0; go = 12.0; bo =  0.0; break;  // Constellation Gold (#F59E0B)
-				case 3: rm = 0.35; gm = 0.92; bm = 0.68; ro =  0.0; go = 18.0; bo = 10.0; break;  // Constellation Emerald (#10B981)
-				case 4: rm = 1.00; gm = 0.40; bm = 0.40; ro = 32.0; go =  0.0; bo =  0.0; break;  // Constellation Coral (#EF4444)
-				default: break;
-				}
-				const Value args[8] = { Num(rm), Num(gm), Num(bm), Num(1.0), Num(ro), Num(go), Num(bo), Num(0.0) };
-				if (CreateObject(movie, &ct, "flash.geom.ColorTransform", args, 8)) {
-					SetMember(tr, "colorTransform", Arg(ct));
-				}
-			}
-			Release(ct);
-			Release(tr);
-			Release(pc);
-		}
-
-		// The Hover key box turns Constellation Cyan while hovering (and Gear pill stays Constellation Gold).
-		void TintHover(bool on)
-		{
-			if (g_ui.hoverTint != int(on) && IsObject(g_ui.buttons[kHover])) {
-				ApplyConstellationTint(g_ui.movie, g_ui.buttons[kHover], on ? 1 : 0);
-				ApplyConstellationTint(g_ui.movie, g_ui.buttons[kGear], 2);
-				g_ui.hoverTint = int(on);
-			}
-		}
-
-		bool IsOurExtra(void* object);
 
 		// A string member (managed strings hold a pointer to the text pointer).
 		std::string GetString(const Value& o, const char* name)
@@ -636,7 +548,7 @@ namespace hoverui
 			for (int i = 0; i < int(count) && g_ui.natCount < Ui::kMaxNat; ++i) {
 				auto& n = g_ui.nat[g_ui.natCount];
 				const Value args[1] = { Num(i) };
-				if (!InvokeR(g_ui.widget, "getChildAt", args, 1, &n.clip) || !IsObject(n.clip) || IsOurExtra(n.clip.object)) {
+				if (!InvokeR(g_ui.widget, "getChildAt", args, 1, &n.clip) || !IsObject(n.clip)) {
 					Release(n.clip);
 					continue;
 				}
@@ -678,68 +590,8 @@ namespace hoverui
 				return false;
 			}
 			FindNatives();
-			for (int i = 0; i < kButtons; ++i) {
-				if (!CreateObject(g_ui.movie, &g_ui.buttons[i], "BasicButton", nullptr, 0)) {
-					logger::Write("Hover UI: could not create BasicButton (ButtonClips.swf not loaded in the HUD?)");
-					return false;
-				}
-				SetMember(g_ui.buttons[i], "name", Str("sv_button"));
-				const Value addArgs[1] = { Arg(g_ui.buttons[i]) };
-				Invoke(g_ui.widget, "addChild", addArgs, 1);
-				SetMember(g_ui.buttons[i], "visible", Bool(false));
-			}
 			g_ui.built = true;
-			logger::Write("Hover UI: %d native buttons added to the HUD's rover widget", kButtons);
 			return true;
-		}
-
-		void Refresh()
-		{
-			const bool inVehicle = g_inVehicle.load(), hovering = g_hovering.load();
-			if (!inVehicle) {
-				for (int i = 0; i < kButtons; ++i) Show(i, false);
-				return;
-			}
-			SetButton(kW, g_accelHeld.load() ? "Accelerate (hold)" : "Accelerate");
-			SetButton(kA, "Left");
-			SetButton(kS, "Brake");
-			SetButton(kD, "Right");
-			// One Alt button (2026-10-21 UI review: "Descend (hold)" and "Gear (tap)" were two buttons with one key).
-			SetButton(kGearDown, "Change gear");
-			// The hover key (2026-10-24: the hover toggle only; the vertical boost double tap is gone), shown in its key box.
-			SetButton(kHover, hovering ? "Land" : "Hover");
-			TintHover(hovering);
-			if (std::strcmp(g_ui.text[kGear], " ") != 0) g_ui.gearShown = -1;  // new data: its key text is the key again
-			SetButton(kGear, " ");
-            const bindings::Action actions[]={bindings::Action::Accelerate,bindings::Action::TurnLeft,bindings::Action::Brake,bindings::Action::TurnRight,
-                bindings::Action::Gear,bindings::Action::Gear,bindings::Action::HoverToggle};
-            for(int i=0;i<kGear;++i){Value pc,inst;
-                if(GetMember(g_ui.buttons[i],"PCButton_mc",&pc)&&GetMember(pc,"ButtonInstance_mc",&inst)){
-                    SetMember(pc,"visible",Bool(true));SetMember(inst,"visible",Bool(true));
-                    bool editing,pad;{std::lock_guard layout(g_lay.lock);editing=g_lay.edit;pad=bindings::UsingPad();}
-                    auto key=editing?bindings::PromptInput(actions[i],pad,bindlogic::kCtxAll):bindings::Label(actions[i]);
-                    if(!editing&&(i==kGearDown||i==kHover)){const auto view=CurrentHints();const auto hinted=inlinehints::Keys(view[i==kGearDown?inlinehints::Element::Gear:inlinehints::Element::Hover]);
-                        if(!hinted.empty())key=hinted;}  // no hint (the game not in front, a menu, input paused): the key's own binding, never "UNBOUND" while it is bound
-                    if(key.empty())key="UNBOUND";const Value args[]={Str(key.c_str())};Invoke(inst,"SetText",args,1);
-                }Release(inst);Release(pc);
-            } // no label: "GEAR n" is all inside the key box
-			// The basic controls: the first rides and 10 s after getting in, then hidden (the hints key or F7 shows them).
-			const bool basics = BasicsVisible();
-            const auto hints=CurrentHints();
-            const bool help=g_showAll&&!g_editOn;
-            const auto gearLabel=inlinehints::Label(hints[inlinehints::Element::Gear],help,"Change gear");
-            const auto hoverLabel=inlinehints::Label(hints[inlinehints::Element::Hover],help,hovering?"Land":"Hover");
-            SetInlineLabel(g_ui.buttons[kGearDown],gearLabel);
-            SetInlineLabel(g_ui.buttons[kHover],hoverLabel);
-			// The gear box only with every hint on (or in F7): the status card already reads "GEAR n".
-			for (int i = 0; i < kButtons; ++i) {
-                bool on=basics&&i!=kGearUp&&(i!=kGear||g_showAll||g_editOn);
-                if(bindings::UsingPad()&&i<=kD&&!g_editOn)on=false;
-                if(!g_editOn&&i==kGearDown)on=on&&!hints[inlinehints::Element::Gear].empty();
-                if(!g_editOn&&i==kHover)on=on&&!hints[inlinehints::Element::Hover].empty();
-                Show(i,on);
-            }
-			SetGearText(g_gear.load());
 		}
 
 		void KeyBox(const Value& b, double& px, double& py, double& pw, double& ph)
@@ -773,8 +625,6 @@ namespace hoverui
 		// 3 px away, measured from the label's rendered bounds (MinimalButton's public Label_mc; the button's own
 		// alignment only moves LabelInstance_mc inside it, so moving Label_mc sticks).
 		void PlaceButtonKey(const Value& b, double x, double y, bool above, double scale = OverlayScale());
-		double g_btnSizeNow[kButtons] = { 1, 1, 1, 1, 1, 1, 1, 1 };  // Layout()'s copy of g_lay.btnSize (the rover widget thread)
-		void PlaceKey(int i, double x, double y, bool above) { PlaceButtonKey(g_ui.buttons[i], x, y, above, kBaseScale * g_btnSizeNow[i]); }
 
 		void PlaceButtonKey(const Value& b, double x, double y, bool above, double scale)
 		{
@@ -798,116 +648,16 @@ namespace hoverui
 			Release(lab);
 		}
 
-		double KeyAndLabelHeight(int i)
-		{
-			const Value& b = g_ui.buttons[i];
-			double px, py, pw, ph;
-			KeyBox(b, px, py, pw, ph);
-			double lh = 0;
-			Value lab;
-			double bx, by, bw, bh;
-			if (GetMember(b, "Label_mc", &lab) && IsObject(lab) && BoundsIn(lab, b, bx, by, bw, bh)) lh = bh;
-			Release(lab);
-			return ph + lh;
-		}
-
-		// A row: its key box's right edge at `right`, the key centred on y.
-		void PlaceRow(int i, double right, double y)
-		{
-			const Value& b = g_ui.buttons[i];
-			double px, py, pw, ph;
-			KeyBox(b, px, py, pw, ph);
-			const double s = g_btnSizeNow[i];  // the column keeps the native size (1) times its own size
-			SetMember(b, "scaleX", Num(s));
-			SetMember(b, "scaleY", Num(s));
-			SetMember(b, "x", Num(right - s * (px + pw)));
-			SetMember(b, "y", Num(y - s * (py + ph / 2.0)));
-		}
-
-		// A key button with its key box centred on (x, y) and the label beside it (the native label-first layout).
-		void PlaceCentred(int i, double x, double y)
-		{
-			const Value& b = g_ui.buttons[i];
-			double px, py, pw, ph;
-			KeyBox(b, px, py, pw, ph);
-			const double s = g_btnSizeNow[i];
-			SetMember(b, "scaleX", Num(s));
-			SetMember(b, "scaleY", Num(s));
-			SetMember(b, "x", Num(x - s * (px + pw / 2.0)));
-			SetMember(b, "y", Num(y - s * (py + ph / 2.0)));
-		}
-
+		// The game's own clips in the rover widget: the player's nudges, and the exit button shown only while teaching.
 		void Layout()
 		{
-			double ex = 0, ey = 0, eh = kShotE;
-			Value e;
-			if (GetMember(g_ui.widget, "GetUpButton_mc", &e) && IsObject(e)) {
-				GetNumber(e, "x", ex);
-				GetNumber(e, "y", ey);
-				double h = 0;
-				if (GetNumber(e, "height", h) && h > 4.0) eh = h;
-			}
-			Release(e);
-			const double k = eh / kShotE;
-			const double barRight = ex + kShotBarRight * k, labelTop = ey - kShotAboveLabel * k, row = kShotRow * k;
-			double cx, cy, d, colRight, colTop, colStep, gx, gy, off[kButtons][2];
-			bool above, edit;
+			bool edit;
 			int sel;
 			{
 				std::lock_guard lk(g_lay.lock);
-				bool save = false;
-				if (!g_lay.haveCluster) {
-					g_lay.cx = barRight - 220.0 * k; g_lay.cy = labelTop - 2.0 * row; g_lay.d = 60.0 * k; g_lay.haveCluster = true; save = true;
-				}
-				if (!g_lay.haveColumn) {
-					if (g_lay.oldRows) {
-						// The earlier rows (top-left corners): their key boxes' right edges and centres, Gear- on top.
-						double right = -1e9, top = 1e9, bottom = -1e9;
-						const int idx[3] = { kGearUp, kGearDown, kHover };
-						for (int r = 0; r < 3; ++r) {
-							double px, py, pw, ph;
-							KeyBox(g_ui.buttons[idx[r]], px, py, pw, ph);
-							right = std::max(right, g_lay.oldX[r] + px + pw);
-							const double c = g_lay.oldY[r] + py + ph / 2.0;
-							top = std::min(top, c);
-							bottom = std::max(bottom, c);
-						}
-						g_lay.colRight = right; g_lay.colTop = top; g_lay.colStep = (bottom - top) / 2.0;
-					}
-					else {
-						g_lay.colRight = barRight; g_lay.colTop = labelTop - 3.0 * row; g_lay.colStep = row;
-					}
-					g_lay.haveColumn = true;
-					save = true;
-				}
-				if (!g_lay.haveGearBox) {
-					g_lay.gx = g_lay.colRight + 40.0 * k; g_lay.gy = g_lay.colTop + g_lay.colStep * 0.5; g_lay.haveGearBox = true; save = true;
-				}
-				if (save) {
-					SaveLayout();
-					logger::Write("Hover UI: layout completed from the E button at (%.1f, %.1f) height %.1f", ex, ey, eh);
-				}
-				if (g_lay.d <= 0.0) {
-					g_lay.d = KeyAndLabelHeight(kW) + 3.0 + 10.0;  // key + gap + label + clearance
-					SaveLayout();
-				}
-				cx = g_lay.cx; cy = g_lay.cy; d = g_lay.d; above = g_lay.labelsAbove;
-				colRight = g_lay.colRight; colTop = g_lay.colTop; colStep = g_lay.colStep;
-				gx = g_lay.gx; gy = g_lay.gy;
-				for (int i = 0; i < kButtons; ++i) { off[i][0] = g_lay.off[i][0]; off[i][1] = g_lay.off[i][1]; g_btnSizeNow[i] = g_lay.btnSize[i]; }
 				edit = g_lay.edit;
 				sel = g_lay.sel;
 			}
-			(void)above;
-			// All labels under their keys. One distance d for W above S and A / D beside S; each element can be nudged.
-			PlaceKey(kW, cx + off[kW][0], cy - d + off[kW][1], false);
-			PlaceKey(kA, cx - d + off[kA][0], cy + off[kA][1], false);
-			PlaceKey(kS, cx + off[kS][0], cy + off[kS][1], false);
-			PlaceKey(kD, cx + d + off[kD][0], cy + off[kD][1], false);
-			PlaceRow(kGearDown, colRight + off[kGearDown][0], colTop + off[kGearDown][1]);
-			PlaceRow(kGearUp, colRight + off[kGearUp][0], colTop + colStep + off[kGearUp][1]);
-			PlaceRow(kHover, colRight + off[kHover][0], colTop + colStep + off[kHover][1]);  // the row "Gear (tap)" had is gone
-			PlaceCentred(kGear, gx, gy);
 			const bool blinkOff = edit && (GetTickCount64() / 300) % 2 == 0;
 			// The widget's own clips: where the game put them plus their nudges.
 			for (int i = 0; i < g_ui.natCount; ++i) {
@@ -923,32 +673,23 @@ namespace hoverui
 					SetMember(n.clip, "y", Num(n.by + oy));
 				}
 				const bool picked = sel == kSelAll || sel == kSelNative + i;
-				if (blinkOff && picked) {
+				const bool hide = n.name == "GetUpButton_mc" && !(BasicsVisible() && !g_vehWrecked && !passenger::RidingVehicle());
+				if (hide || (blinkOff && picked)) {
 					if (!n.dimmed) {
 						GetNumber(n.clip, "alpha", n.alpha);
-						SetMember(n.clip, "alpha", Num(n.alpha * 0.35));
 						n.dimmed = true;
 					}
+					SetMember(n.clip, "alpha", Num(hide ? 0.0 : n.alpha * 0.35));
 				}
 				else if (n.dimmed) {
 					SetMember(n.clip, "alpha", Num(n.alpha));
 					n.dimmed = false;
 				}
 			}
-			for (int i = 0; i < kButtons; ++i) {
-				const int group = i <= kD ? kSelCluster : i == kGear ? -1 : kSelColumn;
-				const bool picked = sel == kSelAll || sel == i || sel == group;
-				bool autoOn;
-				{
-					std::lock_guard lk(g_ctx.lock);
-					autoOn = g_ctx.autoOn;
-				}
-				const bool dim = autoOn && i <= kD;  // Auto flies: the keys only take over
-				SetMember(g_ui.buttons[i], "alpha", Num(blinkOff && picked ? 0.35 : dim ? 0.45 : 1.0));
-			}
 		}
 
-		void WorkExtras(uptr menu, uptr movie);
+		void WorkVehicleBar(uptr menu, uptr movie);
+		void RunHud(uptr menu, uptr movie);
 		void UpdateDetour(uptr menu)
 		{
 			g_original(menu);
@@ -956,9 +697,7 @@ namespace hoverui
 			if (g_hudMenu.exchange(menu) != menu) logger::Write("Hover UI: HUD menu %p (movie %p)", reinterpret_cast<void*>(menu), *reinterpret_cast<void**>(menu + 0x88));
 		}
 
-		void RenderRoute(uptr menu, uptr movie, bool scanner);
 		void RenderAttitude(uptr menu, uptr movie);
-		void Declutter(uptr menu, bool scanner);
 
 		void Work(uptr menu)
 		{
@@ -974,6 +713,7 @@ namespace hoverui
 				const uptr movie = *reinterpret_cast<uptr*>(menu + 0x88);
 				if (movie != g_ui.movie) {
 					Drop(false);  // the old movie (and its value list) is gone: forget, never release
+					g_garageHudGone = true;
 					g_ui.movie = movie;
 					g_ui.failed = false;
 				}
@@ -982,17 +722,15 @@ namespace hoverui
 					g_ui.failed = false;
 				}
 				if (!movie || g_ui.failed) return;
-                RenderCommands(menu,movie,false);
-				RenderRoute(menu, movie, false);
+				RenderCommands(menu,movie,false);
 				RenderAttitude(menu, movie);
-				WorkExtras(menu, movie);
+				WorkVehicleBar(menu, movie);
+				RunHud(menu, movie);
 				if (!g_ui.built && !(g_inVehicle.load() && Build(menu))) {
 					if (g_inVehicle.load()) g_ui.failed = !g_ui.built;
 					return;
 				}
-				Refresh();
 				if (g_inVehicle.load()) Layout();
-				Declutter(menu, false);
 			}
 			__except (EXCEPTION_EXECUTE_HANDLER) {
 				g_ui.failed = true;
@@ -1025,8 +763,6 @@ namespace hoverui
 		std::string g_scanText;  // the scanner screen status box text
         bool g_targetLocation=false,g_targetActor=false,g_targetHostile=false,g_targetExact=false,g_targetSavedSpot=false;
         ULONGLONG g_targetHintsAt=0;
-		double g_targetX = 0, g_targetY = 0;
-		bool g_targetPlaced = false;
 
 		bool TransformPoint(uptr movie, const Value& space, const char* method, double& x, double& y)
 		{
@@ -1074,6 +810,7 @@ namespace hoverui
 		constexpr unsigned kRestoreControls = kControlBase + unsigned(bindings::Action::Count);
 		constexpr unsigned kFeatureHeader = kSettingBase + 0x200, kControlsHeader = kFeatureHeader + 1;
 		constexpr unsigned kReloadTraffic = kFeatureHeader + 2;  // "Reload traffic files" (FVO Traffic reads them on demand)
+		constexpr unsigned kFlightHeader = kFeatureHeader + 3, kKeyHeader = kFeatureHeader + 4, kKeyGroups = 4;  // group headings
 		constexpr std::uint32_t kRvaLinkDisp = 0x04C6F0C0, kRvaLinkFn = 0x0152CE10;
 		constexpr int kCheckBox = 3;                          // SettingsOptionListEntry.SDT_CHECKBOX
 		constexpr const char* kCategoryName = "Flying Vehicle Overhaul";
@@ -1133,7 +870,8 @@ namespace hoverui
 		bool OurSetting(double id)
 		{
 			return (id>=kSettingBase&&id<kSettingBase+unsigned(features::Id::Count)) ||
-				(id>=kControlBase&&id<=kRestoreControls) || id==kFeatureHeader || id==kControlsHeader || id==kReloadTraffic;
+				(id>=kControlBase&&id<=kRestoreControls) || id==kFeatureHeader || id==kControlsHeader || id==kReloadTraffic ||
+				id==kFlightHeader || (id>=kKeyHeader && id<kKeyHeader+kKeyGroups);
 		}
 		void NeutralPeoData(uptr movie,const Value& entry)
 		{
@@ -1142,12 +880,12 @@ namespace hoverui
 				SetMember(entry,"peoData",Arg(data));
 			}Release(data);
 		}
-		void TextOption(uptr movie,const Value& list,unsigned id,int type,const char* label,const char* description,bool enabled=true)
+		void TextOption(uptr movie,const Value& list,unsigned id,int type,const char* label,const char* description,bool enabled=true,bool indent=false)
 		{
 			Value entry;if(NewObject(movie,&entry,"Object")){
 				SetMember(entry,"uID",Num(id));SetMember(entry,"uType",Num(type));SetMember(entry,"uCategory",Num(kCategoryId));
 				SetMember(entry,"sText",Str(label));SetMember(entry,"sDescription",Str(description));SetMember(entry,"sPreview",Str(""));
-				SetMember(entry,"bEnabled",Bool(enabled));SetMember(entry,"bSubSetting",Bool(false));SetMember(entry,"bIsPEO",Bool(false));
+				SetMember(entry,"bEnabled",Bool(enabled));SetMember(entry,"bSubSetting",Bool(indent));SetMember(entry,"bIsPEO",Bool(false));
 				Value stepper;if(NewObject(movie,&stepper,"Object")){SetEmptyArray(movie,stepper,"aStepperOptions");SetMember(stepper,"uIndex",Num(0));SetMember(entry,"stepperData",Arg(stepper));}Release(stepper);
 				NeutralPeoData(movie,entry);const Value push[]={Arg(entry)};Invoke(list,"push",push,1);
 			}Release(entry);
@@ -1158,57 +896,161 @@ namespace hoverui
 			if (idx >= std::size(bindings::kDefs)) return false;
 			if (bindings::kDefs[idx].layer == bindings::Layer::Placement) return false;
 			if (a == bindings::Action::TakeWheel) return false;  // unused legacy key kept for saved bindings.ini only
+			if (a == bindings::Action::ShowHints) return false;   // the Hints screen is gone (2026-12-26); the binding stays in bindings.ini
 #ifdef FVO_RELEASE
 			if (a == bindings::Action::ShipPreview) return false;  // dev/flavor hull preview hidden in player builds
 #endif
 			return true;
+		}
+		// One feature checkbox. Greyed rows keep their saved value.
+		void FeatureOption(uptr movie, const Value& list, features::Id id, bool enabled, bool indent)
+		{
+			if (!features::InMenu(id)) return;
+#ifdef FVO_LITE
+			if (id != features::Id::PhysicalVtol && id != features::Id::FreeRoll && id != features::Id::FlightAssist) return;
+#endif
+			const auto& f = features::InfoOf(id);
+			Value e;
+			if (!NewObject(movie, &e, "Object")) return;
+			SetMember(e, "uID", Num(double(kSettingBase + int(id))));
+			SetMember(e, "uType", Num(kCheckBox));
+			SetMember(e, "uCategory", Num(kCategoryId));
+			SetMember(e, "sText", Str(f.label));
+			SetMember(e, "sDescription", Str(f.description));
+			SetMember(e, "sPreview", Str(""));
+			SetMember(e, "bEnabled", Bool(enabled));
+			SetMember(e, "bSubSetting", Bool(indent));
+			SetMember(e, "bIsPEO", Bool(false));
+			NeutralPeoData(movie,e);
+			SetChild(movie, e, "checkBoxData", { { "bChecked", Bool(features::On(f.id)) }, { "bOnCustomText", Str("") }, { "bOffCustomText", Str("") } });
+			SetChild(movie, e, "sliderData", { { "fValue", Num(0) }, { "sDisplayValue", Str("") } });
+			{
+				Value st;
+				if (NewObject(movie, &st, "Object")) {
+					SetEmptyArray(movie, st, "aStepperOptions");
+					SetMember(st, "uIndex", Num(0));
+					SetMember(e, "stepperData", Arg(st));
+				}
+				Release(st);
+			}
+			const Value push[1] = { Arg(e) };
+			Invoke(list, "push", push, 1);
+			Release(e);
+		}
+
+		// The settings key list (design accepted 2026-12-26). Keys the game binds itself (accelerate, brake, steer, exit,
+		// activate) and the HUD editor's movement keys are not listed; they stay on the Controls page and in bindings.ini.
+		enum class KeyNeeds { Always, Npc, Flight };
+		struct KeyRow
+		{
+			int group;
+			const char* name;
+			const char* press;
+			const char* sentence;
+			KeyNeeds needs;
+			int count;
+			bindings::Action actions[3];
+		};
+		using A = bindings::Action;
+		constexpr const char* kKeyGroupNames[kKeyGroups] = { "Driving", "Scanner", "On foot and passenger", "Anywhere" };
+		const KeyRow kKeyRows[] = {
+			{ 0, "Hover / Land", "press", "Switches between hovering and driving. In a vehicle.", KeyNeeds::Always, 1, { A::HoverToggle } },
+			{ 0, "Climb", "hold", "Rises while held. In flight.", KeyNeeds::Always, 1, { A::LiftUp } },
+			{ 0, "Descend", "hold", "Goes down while held. In flight.", KeyNeeds::Always, 1, { A::LiftDown } },
+			{ 0, "Gear", "tap", "Changes to the next gear. In a vehicle.", KeyNeeds::Always, 1, { A::Gear } },
+			{ 0, "Boost / Throttle lock", "hold / double tap", "Hold to boost. Double tap to lock the throttle. In a vehicle.", KeyNeeds::Always, 2, { A::Boost, A::ThrottleLock } },
+			{ 0, "Flight assist", "press", "Turns flight assist on or off. In flight.", KeyNeeds::Flight, 1, { A::FlightAssist } },
+			{ 0, "Autopilot / Cruise", "tap / double tap", "Tap for autopilot. Double tap to cruise with traffic. In a vehicle.", KeyNeeds::Always, 2, { A::AutoToggle, A::Cruise } },
+			{ 1, "Set destination / Guard spot", "tap / double tap / hold", "Tap to set a destination, double tap to clear the route, hold to guard a spot. With the scanner out.", KeyNeeds::Always, 3, { A::Scanner, A::ClearRoute, A::GuardPoint } },
+			{ 1, "Focus fire", "press", "Your vehicles shoot the hostile you aim at. With the scanner out.", KeyNeeds::Npc, 1, { A::FocusTarget } },
+			{ 2, "Summon", "tap", "Calls your vehicle to you.", KeyNeeds::Always, 1, { A::Summon } },
+			{ 2, "Follow me", "tap", "Your vehicle follows you. On foot or with the scanner.", KeyNeeds::Npc, 1, { A::Cover } },
+			{ 2, "Follower vehicle", "tap / hold / double tap", "Tap: get in. Hold: get out. Tap twice on a vehicle: it becomes theirs, or is taken back.", KeyNeeds::Npc, 3, { A::FollowerOrder, A::FollowerCome, A::FollowerStance } },
+			{ 2, "Board / Take control", "tap", "On foot: ride in an NPC vehicle. As a passenger: take or give back control.", KeyNeeds::Npc, 2, { A::RideAlong, A::PassengerExit } },
+			{ 2, "Garage", "double tap", "Pick which of your cars Summon and Follow use. On foot.", KeyNeeds::Always, 1, { A::Garage } },
+			{ 2, "Escort profile", "press", "Changes how your escorts get around. On foot or with the scanner.", KeyNeeds::Npc, 1, { A::NpcProfile } },
+			{ 3, "Retry trip", "press", "Tries a held trip again.", KeyNeeds::Always, 1, { A::RetryTrip } },
+			{ 3, "Skip stop", "press", "Goes on to the next stop of the route.", KeyNeeds::Always, 1, { A::SkipStop } },
+			{ 3, "Navigation profile", "press", "Changes how your vehicle picks its way.", KeyNeeds::Always, 1, { A::OwnProfile } },
+			{ 3, "HUD editor", "press", "Moves and resizes the HUD. Press again to save.", KeyNeeds::Always, 1, { A::HudEdit } },
+		};
+		bool KeyListed(bindings::Action a)
+		{
+#ifdef FVO_LITE
+			return std::string_view(bindings::LiteSpec(a)) != "none";
+#else
+			(void)a;
+			return true;
+#endif
+		}
+		int KeyboardKey(bindings::Action a)
+		{
+			const auto slots = bindings::Slots(a, false);
+			return slots.empty() ? 0 : slots[0].vk;
+		}
+		// The row's actions share one line while they sit on one keyboard key; a setup that split them keeps a line each.
+		bool KeysShared(const KeyRow& r)
+		{
+			for (int i = 1; i < r.count; ++i)
+				if (KeyboardKey(r.actions[i]) != KeyboardKey(r.actions[0])) return false;
+			return true;
+		}
+		// The actions a row's rebind also changes (empty for a split or single row).
+		std::vector<bindings::Action> SharedWith(bindings::Action first)
+		{
+			for (const auto& r : kKeyRows)
+				if (r.actions[0] == first && r.count > 1 && KeysShared(r)) return { r.actions + 1, r.actions + r.count };
+			return {};
+		}
+		void KeyList(uptr movie, const Value& list)
+		{
+			const bool npc = features::On(features::Id::NpcVehicles);
+			const bool flight = features::On(features::Id::PhysicalVtol) || features::On(features::Id::FreeRoll);
+			int heading = -1;
+			for (const auto& r : kKeyRows) {
+				bool enabled = r.needs == KeyNeeds::Npc ? npc : r.needs == KeyNeeds::Flight ? flight : true;
+				for (int k = 0; k < r.count; ++k) {
+					const auto a = r.actions[k];
+					if (a == bindings::Action::Garage) enabled = enabled && features::On(features::Id::Garage);
+					if (a == bindings::Action::FollowerOrder) enabled = enabled && features::On(features::Id::Followers);
+				}
+				const bool shared = r.count == 1 || KeysShared(r);
+				for (int i = 0; i < (shared ? 1 : r.count); ++i) {
+					const auto action = r.actions[i];
+					if (!KeyListed(action)) continue;
+					if (r.group != heading) {
+						heading = r.group;
+						TextOption(movie, list, kKeyHeader + unsigned(heading), 5, kKeyGroupNames[heading], "Select a key to change it.", false);
+					}
+					// A split row is named after each command.
+					const std::string name = shared ? r.name : bindings::ActionName(action);
+					const auto label = name + " (" + bindings::MenuLabel(action) + (shared ? std::string(", ") + r.press : std::string()) + ")";
+					const auto help = std::string(shared ? r.sentence : bindings::ActionDescription(action)) +
+						"\nRelease Select, then press a key or button. Esc cancels, Delete clears, Backspace restores the default.";
+					TextOption(movie, list, kControlBase + unsigned(action), 4, label.c_str(), help.c_str(), enabled, true);
+				}
+			}
 		}
 		// Gameplay uses PEOPanel / PEOData, not the general OptionsPanel / SettingsData.
 		bool OurOptions(uptr movie, Value* out)
 		{
 			if (!NewObject(movie, out, "Array")) return false;
 			TextOption(movie,*out,kFeatureHeader,5,kCategoryName,"Vehicle gameplay and display settings.",false);
-			constexpr features::Id kMenuOrder[] = {
-				features::Id::PhysicalVtol, features::Id::FreeRoll, features::Id::FlightAssist,
-				features::Id::NpcVehicles, features::Id::VehicleDamage, features::Id::CombatAi,
-				features::Id::StatusCard, features::Id::HealthBars
-			};
-			int order[int(features::Id::Count)]{};
-			int nOrder = 0;
-			bool used[int(features::Id::Count)]{};
-			for (auto id : kMenuOrder) { const int k = int(id); if (!used[k]) { used[k] = true; order[nOrder++] = k; } }
-			for (int k = 0; k < int(features::Id::Count); ++k) if (!used[k]) order[nOrder++] = k;
-			for (int oi = 0; oi < nOrder; ++oi) {
-				const int i = order[oi];
-				if (!features::InMenu(features::Id(i))) continue;  // the streamlined menu (features.h)
-				const auto& f = features::InfoOf(features::Id(i));
-				Value e;
-				if (!NewObject(movie, &e, "Object")) continue;
-				SetMember(e, "uID", Num(double(kSettingBase + i)));
-				SetMember(e, "uType", Num(kCheckBox));
-				SetMember(e, "uCategory", Num(kCategoryId));
-				SetMember(e, "sText", Str(f.label));
-				SetMember(e, "sDescription", Str(f.description));
-				SetMember(e, "sPreview", Str(""));
-				SetMember(e, "bEnabled", Bool(true));
-				SetMember(e, "bSubSetting", Bool(false));
-				SetMember(e, "bIsPEO", Bool(false));
-				NeutralPeoData(movie,e);
-				SetChild(movie, e, "checkBoxData", { { "bChecked", Bool(features::On(f.id)) }, { "bOnCustomText", Str("") }, { "bOffCustomText", Str("") } });
-				SetChild(movie, e, "sliderData", { { "fValue", Num(0) }, { "sDisplayValue", Str("") } });
-				{
-					Value st;
-					if (NewObject(movie, &st, "Object")) {
-						SetEmptyArray(movie, st, "aStepperOptions");
-						SetMember(st, "uIndex", Num(0));
-						SetMember(e, "stepperData", Arg(st));
-					}
-					Release(st);
-				}
-				const Value push[1] = { Arg(e) };
-				Invoke(*out, "push", push, 1);
-				Release(e);
-			}
+			// The same groups as the installer (design accepted 2026-12-26); indented rows grey out with their parent.
+			using F = features::Id;
+			const bool npc = features::On(F::NpcVehicles), damage = features::On(F::VehicleDamage);
+			const bool flight = features::On(F::PhysicalVtol) || features::On(F::FreeRoll);
+			FeatureOption(movie, *out, F::NpcVehicles, true, false);
+			FeatureOption(movie, *out, F::CombatAi, npc, true);
+			FeatureOption(movie, *out, F::Followers, npc, true);
+			FeatureOption(movie, *out, F::VehicleDamage, true, false);
+			FeatureOption(movie, *out, F::HealthBars, damage, true);
+			TextOption(movie,*out,kFlightHeader,5,"Advanced flight","Flight options for your vehicle.",false);
+			FeatureOption(movie, *out, F::PhysicalVtol, true, true);
+			FeatureOption(movie, *out, F::FreeRoll, true, true);
+			FeatureOption(movie, *out, F::FlightAssist, flight, true);
+			FeatureOption(movie, *out, F::StatusCard, true, false);
+			FeatureOption(movie, *out, F::Garage, true, false);
 			// FVO Traffic reads its route files once at start; this re-reads them after hand edits (2026-10-29, the user: "an update button
 			// in the menu whenever we need it updated"). The map route editor's own saves reload by themselves.
 			if (trafficpool::AddonAttached())
@@ -1216,14 +1058,8 @@ namespace hoverui
 			// A remap hook does not guarantee a compatible Controls movie. Keep Gameplay links independently accessible.
 			if(g_controlsAvailable){
 				TextOption(movie,*out,kControlsHeader,5,"Vehicle controls","Select an action, then press its new key or controller button.",false);
-				for(int i=0;i<int(bindings::Action::Count);++i){
-					const auto action=bindings::Action(i);
-					if(!ShowControlInMenu(action))continue;
-					const auto label=std::string(bindings::ActionName(action))+": "+bindings::MenuLabel(action);
-					const auto help=std::string(bindings::ActionDescription(action))+"\nRelease Select, then press a key, mouse button or controller button to replace the first binding. For a chord, hold one controller button and press another. Esc cancels. Delete clears the first binding on the selected device. Backspace restores this action's defaults on that device. Other devices keep their bindings.";
-					TextOption(movie,*out,kControlBase+unsigned(i),4,label.c_str(),help.c_str());
-				}
-				TextOption(movie,*out,kRestoreControls,4,"Restore vehicle controls for this device","Restores all vehicle bindings on the current input device. The other device keeps its bindings.");
+				KeyList(movie, *out);
+				TextOption(movie,*out,kRestoreControls,4,"Restore default keys","Restores all vehicle keys on the device you are using. The other device keeps its keys.");
 			}
 			return true;
 		}
@@ -1566,12 +1402,12 @@ namespace hoverui
 			double id=-1;
 			if(EventNumber(ev,"uSettingID",id)&&unsigned(id)==kReloadTraffic){
 				trafficpool::ReloadFiles();
-				notify::Show("Traffic files: reloading");
+				notify::Show("Reloading traffic files");
 				return;
 			}
 			if(EventNumber(ev,"uSettingID",id)&&id>=kControlBase&&id<=kRestoreControls){
 				if(id==kRestoreControls)bindings::ResetAll();
-				else bindings::BeginCapture(bindings::Action(int(id-kControlBase)));
+				else { const auto action=bindings::Action(int(id-kControlBase)); bindings::BeginCapture(action,SharedWith(action)); }
 				g_setDirty.store(true);return;
 			}
 			g_linkOriginal(self,ev);
@@ -1615,11 +1451,13 @@ namespace hoverui
 			unsigned frames = 0;
 		};
 
+#include "garagepanel.inl"
+
 		struct Mono
 		{
 			uptr movie = 0, menu = 0;  // a new scanner menu each time it opens; its movie may reuse an old address
-			MonoEl summon, follow, status;
-			bool built = false, failed = false;
+			MonoEl aim, go, guard, focus, line1, line2, garage;
+			bool failed = false;
 		} g_mono;
 
 		bool MonoSetData(uptr movie, MonoEl& e, const char* label)
@@ -1664,119 +1502,6 @@ namespace hoverui
 			SetMember(e.button, "visible", Bool(on));
 			e.shown = on;
 		}
-
-		// Semantic Constellation tinting for MonoEl status/action boxes (cached via e.tint).
-		void MonoTintMode(uptr movie, MonoEl& e, int mode)
-		{
-			if (e.tint == mode || !IsObject(e.button)) return;
-			ApplyConstellationTint(movie, e.button, mode);
-			e.tint = mode;
-		}
-		void MonoTint(uptr movie, MonoEl& e, bool on)
-		{
-			MonoTintMode(movie, e, on ? 1 : 0);
-		}
-
-        inlinehints::View CurrentHints()
-        {
-            bool edit,pad;{std::lock_guard lk(g_lay.lock);edit=g_lay.edit;pad=bindings::UsingPad();}
-            const auto snapshot=bindings::HudSnapshot(pad,false);
-            inlinehints::Context c;c.allowed=snapshot.allowed&&!edit;c.hints=g_showAll;
-            c.scanner=snapshot.context==bindlogic::kCtxScanner;c.driving=snapshot.driving;
-            c.flying=(snapshot.context&bindlogic::kCtxFlying)!=0;c.placement=snapshot.placement;
-            {std::lock_guard lk(g_ctx.lock);c.own=g_ctx.own;c.occupied=g_ctx.occupied;c.escorts=g_ctx.rowCount>0;}
-            {std::lock_guard lk(g_scanLock);c.route=!g_routeClearKey.empty();c.retry=!g_routeRetryKey.empty();
-                if(GetTickCount64()-g_targetHintsAt<500){c.location=g_targetLocation;c.actor=g_targetActor;c.hostile=g_targetHostile;c.exact=g_targetExact;c.savedSpot=g_targetSavedSpot;}}
-            return inlinehints::Build(snapshot.resolved,c);
-        }
-
-        // Only our own BasicButton labels. Keep the game's font; wrap short contextual lines beneath the original key.
-        void SetInlineLabel(const Value& button,const std::string& text,double width)
-        {
-            Value label,instance,field,format;
-            if(GetMember(button,"Label_mc",&label)&&GetMember(label,"LabelInstance_mc",&instance)&&GetMember(instance,"Label_tf",&field)&&IsObject(field)){
-                SetMember(field,"multiline",Bool(true));SetMember(field,"wordWrap",Bool(true));
-                SetMember(field,"width",Num(width));SetMember(field,"autoSize",Str("center"));SetMember(field,"text",Str(text.c_str()));
-                if(InvokeR(field,"getTextFormat",nullptr,0,&format)&&IsObject(format)){
-                    SetMember(format,"size",Num(18));SetMember(format,"align",Str("center"));
-                    const Value args[]={Arg(format)};Invoke(field,"setTextFormat",args,1);
-                }
-            }
-            Release(format);Release(field);Release(instance);Release(label);
-        }
-
-		// Use the same native status boxes and action prompts as the existing contextual HUD.
-		// Each information row is single-line, so it needs no custom text-field sizing or styling.
-		struct RouteView {uptr movie=0,menu=0;MonoEl rows[hudchildren::RouteCount],retry,skip,clear;};
-		RouteView g_routeViews[2];
-
-        void RenderRoute(uptr menu,uptr movie,bool scanner)
-        {
-            auto& view=g_routeViews[scanner?1:0];
-            if(view.movie!=movie||view.menu!=menu){view=RouteView{};view.movie=movie;view.menu=menu;}
-            std::string text;
-            {std::lock_guard lk(g_scanLock);text=g_routeText;}
-            double x,y,rs;bool picked,edit;int selected;hudchildren::Layout children;
-            {std::lock_guard lk(g_lay.lock);x=scanner?g_lay.routeSX:g_lay.routeX;y=scanner?g_lay.routeSY:g_lay.routeY;edit=g_lay.edit;
-                rs=kBaseScale*(scanner?g_lay.routeSSize:g_lay.routeSize);
-                selected=g_inVehicle.load()?g_lay.sel:g_lay.fsel;children=g_lay.children;
-                picked=g_inVehicle.load()?selected==kSelRoute||selected==kSelAll:selected==kFootEls+1;}
-            const bool rowChild=hudchildren::In(selected,hudchildren::RouteBase,hudchildren::RouteCount);
-            const bool actionChild=hudchildren::In(selected,hudchildren::ActionBase,hudchildren::ActionCount);
-            const bool placing=edit&&(picked||rowChild||actionChild);
-            if(placing&&text.empty())text="Route: Outpost\nTravelling | 120 m\n1. Landing pad";
-            if(!scanner&&ScannerOpen())text.clear();
-            if(!scanner&&!g_showAll&&!placing)text.clear();
-            const bool routeVisible=!text.empty();
-            std::array<std::string,hudchildren::RouteCount> lines{};
-            std::size_t from=0;
-            for(int i=0;i<11&&from<text.size();++i){
-                const auto end=text.find('\n',from);lines[i]=text.substr(from,end==std::string::npos?end:end-from);
-                from=end==std::string::npos?text.size():end+1;
-            }
-            if(scanner){
-                std::lock_guard lk(g_ctx.lock);
-                for(int i=0;i<g_ctx.rowCount&&i<kMaxRows&&i<4;++i)if(!g_ctx.rows[i].empty()){
-                    lines[11]="ESCORTS";lines[12+i]=g_ctx.rows[i];
-                }
-            }
-            if(placing&&rowChild&&(!ScannerOpen()||scanner)){
-                const int i=selected-hudchildren::RouteBase;
-                if(lines[i].empty())lines[i]=i==11?"ESCORTS":i>11?"Escort REV8 83 m":"Route line (sample)";
-            }
-            const bool blink=edit&&(GetTickCount64()/300)%2==0;
-            const auto& root=*reinterpret_cast<const Value*>(menu+0x58);if(!IsObject(root))return;
-            auto show=[&](MonoEl& e,const std::string& value,const char* label,int selection,double scale){
-                if(!value.empty()&&!IsObject(e.button)){
-                    if(!CreateObject(movie,&e.button,"BasicButton",nullptr,0))return false;
-                    SetMember(e.button,"visible",Bool(false));const Value child[]={Arg(e.button)};Invoke(root,"addChild",child,1);
-                }
-                MonoShow(e,!value.empty());if(value.empty())return false;
-                if(!MonoSetData(movie,e,label))return false;MonoSetKey(e,value);
-                SetMember(e.button,"scaleX",Num(scale));SetMember(e.button,"scaleY",Num(scale));
-                SetMember(e.button,"alpha",Num(blink&&(picked||selected==selection)?.35:1));return true;
-            };
-            for(int i=0;i<hudchildren::RouteCount;++i){
-                auto& e=view.rows[i];const auto at=hudchildren::Apply((scanner?children.routeScan:children.route)[i],x,y,rs);
-                if(!show(e,lines[i]," ",hudchildren::RouteBase+i,at.scale))continue;
-                double px=0,py=0,w=0,h=0;KeyBox(e.button,px,py,w,h);
-                SetMember(e.button,"x",Num(at.x-at.scale*px));SetMember(e.button,"y",Num(at.y-at.scale*py));
-                // Independent nudges/resizes never reflow the other children.
-                y+=rs*std::max(h,32.0)+8;
-            }
-            const auto hints=CurrentHints();const auto& groups=hints[inlinehints::Element::Route];
-            MonoEl* actions[]={&view.retry,&view.skip,&view.clear};
-            for(int i=0;i<hudchildren::ActionCount;++i){
-                const bool visible=routeVisible&&i<int(groups.size());
-                const bool sample=placing&&actionChild&&selected==hudchildren::ActionBase+i&&(!ScannerOpen()||scanner);
-                const auto label=visible?inlinehints::Label({groups[i]},true):sample?"Route action (sample)":std::string();
-                const auto at=hudchildren::Apply((scanner?children.actionsScan:children.actions)[i],x+100,y+24*rs/kBaseScale,rs);
-                if(show(*actions[i],visible?groups[i].key:sample?"KEY":"",label.c_str(),hudchildren::ActionBase+i,at.scale)){
-                    SetInlineLabel(actions[i]->button,label);
-                    PlaceButtonKey(actions[i]->button,at.x,at.y,false,at.scale);y+=rs*100;
-                }
-            }
-        }
 
 		// Physical VTOL instrument. Created through the same movie's CreateObject/Invoke interface as the buttons;
 		// all graphics and managed values stay on the HUD Advance thread. No external overlay or SWF replacement.
@@ -1947,11 +1672,11 @@ namespace hoverui
                 SetMember(row.button,"scaleX",Num(scale));SetMember(row.button,"scaleY",Num(scale));
                 SetMember(row.button,"x",Num(36-scale*px));SetMember(row.button,"y",Num(y-scale*py));
             };
-            draw(v.title,std::string(pad?"CONTROLLER HUD: ":"KEYBOARD HUD: ")+name,54,.65);
+            draw(v.title,std::string(pad?"CONTROLLER HUD: ":"KEYBOARD HUD: ")+name,hudslots::kCaptionY,.65);
             const auto controls=bindings::HudSnapshot(pad,true);
             const auto help=controls.input[std::size_t(bindings::Action::HudPrevious)]+" / "+controls.input[std::size_t(bindings::Action::HudNext)]+" select | "+
                 controls.input[std::size_t(bindings::Action::HudGrow)]+" / "+controls.input[std::size_t(bindings::Action::HudShrink)]+" size | "+controls.editorClose+" save/close";
-            draw(v.help,help,88,.45);
+            draw(v.help,help,hudslots::kCaptionHelpY,.45);
         }
         void RenderCommands(uptr menu,uptr movie,bool scanner)
         {
@@ -1960,18 +1685,12 @@ namespace hoverui
             __except(EXCEPTION_EXECUTE_HANDLER){v.failed=true;logger::Write("FVO editor caption: exception 0x%08lX; caption disabled until movie reload",GetExceptionCode());}
         }
 
-		// ---- The contextual HUD: on-foot panel and in-vehicle extras (in the HUD movie) ----
-		struct Extras
+		// ---- The vehicle bar under the game's enemy bar ----
+		struct VehicleBar
 		{
 			uptr movie = 0;
-			Value meters, widget;          // RightMeters_mc (on foot) and HUDVehicle_mc (in the vehicle)
-			MonoEl fSummon, fFollow, fGetIn, fStatus, fTarget, fPass, fEject, fRows;
-			MonoEl vLine, vTarget, vRows;  // fRows / vRows: the per-vehicle line (one box, movable in the F7 editor)
-			static constexpr int kCardLines = hudchildren::CardCount;  // 3 lines, plus the escorts with every hint on
-			MonoEl fCard[kCardLines], vCard[kCardLines];  // the status card: on foot at the Status place, in the vehicle at the Vehicles place
-			bool built = false, failed = false;
-			// The vehicle bar: a copy of the game's enemy bar clip (HUDMenu_fla.EnemyHealthAnimBase_72) added to EnemyHealthMeter_mc
-			// under the native one, so it follows the driver's bar on screen and fades with it.
+			// A copy of the game's enemy bar clip (HUDMenu_fla.EnemyHealthAnimBase_72) added to EnemyHealthMeter_mc under the
+			// native one, so it follows the driver's bar on screen and fades with it.
 			Value vbMeter, vbBar, vbFill, vbBg, vbName;
 			double vbWidth = 0;
 			bool vbBuilt = false, vbFailed = false, vbShown = false;
@@ -1979,328 +1698,554 @@ namespace hoverui
 			int vbPct = -1;
 		} g_ex;
 
-		MonoEl* FootEls[kFootEls] = { &g_ex.fSummon, &g_ex.fFollow, &g_ex.fGetIn, &g_ex.fStatus, &g_ex.fTarget, &g_ex.fPass, &g_ex.fEject, &g_ex.fRows };
-		MonoEl* CarEls[kCarEls] = { &g_ex.vLine, &g_ex.vTarget, &g_ex.vRows };
+		// ---- The driving HUD (2026-12-26): the game's own HUD stays; this adds to it ----
+		// One row above the native Health bar (children of RightMeters_mc, so it takes the block's place and tilt), "Vehicle NN"
+		// on the Health line, a vehicle health layer over the game's bar, Lift / Descend beside it while flying, and Join / Steal
+		// under the game's name bar in place of its button line. Child names are those of playerhudcomponents.swf
+		// (BottomRightGroup) and hudrolloveractivationwidget.swf.
+		enum { kTintWhite, kTintCyan, kTintAmber, kTintGrey, kTintRed };
+		constexpr unsigned kCyan = 0x62BFE0, kRed = 0xEF6A5A;
+		constexpr double kHudScale = kBaseScale * kUiScale, kRowGap = 22.0, kTilt = 3.1;
 
-		bool IsOurExtra(void* object)
+		void TintLabel(uptr movie, const Value& button, int mode)
 		{
-			for (MonoEl* e : CarEls) { if (object && e->button.object == object) return true; }
-			for (MonoEl& e : g_ex.vCard) { if (object && e.button.object == object) return true; }
-			return false;
+			static constexpr double rgb[5][3] = { { 1, 1, 1 }, { 0.38, 0.75, 0.88 }, { 0.88, 0.65, 0.24 }, { 0.56, 0.59, 0.59 }, { 0.94, 0.42, 0.35 } };
+			Value label, tr, ct;
+			if (GetMember(button, "Label_mc", &label) && IsObject(label) && GetMember(label, "transform", &tr) && IsObject(tr)) {
+				const Value args[8] = { Num(rgb[mode][0]), Num(rgb[mode][1]), Num(rgb[mode][2]), Num(1), Num(0), Num(0), Num(0), Num(0) };
+				if (CreateObject(movie, &ct, "flash.geom.ColorTransform", args, 8)) SetMember(tr, "colorTransform", Arg(ct));
+			}
+			Release(ct); Release(tr); Release(label);
 		}
 
-		void DropExtras(bool release)
+		// The design's text shadow: without it white words vanish against a bright sky (2026-12-26 screenshot).
+		void Shadow(uptr movie, const Value& clip)
 		{
-			for (MonoEl* e : FootEls) { if (release) { Release(e->data); Release(e->button); } }
-			for (MonoEl* e : CarEls) { if (release) { Release(e->data); Release(e->button); } }
-			for (MonoEl& e : g_ex.fCard) { if (release) { Release(e.data); Release(e.button); } }
-			for (MonoEl& e : g_ex.vCard) { if (release) { Release(e.data); Release(e.button); } }
-			if (release) { Release(g_ex.meters); Release(g_ex.widget); }
-			if (release) { Release(g_ex.vbName); Release(g_ex.vbBg); Release(g_ex.vbFill); Release(g_ex.vbBar); Release(g_ex.vbMeter); }
-			g_ex = Extras{};
+			Value filter, list;
+			const Value args[8] = { Num(1.0), Num(90.0), Num(0.0), Num(0.9), Num(4.0), Num(4.0), Num(2.0), Num(1.0) };
+			if (CreateObject(movie, &filter, "flash.filters.DropShadowFilter", args, 8)) {
+				const Value one[1] = { Arg(filter) };
+				if (CreateObject(movie, &list, "Array", one, 1)) SetMember(clip, "filters", Arg(list));
+			}
+			Release(list); Release(filter);
 		}
 
-		bool BuildExtras(uptr menu)
+		// One item: the game's BasicButton as a key cap (`key`, may be empty) with a word (`text`). Both empty: hidden.
+		bool ItemShow(uptr movie, const Value& parent, MonoEl& e, const std::string& key, const std::string& text, int tint)
 		{
-			const Value& root = *reinterpret_cast<const Value*>(menu + 0x58);
-			if (!IsObject(root)) return false;
-			if (!GetMember(root, "RightMeters_mc", &g_ex.meters) || !IsObject(g_ex.meters)) return false;
-			if (!GetMember(g_ex.meters, "HUDVehicle_mc", &g_ex.widget) || !IsObject(g_ex.widget)) return false;
-			for (MonoEl* e : FootEls) {
-				if (!CreateObject(g_ex.movie, &e->button, "BasicButton", nullptr, 0)) return false;
-				const Value addArgs[1] = { Arg(e->button) };
-				Invoke(g_ex.meters, "addChild", addArgs, 1);
-				SetMember(e->button, "visible", Bool(false));
-			}
-			for (MonoEl* e : CarEls) {
-				if (!CreateObject(g_ex.movie, &e->button, "BasicButton", nullptr, 0)) return false;
-				SetMember(e->button, "name", Str("sv_extra"));  // FindNatives skips ours by this name
-				const Value addArgs[1] = { Arg(e->button) };
-				Invoke(g_ex.widget, "addChild", addArgs, 1);
-				SetMember(e->button, "visible", Bool(false));
-			}
-			for (MonoEl& e : g_ex.fCard) {
-				if (!CreateObject(g_ex.movie, &e.button, "BasicButton", nullptr, 0)) return false;
-				const Value addArgs[1] = { Arg(e.button) };
-				Invoke(g_ex.meters, "addChild", addArgs, 1);
+			const bool on = !key.empty() || !text.empty();
+			if (on && !IsObject(e.button)) {
+				if (!CreateObject(movie, &e.button, "BasicButton", nullptr, 0)) return false;
+				SetMember(e.button, "name", Str("sv_hud"));
 				SetMember(e.button, "visible", Bool(false));
+				SetMember(e.button, "mouseEnabled", Bool(false));
+				SetMember(e.button, "mouseChildren", Bool(false));
+				const Value add[] = { Arg(e.button) };
+				Invoke(parent, "addChild", add, 1);
+				Shadow(movie, e.button);
 			}
-			for (MonoEl& e : g_ex.vCard) {
-				if (!CreateObject(g_ex.movie, &e.button, "BasicButton", nullptr, 0)) return false;
-				SetMember(e.button, "name", Str("sv_extra"));
-				const Value addArgs[1] = { Arg(e.button) };
-				Invoke(g_ex.widget, "addChild", addArgs, 1);
-				SetMember(e.button, "visible", Bool(false));
+			MonoShow(e, on);
+			if (!on || !IsObject(e.button)) return false;
+			MonoSetData(movie, e, text.empty() ? " " : text.c_str());
+			MonoSetKey(e, key);
+			if (key.empty()) {
+				Value pc;
+				if (GetMember(e.button, "PCButton_mc", &pc) && IsObject(pc)) SetMember(pc, "visible", Bool(false));
+				Release(pc);
 			}
-			g_ex.built = true;
-			logger::Write("Hover UI: contextual HUD added (status card; on foot: Summon, Follow / Cover; in the vehicle: Auto)");
+			if (e.tint != tint) { TintLabel(movie, e.button, tint); e.tint = tint; }
 			return true;
 		}
 
-		// One element: shown or hidden, its label and its key-box text.
-		void ElSet(MonoEl& e, bool on, const char* label, const std::string& key)
+		// Arranges the word beside the key ([key] word, or word [key] with labelFirst) and measures it, in the button's space.
+		struct Box { double left = 0, cy = 0, width = 0, height = 0; };
+		Box ItemLayout(MonoEl& e, bool labelFirst, double cap = 0.7)
 		{
-			MonoShow(e, on);
-			if (!on) return;
-			MonoSetData(g_ex.movie, e, label);
-            if(label&&label[0]&&std::strcmp(label," ")!=0)SetInlineLabel(e.button,label);
-			MonoSetKey(e, key.empty() ? std::string(" ") : key);
+			Box box;
+			double px, py, pw, ph, bx = 0, by = 0, bw = 0, bh = 0, lx = 0, ly = 0;
+			KeyBox(e.button, px, py, pw, ph);
+			// The HUD rows' key caps are drawn smaller than the game's (accepted design: about 18 px, the game's 26); Join / Steal
+			// keep the game's size, to match its Drive prompt. The box is then measured as drawn: PCButton_mc's x / y is not its
+			// top-left corner, which put every word half a key below its key (2026-12-26 screenshot).
+			{
+				Value pc;
+				if (GetMember(e.button, "PCButton_mc", &pc) && IsObject(pc)) {
+					SetMember(pc, "scaleX", Num(cap));
+					SetMember(pc, "scaleY", Num(cap));
+					double x = 0, y = 0, w = 0, h = 0;
+					if (BoundsIn(pc, e.button, x, y, w, h) && w > 0 && h > 0) { px = x; py = y; pw = w; ph = h; }
+				}
+				Release(pc);
+			}
+			Value label;
+			const bool have = GetMember(e.button, "Label_mc", &label) && IsObject(label) && BoundsIn(label, e.button, bx, by, bw, bh) && bw > 0;
+			const bool key = !e.key.empty(), word = have && !e.label.empty() && e.label != " ";
+			const double gap = 6.0;
+			box.cy = ph > 0 ? py + ph / 2.0 : by + bh / 2.0;
+			box.height = ph > 0 ? ph : bh;
+			box.left = px;
+			box.width = key ? pw : 0.0;
+			if (word) {
+				double want = key ? px + pw + gap : px;
+				if (key && labelFirst) { want = px - gap - bw; box.left = want; }
+				box.width = key ? pw + gap + bw : bw;
+				GetNumber(label, "x", lx);
+				GetNumber(label, "y", ly);
+				SetMember(label, "x", Num(lx + want - bx));
+				SetMember(label, "y", Num(ly + box.cy - (by + bh / 2.0)));
+			}
+			Release(label);
+			return box;
 		}
 
-		// The lifebar's lines ('\n' between them), each its own card line.
-		void PushLines(std::vector<std::string>& card, const std::string& text)
+		// Its left edge at x, its centre on y.
+		void ItemAt(MonoEl& e, const Box& box, double x, double y, double scale, double alpha, double rotation = 0)
 		{
-			std::size_t at = 0;
-			while (at < text.size()) {
-				const auto cut = text.find('\n', at);
-				const auto line = text.substr(at, cut == std::string::npos ? std::string::npos : cut - at);
-				if (!line.empty()) card.push_back(line);
-				if (cut == std::string::npos) break;
-				at = cut + 1;
+			SetMember(e.button, "scaleX", Num(scale));
+			SetMember(e.button, "scaleY", Num(scale));
+			SetMember(e.button, "x", Num(x - scale * box.left));
+			SetMember(e.button, "y", Num(y - scale * box.cy));
+			SetMember(e.button, "rotation", Num(rotation));
+			SetMember(e.button, "alpha", Num(alpha));
+		}
+
+		// The shown items, left to right, ending at `right`. tilt: degrees, for movies whose parent is not tilted already.
+		void RightRow(std::initializer_list<MonoEl*> items, double right, double y, double scale, double alpha, bool labelFirst = false, double tilt = 0, double cap = 0.7)
+		{
+			std::vector<std::pair<MonoEl*, Box>> row;
+			double total = 0;
+			for (MonoEl* e : items) {
+				if (!e->shown || !IsObject(e->button)) continue;
+				row.push_back({ e, ItemLayout(*e, labelFirst, cap) });
+				total += row.back().second.width * scale + kRowGap * scale;
+			}
+			double x = right - (total > 0 ? total - kRowGap * scale : 0);
+			const double slope = std::tan(tilt * 3.14159265358979 / 180.0);
+			for (auto& [e, box] : row) {
+				ItemAt(*e, box, x, y - (right - x) * slope, scale, alpha, tilt);
+				x += box.width * scale + kRowGap * scale;
 			}
 		}
 
-		void RefreshExtras()
+		std::string ShortKey(std::string key)
 		{
-			bool own, nearOwn, autoOn, occupied;
-			int rowCount = 0;
-			std::string rows[kMaxRows];
-			std::string summonKey, followKey, useKey, status, autoLine, occKey, target, summonLabel, coverLabel, autoKey, lifebar, planLine;
+			for (const char* cut : { " / ", " [" }) { const auto at = key.find(cut); if (at != std::string::npos) key.resize(at); }
+			if (key == "unbound") return {};
+			if (key.rfind("Left ", 0) == 0 && (key == "Left Alt" || key == "Left Shift" || key == "Left Ctrl")) key.erase(0, 5);
+			return key;
+		}
+		// The key cap for an action: what is bound in the current context, else (paused, another context) its own binding.
+		std::string CapFor(const bindings::HudState& state, bindings::Action a, bool gesture = false, bool fallback = true)
+		{
+			for (const auto& in : state.resolved[std::size_t(a)]) {
+				if (in.key.empty()) continue;
+				const char* before = !gesture ? "" : in.gesture == bindlogic::Gesture::Hold ? "Hold " : in.gesture == bindlogic::Gesture::Double ? "2x " : "";
+				return before + ShortKey(in.key);
+			}
+			return fallback ? ShortKey(bindings::Label(a)) : std::string();
+		}
+
+		std::string Sentence(const std::string& text)
+		{
+			std::string out;
+			for (std::size_t i = 0; i < text.size(); ++i) {
+				const char c = text[i];
+				if (c == ' ' && i + 1 < text.size() && text[i + 1] == ' ') { out += " \xC2\xB7"; continue; }
+				out += out.empty() || c < 'A' || c > 'Z' ? c : char(c - 'A' + 'a');
+			}
+			const auto stance = out.find(" \xC2\xB7 defend");  // the default stance goes unsaid
+			if (stance != std::string::npos) out.erase(stance, std::strlen(" \xC2\xB7 defend"));
+			return out;
+		}
+
+		// Follower life bars: read on the main thread (the jobs live there), drawn on the HUD's.
+		constexpr int kPartyMax = 4;
+		struct Party { std::mutex lock; npcvehicles::FollowerStatus f[kPartyMax]; int n = 0; npcvehicles::FollowerPrompt prompt; } g_party;
+
+#include "garagepanel_tick.inl"
+
+		void SampleVehicle(bool focused)  // main thread
+		{
+			GarageTick(focused);
+			static ULONGLONG partyAt = 0;
+			if (GetTickCount64() - partyAt >= 250) {
+				partyAt = GetTickCount64();
+				npcvehicles::FollowerStatus f[kPartyMax];
+				const int n = npcvehicles::FollowerStatuses(f, kPartyMax);
+				std::lock_guard lk(g_party.lock);
+				std::copy(f, f + n, g_party.f);
+				g_party.n = n;
+				g_party.prompt = npcvehicles::CurrentFollowerPrompt();
+			}
+			std::uint32_t id = passenger::RidingVehicle();
+			const uptr player = *reinterpret_cast<uptr*>(game::Base() + addr::kPlayerCharacterPtr);
+			if (!id && player) {
+				const uptr driven = reinterpret_cast<uptr (*)(uptr)>(game::Base() + addr::kPlayerVehicle)(player);
+				id = driven ? *reinterpret_cast<std::uint32_t*>(driven + off::kFormId) : vehicleflight::OwnRoverId();
+			}
+			g_vehKnown = id != 0;
+			g_vehShare = id ? vehiclehits::HealthShare(id) : 1.0f;
+			g_vehWrecked = id && vehiclehits::Wrecked(id);
+			const bool held = focused && bindings::Allowed() && bindings::Held(bindings::Action::PullDriver, controlmap::KeyFor("MainGameplay", "Activate", 'E'));
+			if (!held) g_stealSince = 0;
+			else if (!g_stealSince) g_stealSince = GetTickCount64();
+		}
+
+		struct Hud
+		{
+			uptr movie = 0;
+			Value meters, layer, underline, party;
+			MonoEl partyName[kPartyMax], partyOrder[kPartyMax], partyKey;
+			MonoEl first, second, third, lift, descend, vehicle, join, steal, hold, plan;
+			bool built = false, failed = false, anchorSaid = false, placeSaid = false;
+			bool barHidden = false;      // the game's rollover button line is hidden (ours stands in)
+			double barAlpha = 1.0;
+			bool rolloverSaid = false;
+			double nameRight = 0, nameBottom = 0;  // the last place of the game's name bar
+			void Items(MonoEl* (&out)[10]) { MonoEl* all[10] = { &first, &second, &third, &lift, &descend, &vehicle, &join, &steal, &hold, &plan }; std::copy(all, all + 10, out); }
+		} g_hud;
+
+		bool RolloverPart(const Value& root, const char* part, Value* out)
+		{
+			Value widget, holder, activation;
+			bool ok = GetMember(root, "RolloverWidget_mc", &widget) && IsObject(widget);
+			if (ok) {
+				if (GetMember(widget, "RolloverActivationHolder_mc", &holder) && IsObject(holder)) GetMember(holder, "RolloverActivation_mc", &activation);
+				if (!IsObject(activation)) { Release(activation); GetMember(widget, "RolloverActivation_mc", &activation); }
+				ok = IsObject(activation) && GetMember(activation, part, out) && IsObject(*out);
+			}
+			Release(activation); Release(holder); Release(widget);
+			return ok;
+		}
+
+		void HideGameLine(const Value& root, bool hide)
+		{
+			if (!hide && !g_hud.barHidden) return;
+			Value bars;
+			if (RolloverPart(root, "ButtonBars_mc", &bars)) {
+				if (hide) {
+					if (!g_hud.barHidden && !GetNumber(bars, "alpha", g_hud.barAlpha)) g_hud.barAlpha = 1.0;
+					SetMember(bars, "alpha", Num(0));
+				}
+				else SetMember(bars, "alpha", Num(g_hud.barAlpha));
+				g_hud.barHidden = hide;
+			}
+			if (!g_hud.rolloverSaid && hide) {
+				g_hud.rolloverSaid = true;
+				logger::Write("Hover UI: Join / Steal: the game's button line %s", g_hud.barHidden ? "hidden behind ours" : "NOT found (RolloverWidget_mc ... ButtonBars_mc); both show");
+			}
+			Release(bars);
+		}
+
+		void Bar(const Value& graphics, double x, double y, double w, double h, unsigned color, double alpha)
+		{
+			const Value fill[] = { Num(color), Num(alpha) };
+			const Value rect[] = { Num(x), Num(y), Num(w), Num(h) };
+			Invoke(graphics, "beginFill", fill, 2);
+			Invoke(graphics, "drawRect", rect, 4);
+			Invoke(graphics, "endFill", nullptr, 0);
+		}
+		// Redraws `sprite` as one bar (share of width w), or hides it.
+		void DrawBar(Value& sprite, bool on, double x, double y, double w, double h, double share, unsigned color, double track)
+		{
+			if (!IsObject(sprite)) return;
+			SetMember(sprite, "visible", Bool(on));
+			if (!on) return;
+			Value graphics;
+			if (GetMember(sprite, "graphics", &graphics) && IsObject(graphics)) {
+				Invoke(graphics, "clear", nullptr, 0);
+				if (track > 0) Bar(graphics, x, y, w, h, color, track);
+				if (share > 0) Bar(graphics, x, y, w * share, h, color, 1.0);
+			}
+			Release(graphics);
+		}
+
+		void DropHud(bool release)
+		{
+			if (release) {
+				MonoEl* items[10];
+				g_hud.Items(items);
+				const Value* children[13];
+				for (int i = 0; i < 10; ++i) children[i] = &items[i]->button;
+				children[10] = &g_hud.layer; children[11] = &g_hud.underline; children[12] = &g_hud.party;
+				for (const Value* child : children) {
+					Value parent;
+					if (IsObject(*child) && GetMember(*child, "parent", &parent) && IsObject(parent)) { const Value args[] = { Arg(*child) }; Invoke(parent, "removeChild", args, 1); }
+					Release(parent);
+				}
+				for (MonoEl* e : items) { Release(e->data); Release(e->button); }
+				for (int i = 0; i < kPartyMax; ++i) { Release(g_hud.partyName[i].data); Release(g_hud.partyName[i].button); Release(g_hud.partyOrder[i].data); Release(g_hud.partyOrder[i].button); }
+				Release(g_hud.partyKey.data); Release(g_hud.partyKey.button);
+				Release(g_hud.party);
+				Release(g_hud.layer); Release(g_hud.underline); Release(g_hud.meters);
+				Release(g_ex.vbName); Release(g_ex.vbBg); Release(g_ex.vbFill); Release(g_ex.vbBar); Release(g_ex.vbMeter);
+			}
+			// On the same movie the game's button line may still be hidden: keep that, so the next frame gives it back.
+			const bool hidden = release && g_hud.barHidden;
+			const double alpha = g_hud.barAlpha;
+			g_hud = Hud{};
+			g_hud.barHidden = hidden;
+			g_hud.barAlpha = alpha;
+			g_ex = VehicleBar{};
+		}
+
+		// Join [E]  Steal [E]: one row under the game's name bar, only facing a vehicle someone drives.
+		void NearRow(uptr movie, const Value& root, const bindings::HudState& state, bool on, bool edit)
+		{
+			const std::string join = on ? CapFor(state, bindings::Action::BoardPassenger) : std::string();
+			const std::string steal = on ? CapFor(state, bindings::Action::PullDriver) : std::string();
+			ItemShow(movie, root, g_hud.join, join, join.empty() ? "" : "Join", kTintWhite);
+			ItemShow(movie, root, g_hud.steal, steal, steal.empty() ? "" : "Steal", kTintWhite);
+			ItemShow(movie, root, g_hud.hold, "", steal.empty() ? "" : "HOLD", kTintWhite);
+			const bool shown = g_hud.join.shown || g_hud.steal.shown;
+			HideGameLine(root, shown && !edit);
+			if (!shown) { DrawBar(g_hud.underline, false, 0, 0, 0, 0, 0, 0, 0); return; }
+			double x = 0, y = 0, w = 0, h = 0;
+			Value header;
+			if (RolloverPart(root, "Header_mc", &header) && BoundsIn(header, root, x, y, w, h) && w > 50 && h > 5) { g_hud.nameRight = x + w; g_hud.nameBottom = y + h; }
+			Release(header);
+			if (g_hud.nameRight <= 0) { g_hud.nameRight = 1591; g_hud.nameBottom = 297; }  // the design's place (1920 x 1080)
+			const double right = g_hud.nameRight, cy = g_hud.nameBottom + 24.0;
+			RightRow({ &g_hud.join, &g_hud.steal }, right, cy, 1.0, 1.0, true, 0, 1.0);
+			if (g_hud.steal.shown) {
+				const Box box = ItemLayout(g_hud.steal, true, 1.0);
+				const double left = right - box.width, under = cy + box.height / 2.0 + 4.0;
+				const ULONGLONG since = g_stealSince.load();
+				const double progress = since ? std::clamp(double(GetTickCount64() - since) / double(bindlogic::kGestureHoldMs), 0.0, 1.0) : 0.0;
+				if (!IsObject(g_hud.underline)) { AttitudeSprite(movie, root, g_hud.underline); if (IsObject(g_hud.underline)) Shadow(movie, g_hud.underline); }
+				DrawBar(g_hud.underline, true, left, under, box.width, 2.0, progress, 0xFFFFFF, 0.35);
+				const Box word = ItemLayout(g_hud.hold, false);
+				ItemAt(g_hud.hold, word, left, under + 11.0, 0.6, 1.0);
+			}
+			else DrawBar(g_hud.underline, false, 0, 0, 0, 0, 0, 0, 0);
+		}
+
+		// Followers, left of the screen above the watch: name and order, their health, their vehicle's while they are in one.
+		void PartyRows(uptr movie, const Value& root, const bindings::HudState& state)
+		{
+			npcvehicles::FollowerStatus f[kPartyMax];
+			int n = 0;
+			npcvehicles::FollowerPrompt prompt;
+			{
+				std::lock_guard lk(g_party.lock);
+				n = g_party.n;
+				std::copy(g_party.f, g_party.f + n, f);
+				prompt = g_party.prompt;
+			}
+			const bool scanner = ScannerOpen();
+			bool garage;
+			{ std::lock_guard lk(g_garage.lock); garage = g_garage.open; }
+			int selected = 0;
+			for (int i = 0; i < n; ++i) if (f[i].id == prompt.picked) selected = i;
+			const bool on = n > 0 && !garage;
+			static int tracedN = -1; static bool tracedOn = false;
+			if (n != tracedN || on != tracedOn) {
+				tracedN = n; tracedOn = on;
+				double x = -1, y = -1;
+				if (IsObject(g_hud.party)) { GetNumber(g_hud.party, "x", x); GetNumber(g_hud.party, "y", y); }
+				logger::Write("OBS system=followbars n=%d on=%d garage=%d sprite=%d x=%.0f y=%.0f hudtop=%d", n, int(on), int(garage), int(IsObject(g_hud.party)), x, y, g_hudTopStage.load());
+			}
+			if (!IsObject(g_hud.party)) {
+				if (!on || !AttitudeSprite(movie, root, g_hud.party)) return;
+				SetMember(g_hud.party, "scaleX", Num(kUiScale));  // its words, bars and spacing as one
+				SetMember(g_hud.party, "scaleY", Num(kUiScale));
+				Shadow(movie, g_hud.party);
+			}
+			{
+				double sw = 1920, sh = 1080;
+				Value stage;
+				if (GetMember(root, "stage", &stage) && IsObject(stage)) { GetNumber(stage, "stageWidth", sw); GetNumber(stage, "stageHeight", sh); }
+				Release(stage);
+				const double top = GetTickCount64() - g_hudTopAt.load() < 500 ? double(g_hudTopStage.load()) : sh - 200.0;
+				SetMember(g_hud.party, "x", Num(hudslots::PartyX(sw)));
+				SetMember(g_hud.party, "y", Num(hudslots::PartyY(sh, top, scanner)));
+				SetMember(g_hud.party, "rotation", Num(3.1));  // leaning with that side of the HUD
+			}
+			SetMember(g_hud.party, "visible", Bool(on));
+			Value graphics;
+			if (!on || !GetMember(g_hud.party, "graphics", &graphics) || !IsObject(graphics)) { Release(graphics); return; }
+			Invoke(graphics, "clear", nullptr, 0);
+			const double height = hudslots::kPartyRow * kPartyMax + hudslots::kPartyKeys;
+			double keysY = -1;
+			double bottom = height;
+			for (int i = 0; i < kPartyMax; ++i) {
+				const bool used = i < n;
+				MonoEl& name = g_hud.partyName[i];
+				MonoEl& order = g_hud.partyOrder[i];
+				const bool keys = used && i == selected;
+				if (used) bottom -= hudslots::kPartyRow + (keys ? hudslots::kPartyKeys : 0.0);  // the first one lowest
+				const double top = bottom;
+				if (keys) keysY = top + 47.0;
+				if (ItemShow(movie, g_hud.party, name, "", used ? std::string(f[i].name) : std::string(), kTintWhite))
+					ItemAt(name, ItemLayout(name, false), 0.0, top + 7.0, kBaseScale, 1.0);
+				const bool plain = used && std::strcmp(f[i].order, "With you") == 0;
+				if (ItemShow(movie, g_hud.party, order, "", used ? std::string(f[i].order) : std::string(), plain ? kTintGrey : kTintAmber)) {
+					const Box box = ItemLayout(order, false);
+					ItemAt(order, box, 220.0 - box.width * kBaseScale * 0.89, top + 7.0, kBaseScale * 0.89, 1.0);
+				}
+				if (!used) continue;
+				const double health = std::clamp(double(f[i].health), 0.0, 1.0);
+				const unsigned white = health <= 0.25 ? kRed : 0xFFFFFF;
+				Bar(graphics, 0, top + 18.0, 220.0, 7.0, white, 0.22);
+				if (health > 0) Bar(graphics, 0, top + 18.0, 220.0 * health, 7.0, white, 1.0);
+				if (f[i].vehicleHealth < 0) continue;
+				const double car = std::clamp(double(f[i].vehicleHealth), 0.0, 1.0);
+				const unsigned cyan = car <= 0.25 ? kRed : kCyan;
+				Bar(graphics, 0, top + 28.0, 150.0, 3.0, cyan, 0.25);
+				if (car > 0) Bar(graphics, 0, top + 28.0, 150.0 * car, 3.0, cyan, 1.0);
+			}
+			// The one follower key, under the selected follower: what a tap does now, and the hold.
+			std::string words;
+			if (keysY >= 0) {
+				if (prompt.tap[0]) words = prompt.tap;
+			}
+			if (ItemShow(movie, g_hud.party, g_hud.partyKey, words.empty() ? std::string() : CapFor(state, bindings::Action::FollowerOrder), words, kTintWhite)) {
+				const Box box = ItemLayout(g_hud.partyKey, false);
+				ItemAt(g_hud.partyKey, box, 220.0 - box.width * kBaseScale * 0.85, keysY, kBaseScale * 0.85, 1.0);
+			}
+			Release(graphics);
+		}
+
+		void WorkHud(uptr menu, uptr movie)
+		{
+			const Value& root = *reinterpret_cast<const Value*>(menu + 0x58);
+			if (!IsObject(root) || g_hud.failed) return;
+			if (!g_hud.built) {
+				g_hud.movie = movie;
+				if (!GetMember(root, "RightMeters_mc", &g_hud.meters) || !IsObject(g_hud.meters) || !AttitudeSprite(movie, g_hud.meters, g_hud.layer)) {
+					Release(g_hud.meters);
+					g_hud.failed = true;
+					logger::Write("Hover UI: driving HUD could not be built (RightMeters_mc)");
+					return;
+				}
+				g_hud.built = true;
+				logger::Write("Hover UI: driving HUD added beside the game's health block");
+			}
+			bool own, occupied, autoOn;
+			std::string summonLabel, coverLabel, autoLine, status, planLine;
 			{
 				std::lock_guard lk(g_ctx.lock);
-				own = g_ctx.own; nearOwn = g_ctx.nearOwn; autoOn = g_ctx.autoOn;
-				occupied = g_ctx.occupied; occKey = g_ctx.occKey;
-				summonKey = g_ctx.summonKey; followKey = g_ctx.followKey; useKey = g_ctx.useKey; status = g_ctx.status;
-				summonLabel = g_ctx.summonLabel; coverLabel = g_ctx.coverLabel;
-				autoLine = g_ctx.autoLine; autoKey = g_ctx.autoKey; lifebar = g_ctx.lifebar;
+				own = g_ctx.own; occupied = g_ctx.occupied; autoOn = g_ctx.autoOn;
+				summonLabel = g_ctx.summonLabel; coverLabel = g_ctx.coverLabel; autoLine = g_ctx.autoLine; status = g_ctx.status;
 				planLine = GetTickCount64() - g_ctx.planLineAt < 1000 ? g_ctx.planLine : std::string();
-				rowCount = g_ctx.rowCount;
-				for (int i = 0; i < kMaxRows; ++i) rows[i] = g_ctx.rows[i];
 			}
+			double hx, hy, hsize;
+			bool edit, pick;
 			const bool inVehicle = g_inVehicle.load();
-			{ std::lock_guard lk(g_scanLock); target = g_scanText; }
-			const bool foot = !inVehicle && own;
-			g_footShown = foot;
-            bool ed,pad;
-            {std::lock_guard lk(g_lay.lock);ed=g_lay.edit;pad=bindings::UsingPad();}
-            if(ed){
-                summonKey=bindings::PromptInput(bindings::Action::Summon,pad,bindlogic::kCtxAll);
-                followKey=bindings::PromptInput(bindings::Action::Cover,pad,bindlogic::kCtxAll);
-                autoKey=bindings::PromptInput(bindings::Action::AutoToggle,pad,bindlogic::kCtxAll);
-            }
-            auto inlineView=CurrentHints();
-            for(auto& groups:inlineView.elements)for(auto& group:groups)for(auto& meaning:group.meanings){
-                if(meaning.action==bindings::Action::Summon&&!summonLabel.empty())meaning.text=summonLabel;
-                if(meaning.action==bindings::Action::Cover&&!coverLabel.empty())meaning.text=coverLabel;
-            }
-            const bool help=g_showAll&&!ed;
-            const auto& summonHints=inlineView[inlinehints::Element::Summon];
-            const auto& followHints=inlineView[inlinehints::Element::Follow];
-            const auto& autoHints=inlineView[inlinehints::Element::Auto];
-            if(!ed){summonKey=inlinehints::Keys(summonHints);followKey=inlinehints::Keys(followHints);autoKey=inlinehints::Keys(autoHints);}
-            const auto summonText=inlinehints::Label(summonHints,help,summonLabel.empty()?"Summon":summonLabel);
-            const auto followText=inlinehints::Label(followHints,help,coverLabel.empty()?"Follow / cover":coverLabel);
-            auto autoText=inlinehints::Label(autoHints,help,autoOn?"Auto off":"Auto");
-            if(autoOn&&!autoHints.empty()){const auto at=autoText.find("Auto");if(at!=std::string::npos)autoText.insert(at+4," off");}
-            const auto targetHelp=help?inlinehints::Annotations(inlineView[inlinehints::Element::Target]):std::string();
-            int selection;{std::lock_guard lk(g_lay.lock);selection=inVehicle?g_lay.sel:g_lay.fsel;}
-            const auto passengerKey=bindings::PromptInput(bindings::Action::BoardPassenger,pad,ed?bindlogic::kCtxAll:bindlogic::kCtxFoot);
-            const auto pullKey=bindings::PromptInput(bindings::Action::PullDriver,pad,ed?bindlogic::kCtxAll:bindlogic::kCtxFoot);
-            if(ed)useKey=bindings::GameLabelFor("MainGameplay","Activate",pad);
-			// Only the selected hidden element receives a sample; information never needs a fake binding.
-            if(ed){
-                if(status.empty()&&!inVehicle&&selection==3)status="COVER 42 m";
-                if(autoLine.empty()&&inVehicle&&selection==kSelRows)autoLine="AUTO 120 m";
-                if(target.empty()&&selection==(inVehicle?kSelTarget:4))target="TARGET 1240 m (sample)";
-            }
-            target=inlinehints::TargetText(target);
-			ElSet(g_ex.fSummon, (foot||ed) && !summonKey.empty() && (!ed||selection==0), summonText.c_str(), summonKey);
-			ElSet(g_ex.fFollow, (foot||ed) && !followKey.empty() && (!ed||selection==1), followText.c_str(), followKey);
-			// One vehicle prompt of FVO's own (2026-10-28, the user: "merge the UI for this all ... just change based on context";
-			// the separate passenger prompt overlapped). It lives in the "Board vehicle" slot (moved in the UI editor) and its
-			// meaning follows the situation: facing a vehicle someone drives, E = passenger seat / hold E = pull the driver out;
-			// riding as a passenger, G = take / give back control (leaving is the game's own hold E). Otherwise hidden: the game's own Enter prompt is
-			// left as it is.
-			{
-				const bool riding = passenger::RidingVehicle() != 0;
-				std::string text, keys;
-				if (riding) {
-					keys = bindings::PromptInput(bindings::Action::PassengerExit, pad, bindlogic::kCtxPassenger);
-					text = passenger::Controlling() ? "Give back control" : "Take control";
-				}
-				else if (!inVehicle && occupied) {
-					keys = passengerKey;
-					text = "Passenger seat  |  hold: Pull out driver";
-				}
-				if (ed && selection == 2) { text = "Passenger seat  |  hold: Pull out driver"; keys = useKey.empty() ? "Activate" : useKey; }
-				ElSet(g_ex.fGetIn, !text.empty() && !keys.empty(), text.c_str(), keys);
-			}
-			(void)nearOwn;
-			ElSet(g_ex.fStatus, false, " ", status);  // in the status card now
-			// Text inside one rounded box (label blank), like the FOLLOWING status box.
-			std::string rowsBox;
-			for (int i = 0; i < kMaxRows && i < rowCount; ++i) {
-				if (rows[i].empty()) continue;
-				rowsBox += (rowsBox.empty() ? "" : "  |  ") + rows[i];
-			}
-			if (ed && !inVehicle && selection==7 && rowsBox.empty()) rowsBox = "pursuit REV8 83 m";
-			ElSet(g_ex.fTarget, !inVehicle && !ScannerOpen() && !target.empty(), targetHelp.c_str(), target);
-			MonoTint(g_ex.movie, g_ex.fTarget, true);
-			ElSet(g_ex.fRows,ed&&!inVehicle&&selection==7,"Escort list (preview)",rowsBox);  // the card counts the escorts; the scanner lists them
-			// Facing an occupied vehicle on foot: tap = the passenger seat, hold = eject the driver (half-size prompts).
-			g_ex.fPass.scale = g_ex.fEject.scale = OverlayScale();
-            const auto& seat=inlineView[inlinehints::Element::Seat];
-            const auto seatText=inlinehints::Label(seat,help,"Passenger seat");
-            (void)seatText;(void)pullKey;
-            ElSet(g_ex.fPass,false," ","");   // folded into the one vehicle prompt (the Board vehicle slot)
-            ElSet(g_ex.fEject,false," ","");
-			// The Auto prompt: Constellation Gold while Auto/Cruise is active, warm ivory when idle.
-			ElSet(g_ex.vLine, inVehicle && !autoKey.empty() && (!ed||selection==kSelLine), autoText.c_str(), autoKey);
-			MonoTintMode(g_ex.movie, g_ex.vLine, autoOn ? 2 : 0);
-			ElSet(g_ex.vTarget, inVehicle && !ScannerOpen() && !target.empty(), targetHelp.c_str(), target);
-			MonoTint(g_ex.movie, g_ex.vTarget, true);
-			ElSet(g_ex.vRows, false, " ", rowsBox);  // the card counts the escorts; the scanner lists them
-			// ---- The status card: what the vehicle is doing, in one place ----
-			std::array<std::string,hudchildren::CardCount> card{};
-			std::string nextStop;
-			{
-				std::lock_guard lk(g_scanLock);
-				const auto cut = g_routeText.find('\n');
-				if (!g_routeText.empty() && cut != std::string::npos) {
-					std::string name = g_routeText.substr(0, cut), rest = g_routeText.substr(cut + 1);
-					if (name.rfind("Route: ", 0) == 0) name = name.substr(7);
-					const auto end = rest.find('\n');
-					nextStop = name + "  \xC2\xB7  " + rest.substr(0, end);
-				}
-			}
-			int escorts = 0;
-			for (int i = 0; i < kMaxRows && i < rowCount; ++i) if (!rows[i].empty()) ++escorts;
-			char head[96];
-			if (inVehicle) {
-				std::snprintf(head, sizeof(head), "GEAR %d%s%s", g_gear.load(), g_hovering ? "  \xC2\xB7  HOVER" : "", escorts ? "  \xC2\xB7  " : "");
-				std::string first = head;
-				if (escorts) first += std::to_string(escorts) + (escorts == 1 ? " ESCORT" : " ESCORTS");
-                card[0]=first;
-                std::vector<std::string> health;PushLines(health,lifebar);
-                for(int i=0;i<2&&i<int(health.size());++i)card[1+i]=health[i];  // the other vehicle's health, then yours
-				if (!nextStop.empty()) card[3]=nextStop;
-				else if (autoOn && !autoLine.empty()) card[3]=autoLine;
-			}
-			else if (own || escorts || !lifebar.empty()) {
-				std::string first = status;
-				if (escorts) first += (first.empty() ? "" : "  \xC2\xB7  ") + std::to_string(escorts) + (escorts == 1 ? " ESCORT" : " ESCORTS");
-				if (!first.empty()) card[0]=first;
-                std::vector<std::string> health;PushLines(health,lifebar);
-                for(int i=0;i<2&&i<int(health.size());++i)card[1+i]=health[i];  // the other vehicle's health, then yours
-				if (!nextStop.empty()) card[3]=nextStop;
-			}
-            if(g_showAll)for(int i=0;i<kMaxRows&&i<rowCount&&i<4;++i)card[4+i]=rows[i];
-            // The plan ledger (test builds): why your car on the plan does what it does, without reading the log. Last line, never over another.
-            if(inVehicle&&!planLine.empty()&&card[hudchildren::CardCount-1].empty())card[hudchildren::CardCount-1]=planLine;
-            if(!ed&&!features::On(features::Id::StatusCard))card.fill({});
-            const bool cardChild=hudchildren::In(selection,hudchildren::CardBase,hudchildren::CardCount);
-            if(ed&&cardChild){
-                const int i=selection-hudchildren::CardBase;
-                if(card[i].empty())card[i]=i==0?(inVehicle?"GEAR 2":"FOLLOW 42 m"):
-                    i<3?"Vehicle health 100%":i==3?"Outpost / travelling 120 m":"Escort REV8 83 m";
-            }
-            if(ed&&selection==(inVehicle?kSelRows:3)&&card[0].empty())card[0]=inVehicle?"GEAR 2":"FOLLOW 42 m";
-			auto& cardEls = inVehicle ? g_ex.vCard : g_ex.fCard;
-			auto& otherEls = inVehicle ? g_ex.fCard : g_ex.vCard;
-			auto lowPctLine = [](const std::string& s) {
-				for (std::size_t p = s.find('%'); p != std::string::npos; p = s.find('%', p + 1)) {
-					std::size_t q = p;
-					while (q > 0 && s[q - 1] >= '0' && s[q - 1] <= '9') --q;
-					if (q < p) {
-						const int val = std::atoi(s.substr(q, p - q).c_str());
-						if (val < 35) return true;
-					}
-				}
-				return false;
-			};
-			for (int i = 0; i < Extras::kCardLines; ++i) {
-				const bool on = !card[i].empty();
-				ElSet(cardEls[i], on, " ", on ? card[i] : std::string());
-				if (on) {
-					int mode = 0;
-					if (i == 0) mode = g_hovering ? 1 : (autoOn ? 2 : 0);          // Cyan = Hover, Gold = Auto/Cruise
-					else if (i == 1 || i == 2) mode = lowPctLine(card[i]) ? 4 : 3; // Coral = <35% health, Emerald = healthy
-					else if (i == 3) mode = 2;                                      // Gold = active route/trip status
-					MonoTintMode(g_ex.movie, cardEls[i], mode);
-				}
-				ElSet(otherEls[i], false, " ", std::string());
-			}
-			// Places: the on-foot panel in RightMeters_mc's coordinates; the extras in the rover widget's, beside the
-			// column (Auto) and under the WASD cluster (status, target).
-			double fx, fy, ex, ey, cx, cy, d, colRight, colTop, colStep, fo[kFootEls][2], co[kCarEls][2], fs[kFootEls], cs[kCarEls];
-			bool edit;
-            hudchildren::Layout children;
-			int sel, fsel;
 			{
 				std::lock_guard lk(g_lay.lock);
-				if (!g_lay.haveFoot) {
-					double wx = 0, wy = 0;
-					GetNumber(g_ex.widget, "x", wx);
-					GetNumber(g_ex.widget, "y", wy);
-					g_lay.fpx = wx + g_lay.cx - g_lay.d;
-					g_lay.fpy = wy + g_lay.cy;
-					g_lay.haveFoot = true;
-					SaveLayout();
-					logger::Write("Hover UI: on-foot panel placed at (%.1f, %.1f) (the rover widget's WASD place)", g_lay.fpx, g_lay.fpy);
-				}
-				fx = g_lay.fpx; fy = g_lay.fpy; ex = g_lay.eox; ey = g_lay.eoy;
-				cx = g_lay.cx; cy = g_lay.cy; d = g_lay.d; colRight = g_lay.colRight; colTop = g_lay.colTop; colStep = g_lay.colStep;
-				for (int i = 0; i < kFootEls; ++i) { fo[i][0] = g_lay.footOff[i][0]; fo[i][1] = g_lay.footOff[i][1]; fs[i] = kBaseScale * g_lay.footSize[i]; }
-				for (int i = 0; i < kCarEls; ++i) { co[i][0] = g_lay.carOff[i][0]; co[i][1] = g_lay.carOff[i][1]; cs[i] = kBaseScale * g_lay.carSize[i]; }
-				edit = g_lay.edit;
-				sel = g_lay.sel;
-				fsel = g_lay.fsel;
-                children=g_lay.children;
+				hx = g_lay.hudX; hy = g_lay.hudY; hsize = g_lay.hudSize; edit = g_lay.edit;
+				pick = (inVehicle ? g_lay.sel : g_lay.fsel) == kSelHud || (inVehicle && g_lay.sel == kSelAll);
 			}
-			const bool blinkOff = edit && (GetTickCount64() / 300) % 2 == 0;
-			// The scanner has a separate movie. Transfer only screen coordinates, never its HUD objects.
-			double targetX = inVehicle ? cx + ex + co[1][0] : fx + 80.0 + fo[4][0];
-			double targetY = inVehicle ? cy + 1.7 * d + ey + co[1][1] : fy + 98.0 + fo[4][1];
-			const bool targetPlaced = TransformPoint(g_ex.movie, inVehicle ? g_ex.widget : g_ex.meters, "localToGlobal", targetX, targetY);
-			{ std::lock_guard lk(g_scanLock); g_targetPlaced = targetPlaced; g_targetX = targetX; g_targetY = targetY; }
-			if (foot || rowCount > 0 || occupied || passenger::RidingVehicle() || !target.empty() || edit) {
-				const double at[kFootEls][2] = { { fx, fy }, { fx + 120.0, fy }, { fx + 240.0, fy }, { fx + 80.0, fy + 52.0 }, { fx + 80.0, fy + 98.0 }, { fx + 240.0, fy + 52.0 }, { fx + 240.0, fy + 98.0 }, { fx + 80.0, fy + 98.0 } };
-				for (int i = 0; i < kFootEls; ++i) {
-					if (!FootEls[i]->shown) continue;
-					FootEls[i]->scale = fs[i];
-					SetMember(FootEls[i]->button, "scaleX", Num(FootEls[i]->scale));
-					SetMember(FootEls[i]->button, "scaleY", Num(FootEls[i]->scale));
-					PlaceButtonKey(FootEls[i]->button, at[i][0] + fo[i][0], at[i][1] + fo[i][1], false, FootEls[i]->scale);
-					const bool picked = fsel == kFootEls || fsel == i;
-					SetMember(FootEls[i]->button, "alpha", Num(blinkOff && !inVehicle && picked ? 0.35 : 1.0));
-				}
-			}
+			const bool pad = bindings::UsingPad();
+			const auto state = bindings::HudSnapshot(pad, false);
+			const bool riding = passenger::RidingVehicle() != 0, driving = inVehicle && !riding;
+			const bool wrecked = (inVehicle || riding) && g_vehWrecked.load();
+			const float share = g_vehShare.load();
+			const bool health = g_vehKnown.load() && features::On(features::Id::HealthBars);
+			const bool flying = (state.context & bindlogic::kCtxFlying) != 0 || (driving && g_hovering.load());
+
+			// The native health block's own places (its authored ones when a HUD mod renamed them).
+			double bx = -303.75, by = -81.5, bw = 300.0, bh = 13.0, lineY = -93.0;
 			{
-				const bool blinkCard = blinkOff && (inVehicle ? (sel == kSelExtras || sel == kSelAll || sel == kSelRows) : (fsel == kFootEls || fsel == 3));
-				const double scale = inVehicle ? cs[2] : fs[3];
-				const double baseX = inVehicle ? cx + ex + co[2][0] : fx + 80.0 + fo[3][0];
-				double y = inVehicle ? cy + 1.7 * d + ey + co[2][1] : fy + 52.0 + fo[3][1];
-				for(int i=0;i<Extras::kCardLines;++i){
-                    auto& e=(inVehicle?g_ex.vCard:g_ex.fCard)[i];
-					if (!e.shown) continue;
-					const auto at=hudchildren::Apply(children.card[inVehicle?1:0][i],baseX,y,scale);
-                    PlaceButtonKey(e.button,at.x,at.y,false,at.scale);
-                    const bool pickedChild=blinkOff&&selection==hudchildren::CardBase+i;
-                    SetMember(e.button,"alpha",Num(blinkCard||pickedChild?.35:1));
-					y += scale * 44.0;
+				Value bar, word;
+				double x, y, w, h;
+				const bool found = GetMember(g_hud.meters, "HealthBarEmpty_mc", &bar) && IsObject(bar) && BoundsIn(bar, g_hud.meters, x, y, w, h) && w > 50 && h > 1;
+				if (found) { bx = x; by = y; bw = w; bh = h; }
+				if (GetMember(g_hud.meters, "Health_mc", &word) && IsObject(word) && BoundsIn(word, g_hud.meters, x, y, w, h) && h > 1) lineY = y + h / 2.0;
+				if (!g_hud.anchorSaid) {
+					g_hud.anchorSaid = true;
+					logger::Write("Hover UI: health block %s: bar %.1f %.1f %.1f x %.1f, label line %.1f", found ? "found" : "NOT found (authored places used)", bx, by, bw, bh, lineY);
 				}
+				Release(bar); Release(word);
 			}
-			if (inVehicle) {
-				const double at[kCarEls][2] = { { cx + ex, cy + 0.9 * d + ey }, { cx + ex, cy + 1.7 * d + ey }, { cx + ex, cy + 1.7 * d + ey } };
-				for (int i = 0; i < kCarEls; ++i) {
-					if (!CarEls[i]->shown) continue;
-					SetMember(CarEls[i]->button, "scaleX", Num(cs[i]));
-					SetMember(CarEls[i]->button, "scaleY", Num(cs[i]));
-					PlaceButtonKey(CarEls[i]->button, at[i][0] + co[i][0], at[i][1] + co[i][1], false, cs[i]);
-					const bool picked = sel == kSelExtras || sel == kSelAll || sel == kSelLine + i;
-					SetMember(CarEls[i]->button, "alpha", Num(blinkOff && picked ? 0.35 : 1.0));
+			// The game's Boost meter (RightMeters_mc > JetpackMeterWrapper_mc, label about 20 above its bar) sits where the row would
+			// go, and its hold-to-exit button (HUDVehicle_mc > GetUpButton_mc) where Lift / Descend would (2026-12-26 screenshots:
+			// the row drawn across BOOST, Lift / Descend across the E). Both places are reserved whether or not the game is showing
+			// them, so nothing moves or collides when they appear.
+			double boostTop = -155.0, liftRight = bx - 86.0;
+			{
+				Value boost, car, exitButton;
+				double x = 0, y = 0, w = 0, h = 0;
+				if (GetMember(g_hud.meters, "JetpackMeterWrapper_mc", &boost) && IsObject(boost) && BoundsIn(boost, g_hud.meters, x, y, w, h) && h > 1 && y < lineY && y > lineY - 90.0) boostTop = y;
+				if (GetMember(g_hud.meters, "HUDVehicle_mc", &car) && IsObject(car) && GetMember(car, "GetUpButton_mc", &exitButton) && IsObject(exitButton) &&
+					BoundsIn(exitButton, g_hud.meters, x, y, w, h) && w > 1 && x > bx - 160.0) liftRight = std::min(liftRight, x - 8.0);
+				Release(exitButton); Release(car); Release(boost);
+			}
+			const double rowLine = hudslots::RowY(lineY, boostTop, hsize);
+			if (!g_hud.placeSaid) {
+				g_hud.placeSaid = true;
+				logger::Write("Hover UI: places: boost meter top %.1f, key row %.1f, lift/descend right edge %.1f", boostTop, rowLine, liftRight);
+			}
+			const double scale = kHudScale * hsize, right = bx + bw + hx, rowY = rowLine + hy;
+			const double alpha = edit && pick && (GetTickCount64() / 300) % 2 == 0 ? 0.35 : 1.0;
+			const Value& parent = g_hud.meters;
+			{
+				double tx = right, ty = hudslots::BlockTop(rowY, hsize, inVehicle && !planLine.empty());
+				TransformPoint(movie, g_hud.meters, "localToGlobal", tx, ty);
+				if (ty > 200.0) { g_hudTopStage = int(ty); g_hudTopAt = GetTickCount64(); }
+			}
+
+			// The main row.
+			if (wrecked) {
+				const std::string exit = ShortKey(bindings::GameLabel("Vehicle", "VehicleExit", 'E'));
+				ItemShow(movie, parent, g_hud.first, "", "Wrecked", kTintRed);
+				ItemShow(movie, parent, g_hud.second, exit, "Exit", kTintWhite);
+				ItemShow(movie, parent, g_hud.third, "", "", kTintWhite);
+			}
+			else if (riding) {
+				ItemShow(movie, parent, g_hud.first, CapFor(state, bindings::Action::PassengerExit), passenger::Controlling() ? "Give back control" : "Take control", kTintCyan);
+				ItemShow(movie, parent, g_hud.second, ShortKey(bindings::GameLabel("Vehicle", "VehicleExit", 'E')), "Exit", kTintWhite);
+				ItemShow(movie, parent, g_hud.third, "", "", kTintWhite);
+			}
+			else if (driving) {
+				ItemShow(movie, parent, g_hud.first, CapFor(state, bindings::Action::HoverToggle), g_hovering ? "Hover" : "Drive", kTintCyan);
+				ItemShow(movie, parent, g_hud.second, CapFor(state, bindings::Action::Gear), "Gear " + std::to_string(g_gear.load()), kTintCyan);
+				std::string word = "Cruise";
+				if (autoOn && autoLine != "CRUISING") {
+					const auto metres = autoLine.rfind(" m");
+					const auto from = metres == std::string::npos ? std::string::npos : autoLine.rfind(' ', metres - 1);
+					word = autoLine == "FINDING TRAFFIC" ? "Finding traffic" : autoLine == "ARRIVED" ? "Arrived" : from != std::string::npos ? "Auto \xC2\xB7" + autoLine.substr(from) : "Auto";
 				}
+				ItemShow(movie, parent, g_hud.third, CapFor(state, bindings::Action::AutoToggle), word, autoOn ? kTintAmber : kTintGrey);
 			}
+			else if (own || edit) {
+				const bool summoning = status.rfind("SUMMONING", 0) == 0 || status == "CALLING" || status == "MOVED TO YOU" || status == "AT SUMMON POINT";
+				ItemShow(movie, parent, g_hud.first, CapFor(state, bindings::Action::Summon), summoning ? Sentence(status) : summonLabel.empty() ? "Summon" : summonLabel,
+					summoning ? kTintAmber : kTintWhite);
+				const bool following = !status.empty() && !summoning;
+				ItemShow(movie, parent, g_hud.second, CapFor(state, bindings::Action::Cover), following ? Sentence(status) : coverLabel.empty() ? "Follow" : coverLabel,
+					following ? kTintAmber : kTintWhite);
+				ItemShow(movie, parent, g_hud.third, "", "", kTintWhite);
+			}
+			else {
+				for (MonoEl* e : { &g_hud.first, &g_hud.second, &g_hud.third }) ItemShow(movie, parent, *e, "", "", kTintWhite);
+			}
+			RightRow({ &g_hud.first, &g_hud.second, &g_hud.third }, right, rowY, scale, alpha);
+
+			// Lift / Descend, beside the bar, only while flying.
+			// Not with the scanner out: Descend ran into the game's action bar (hudslots_test).
+			const bool lifting = inVehicle && !wrecked && flying && (driving || passenger::Controlling()) && !ScannerOpen();
+			ItemShow(movie, parent, g_hud.lift, lifting ? CapFor(state, bindings::Action::LiftUp) : std::string(), lifting ? "Lift" : "", kTintWhite);
+			ItemShow(movie, parent, g_hud.descend, lifting ? CapFor(state, bindings::Action::LiftDown) : std::string(), lifting ? "Descend" : "", kTintWhite);
+			RightRow({ &g_hud.lift }, liftRight + hx, hudslots::LiftY(by, hsize) + hy, scale, alpha);
+			RightRow({ &g_hud.descend }, liftRight + hx, hudslots::DescendY(by, hsize) + hy, scale, alpha);
+
+			// The vehicle's health: a layer over the game's bar (in the vehicle, while damaged) and its number on the Health line.
+			const bool aboard = inVehicle || riding;
+			const bool damaged = health && !wrecked && share < 0.999f;
+			const bool number = health && (aboard ? damaged : own);
+			const int percent = std::clamp(int(std::lround(share * 100.0f)), share > 0 ? 1 : 0, damaged ? 99 : 100);
+			ItemShow(movie, parent, g_hud.vehicle, "", number ? "Vehicle " + std::to_string(percent) : std::string(), share <= 0.2f ? kTintRed : kTintCyan);
+			RightRow({ &g_hud.vehicle }, right, lineY + hy, hudslots::VehicleWordScale(hsize), alpha);
+			DrawBar(g_hud.layer, aboard && damaged, bx, by, bw, bh, share, share <= 0.2f ? kRed : kCyan, 0);
+
+			// Test builds: the plan ledger line, faint, above the row.
+			ItemShow(movie, parent, g_hud.plan, "", inVehicle ? planLine : std::string(), kTintGrey);
+			RightRow({ &g_hud.plan }, right, hudslots::PlanY(rowY, hsize), scale * 0.8, alpha * 0.8);
+
+			NearRow(movie, root, state, occupied && !inVehicle && !riding && !ScannerOpen(), edit);
+			PartyRows(movie, root, state);
 		}
 
 		// hudmenu.swf EnemyHealthMeter: the bar (EnemyHealthAnimBase_mc) shows the HudEnemyData entry under the crosshair, at
@@ -2379,7 +2324,7 @@ namespace hoverui
 			}
 		}
 
-		void WorkExtras(uptr menu, uptr movie)
+		void WorkVehicleBar(uptr menu, uptr movie)
 		{
 			static int vbTries = 0;
 			static ULONGLONG vbTriedAt = 0;
@@ -2387,20 +2332,23 @@ namespace hoverui
 				vbTriedAt = GetTickCount64();
 				g_ex.movie = movie;
 				if (BuildVehicleBar(menu, movie)) g_ex.vbBuilt = true;
-				else if (++vbTries >= 5) {  // the HUD may still be assembling: a few tries, then the card line only
+				else if (++vbTries >= 5) {  // the HUD may still be assembling: a few tries, then none
 					g_ex.vbFailed = true;
-					logger::Write("Hover UI: vehicle bar could not be built (EnemyHealthMeter_mc / EnemyHealthAnimBase_72); the status card line stays");
+					logger::Write("Hover UI: vehicle bar could not be built (EnemyHealthMeter_mc / EnemyHealthAnimBase_72)");
 				}
 			}
 			if (g_ex.vbBuilt) RefreshVehicleBar();
-			if (!g_ex.built && !g_ex.failed) {
-				g_ex.movie = movie;
-				if (!BuildExtras(menu)) {
-					g_ex.failed = true;
-					logger::Write("Hover UI: contextual HUD could not be built (RightMeters_mc / HUDVehicle_mc / BasicButton)");
-				}
+		}
+
+		void GarageHud(uptr menu, uptr movie);
+		void RunHud(uptr menu, uptr movie)
+		{
+			GarageHud(menu, movie);
+			__try { WorkHud(menu, movie); }
+			__except (EXCEPTION_EXECUTE_HANDLER) {
+				g_hud.failed = true;
+				logger::Write("Hover UI: driving HUD: exception 0x%08lX; off until the next load", GetExceptionCode());
 			}
-			if (g_ex.built) RefreshExtras();
 		}
 
 		// monoclemenu.swf: SetRightInfoDisplayState selects "MapMarker" only for an aimed POI.
@@ -2452,6 +2400,8 @@ namespace hoverui
 			g_placeAt = GetTickCount64();
 		}
 
+#include "garagepanel_draw.inl"
+
 		void MonoWorkBody(uptr menu)
 		{
 			const uptr movie = *reinterpret_cast<uptr*>(menu + 0x88);
@@ -2460,165 +2410,114 @@ namespace hoverui
 				g_mono.movie = movie;
 				g_mono.menu = menu;
 			}
-			if (movie) {
-				const auto& root = *reinterpret_cast<const Value*>(menu + 0x58);
-				if (IsObject(root)) CaptureScannerDestination(movie, root);
-                RenderCommands(menu,movie,true);
-				RenderRoute(menu, movie, true);
-				Declutter(menu, true);
-			}
-			if (!movie || g_mono.failed) return;
-			if (!g_mono.built) {
-				const Value& root = *reinterpret_cast<const Value*>(menu + 0x58);
-				if (!IsObject(root)) return;
-				for (MonoEl* e : { &g_mono.status }) {
-					if (!CreateObject(movie, &e->button, "BasicButton", nullptr, 0)) {
-						g_mono.failed = true;
-						logger::Write("Hover UI: scanner: could not create BasicButton");
-						return;
-					}
-					const Value addArgs[1] = { Arg(e->button) };
-					Invoke(root, "addChild", addArgs, 1);
-					SetMember(e->button, "visible", Bool(false));
-				}
-				g_mono.built = true;
-				logger::Write("Hover UI: scanner readout added (target status)");
-			}
-			// Only the status box is used now: it carries the scanner marker text (the distance to what you look at).
-			std::string scan;
-			bool placed;
-			double x, y;
-			{
-				std::lock_guard lk(g_scanLock);
-				scan = g_scanText;
-				placed = g_targetPlaced; x = g_targetX; y = g_targetY;
-			}
-			bool edit;
-			bool picked;
-			double ts = kBaseScale;
-			{
-				std::lock_guard lk(g_lay.lock);
-				edit = g_lay.edit;
-				picked = g_inVehicle.load() ? g_lay.sel == kSelTarget || g_lay.sel == kSelExtras || g_lay.sel == kSelAll : g_lay.fsel == 4 || g_lay.fsel == kFootEls;
-				ts = kBaseScale * (g_inVehicle.load() ? g_lay.carSize[1] : g_lay.footSize[4]);
-			}
-			if (scan.empty() && edit && picked) scan = "TARGET  1240 m (sample)";  // shown with a sample while editing, so it can be placed
+			if (!movie) return;
 			const auto& root = *reinterpret_cast<const Value*>(menu + 0x58);
-			const bool show = !scan.empty() && placed && TransformPoint(movie, root, "globalToLocal", x, y);
-			MonoShow(g_mono.status, show);
-			if (!show) return;
-			scan=inlinehints::TargetText(scan);
-            const auto hints=CurrentHints();
-            auto label=g_showAll&&!edit?inlinehints::Annotations(hints[inlinehints::Element::Target]):std::string();
-            if(g_showAll&&!edit&&label.empty()&&scan.find("NO TARGET")!=std::string::npos)label="Aim at a location or vehicle";
-            if(edit&&picked)label="Target (information)";
-            MonoSetData(movie,g_mono.status,label.c_str());SetInlineLabel(g_mono.status.button,label,440);
-			MonoSetKey(g_mono.status, scan);
-			MonoTint(movie, g_mono.status, true);
-			const bool blinkOff = edit && (GetTickCount64() / 300) % 2 == 0;
-			SetMember(g_mono.status.button, "scaleX", Num(ts));
-			SetMember(g_mono.status.button, "scaleY", Num(ts));
-			PlaceButtonKey(g_mono.status.button, x, y, false, ts);
-			SetMember(g_mono.status.button, "alpha", Num(blinkOff && picked ? 0.35 : 1.0));
-		}
-
-
-		// ---- Our HUD text never sits on other HUD text (hudspread.h, 2026-10-27) ----
-		// After every element is placed this frame, overlapping ones are pushed apart and ease there; the game's own
-		// clips and our key buttons are fixed obstacles, our text lines move. F7 editing shows the true places (no push).
-		// An element the layout did not re-place this frame still sits at last frame's pushed place: that push is taken
-		// off before solving, so offsets never pile up.
-		struct SpreadMark { void* object = nullptr; double offX = 0, offY = 0, setX = 0, setY = 0; };
-		std::vector<SpreadMark> g_spread[2];
-
-		void Declutter(uptr menu, bool scanner)
-		{
-			const Value& root = *reinterpret_cast<const Value*>(menu + 0x58);
 			if (!IsObject(root)) return;
-			bool edit;
-			{ std::lock_guard lk(g_lay.lock); edit = g_lay.edit; }
-			struct Entry { const Value* button; bool movable; };
-			std::vector<Entry> list;
-			auto add = [&](MonoEl& e, bool movable) { if (e.shown && IsObject(e.button)) list.push_back({ &e.button, movable }); };
-			auto& rv = g_routeViews[scanner ? 1 : 0];
-			for (auto& e : rv.rows) add(e, true);
-			add(rv.retry, true); add(rv.skip, true); add(rv.clear, true);
-			if (scanner) { add(g_mono.summon, false); add(g_mono.follow, false); add(g_mono.status, true); }
-			else {
-				for (MonoEl* e : FootEls) add(*e, true);
-				for (MonoEl* e : CarEls) add(*e, true);
-				for (auto& e : g_ex.fCard) add(e, true);
-				for (auto& e : g_ex.vCard) add(e, true);
-				add(g_attitudeView.readout, true);
-				if (g_inVehicle.load() && g_ui.built)
-					for (auto& b : g_ui.buttons) {
-						bool visible = false;
-						if (IsObject(b) && GetBoolMember(b, "visible", visible) && visible) list.push_back({ &b, false });
-					}
-			}
-			auto& marks = g_spread[scanner ? 1 : 0];
-			std::vector<SpreadMark> next;
-			std::vector<hudspread::Box> boxes;
-			std::vector<double> wantX, wantY;
-			std::vector<SpreadMark> seen;
-			std::vector<std::size_t> used;  // list index of each box
-			for (std::size_t k = 0; k < list.size(); ++k) {
-				const Value& b = *list[k].button;
-				double x = 0, y = 0, bx = 0, by = 0, bw = 0, bh = 0;
-				if (!GetNumber(b, "x", x) || !GetNumber(b, "y", y) || !BoundsIn(b, root, bx, by, bw, bh) || !(bw > 0) || !(bh > 0)) continue;
-				SpreadMark m;
-				m.object = b.object;
-				for (const auto& old : marks) if (old.object == b.object) { m = old; break; }
-				const bool samePlace = std::fabs(x - m.setX) < 0.01 && std::fabs(y - m.setY) < 0.01 && (m.offX != 0 || m.offY != 0);
-				const double dx = list[k].movable && samePlace ? m.offX : 0.0, dy = list[k].movable && samePlace ? m.offY : 0.0;
-				// (Freshly placed this frame: x, y are the layout's own spot; the push carries over and keeps easing.)
-				wantX.push_back(x - dx); wantY.push_back(y - dy);
-				boxes.push_back({ bx - dx, by - dy, bw, bh, list[k].movable });
-				seen.push_back(m);
-				used.push_back(k);
-			}
-			// The visible screen in the root's coordinates: the stage's corners through root.globalToLocal.
-			hudspread::Screen screen;
+			CaptureScannerDestination(movie, root);
+			RenderCommands(menu, movie, true);
+			if (g_mono.failed) return;
+			// The scanner shows: the target's name and distance by the aim point, a small action row above the HUD's row, and the
+			// route and escorts as two faint lines top right. Places are the design's, on a 1920 x 1080 stage.
+			double sw = 1920, sh = 1080;
 			{
-				const uptr movie = *reinterpret_cast<uptr*>(menu + 0x88);
 				Value stage;
-				double sw = 0, sh = 0;
-				if (movie && GetMember(root, "stage", &stage) && IsObject(stage) && GetNumber(stage, "stageWidth", sw) && GetNumber(stage, "stageHeight", sh) && sw > 0 && sh > 0) {
-					double corner[2][2] = {};
-					bool ok = true;
-					for (int c = 0; c < 2 && ok; ++c) {
-						Value point, local;
-						const Value args[2] = { Num(c ? sw : 0.0), Num(c ? sh : 0.0) };
-						ok = CreateObject(movie, &point, "flash.geom.Point", args, 2);
-						const Value pass[1] = { Arg(point) };
-						ok = ok && InvokeR(root, "globalToLocal", pass, 1, &local) && IsObject(local) &&
-							GetNumber(local, "x", corner[c][0]) && GetNumber(local, "y", corner[c][1]);
-						Release(local);
-						Release(point);
-					}
-					if (ok && std::isfinite(corner[0][0]) && std::isfinite(corner[1][1])) {
-						screen.x0 = std::min(corner[0][0], corner[1][0]); screen.x1 = std::max(corner[0][0], corner[1][0]);
-						screen.y0 = std::min(corner[0][1], corner[1][1]); screen.y1 = std::max(corner[0][1], corner[1][1]);
-						screen.valid = screen.x1 - screen.x0 > 100 && screen.y1 - screen.y0 > 100;
-					}
-				}
+				if (GetMember(root, "stage", &stage) && IsObject(stage)) { GetNumber(stage, "stageWidth", sw); GetNumber(stage, "stageHeight", sh); }
 				Release(stage);
 			}
-			const auto off = hudspread::Solve(boxes, 4.0, 16, 160.0, screen);
-			for (std::size_t n = 0; n < boxes.size(); ++n) {
-				SpreadMark m = seen[n];
-				if (boxes[n].movable) {
-					m.offX = hudspread::Ease(m.offX, edit ? 0.0 : off[n][0]);
-					m.offY = hudspread::Ease(m.offY, edit ? 0.0 : off[n][1]);
-					const double nx = wantX[n] + m.offX, ny = wantY[n] + m.offY;
-					const Value& b = *list[used[n]].button;
-					SetMember(b, "x", Num(nx));
-					SetMember(b, "y", Num(ny));
-					m.setX = nx; m.setY = ny;
-				}
-				next.push_back(m);
+			std::string scan, route;
+			bool location, actor, hostile;
+			{
+				std::lock_guard lk(g_scanLock);
+				scan = g_scanText; route = g_routeText;
+				const bool fresh = GetTickCount64() - g_targetHintsAt < 500;
+				location = fresh && g_targetLocation; actor = fresh && g_targetActor; hostile = fresh && g_targetHostile;
 			}
-			marks.swap(next);
+			GarageDraw(g_garageUi[1], menu, movie, root, sw, sh, true);
+			bool own, escortsAny = false;
+			int escorts = 0, nearest = -1;
+			{
+				std::lock_guard lk(g_ctx.lock);
+				own = g_ctx.own;
+				for (int i = 0; i < g_ctx.rowCount && i < kMaxRows; ++i) {
+					const std::string& row = g_ctx.rows[i];
+					if (row.empty()) continue;
+					++escorts;
+					const auto m = row.rfind(" m");
+					const auto from = m == std::string::npos || m == 0 ? std::string::npos : row.rfind(' ', m - 1);
+					if (from != std::string::npos) { const int d = std::atoi(row.c_str() + from + 1); if (nearest < 0 || d < nearest) nearest = d; }
+				}
+				escortsAny = escorts > 0;
+			}
+			bool edit;
+			int sel;
+			double ax, ay, as, cx, cy, cs, ix, iy, is;
+			const bool inVehicle = g_inVehicle.load();
+			{
+				std::lock_guard lk(g_lay.lock);
+				edit = g_lay.edit; sel = inVehicle ? g_lay.sel : g_lay.fsel;
+				ax = g_lay.aimX; ay = g_lay.aimY; as = g_lay.aimSize;
+				cx = g_lay.scanX; cy = g_lay.scanY; cs = g_lay.scanSize;
+				ix = g_lay.infoX; iy = g_lay.infoY; is = g_lay.infoSize;
+			}
+			const bool blink = (GetTickCount64() / 300) % 2 == 0;
+			const auto alpha = [&](int which) { return edit && blink && (sel == which || sel == kSelAll) ? 0.35 : 1.0; };
+			const bool driving = inVehicle && passenger::RidingVehicle() == 0;
+
+			if (scan.empty() && edit && sel == kSelAim) scan = "Target 1240 m (sample)";
+			if (ItemShow(movie, root, g_mono.aim, "", scan, kTintCyan)) {
+				const Box box = ItemLayout(g_mono.aim, false);
+				const double s = kHudScale * 0.89 * as;
+				double x = sw / 2.0 - box.width * s / 2.0 + ax, y = sh / 2.0 + (inVehicle ? 16.0 : 48.0) + ay;
+				TransformPoint(movie, root, "globalToLocal", x, y);
+				ItemAt(g_mono.aim, box, x, y, s, alpha(kSelAim));
+			}
+
+			const auto state = bindings::HudSnapshot(bindings::UsingPad(), false);
+			const bool sample = edit && sel == kSelScanActions;
+			const auto action = [&](MonoEl& e, bool on, bindings::Action a, const char* word) {
+				const std::string cap = sample ? ShortKey(bindings::Label(a)) : on ? CapFor(state, a, true, false) : std::string();
+				ItemShow(movie, root, e, cap, cap.empty() ? "" : word, kTintWhite);
+			};
+			action(g_mono.go, location && !actor, bindings::Action::Scanner, "Go");
+			action(g_mono.guard, location && !actor && (own || driving), bindings::Action::GuardPoint, "Guard");
+			action(g_mono.focus, hostile && (own || driving || escortsAny), bindings::Action::FocusTarget, "Focus");
+			action(g_mono.garage, !driving && g_garageCars.load() > 0, bindings::Action::Garage, "Garage");
+			{
+				double right = sw - 86.0 + cx, y = sh - 230.0;
+				if (GetTickCount64() - g_hudTopAt.load() < 500) y = hudslots::ActionRowY(sh, double(g_hudTopStage.load()));  // never across the HUD's rows
+				y += cy;
+				TransformPoint(movie, root, "globalToLocal", right, y);
+				RightRow({ &g_mono.go, &g_mono.guard, &g_mono.focus, &g_mono.garage }, right, y, kHudScale * 0.85 * cs, 0.85 * alpha(kSelScanActions), false, kTilt);
+			}
+
+			std::string first, second;
+			if (!route.empty()) {
+				const auto cut = route.find('\n');
+				first = route.substr(0, cut);
+				if (first.rfind("Route: ", 0) == 0) first.erase(0, 7);
+				if (cut != std::string::npos) {
+					auto detail = route.substr(cut + 1, route.find('\n', cut + 1) - cut - 1);
+					// "Travelling | 120 m | ETA 30 s": the distance only.
+					for (std::size_t at = 0; at < detail.size();) {
+						auto end = detail.find(" | ", at);
+						if (end == std::string::npos) end = detail.size();
+						const auto part = detail.substr(at, end - at);
+						if (part.size() > 2 && part.compare(part.size() - 2, 2, " m") == 0) { detail = part; break; }
+						at = end + 3;
+					}
+					first += " \xC2\xB7 " + detail;
+				}
+			}
+			if (escorts) second = "Escorts " + std::to_string(escorts) + (nearest >= 0 ? " \xC2\xB7 " + std::to_string(nearest) + " m" : std::string());
+			if (!features::On(features::Id::StatusCard)) { first.clear(); second.clear(); }
+			if (edit && sel == kSelRouteInfo) { if (first.empty()) first = "Outpost \xC2\xB7 120 m"; if (second.empty()) second = "Escorts 2 \xC2\xB7 83 m"; }
+			ItemShow(movie, root, g_mono.line1, "", first, kTintCyan);
+			ItemShow(movie, root, g_mono.line2, "", second, kTintGrey);
+			double right = sw - 86.0 + ix, y = hudslots::RouteY(sh) + iy;
+			TransformPoint(movie, root, "globalToLocal", right, y);
+			const double s = kHudScale * is;
+			RightRow({ &g_mono.line1 }, right, y, s, 0.85 * alpha(kSelRouteInfo));
+			RightRow({ &g_mono.line2 }, right, y + 30.0 * s, s, 0.85 * alpha(kSelRouteInfo));
 		}
 
 		void MonoWork(uptr menu)
@@ -2675,7 +2574,6 @@ namespace hoverui
 			routeedit::MovieClosing(movie);
 			void* r = g_movieDtorOriginal(movie, flags);
 			routeedit::MovieGone(movie);  // only after the destructor has unlinked the editor's values
-			for(auto& view:g_routeViews) if(view.movie==movie) view=RouteView{};
             for(auto& view:g_commandViews)if(view.movie==movie)view=CommandView{};
 			// After the movie unlinked its values (they live in our memory): forget them, never release.
 			if (hud) {
@@ -2779,15 +2677,13 @@ namespace hoverui
 	void SetState(bool inVehicle, bool hovering, int gear, bool accelHeld)
 	{
 		static bool was = false;
-		if (inVehicle && !was) {  // a boarding: the basic controls show for kTeachMs (always on the first kTeachRides)
+		if (inVehicle && !was) {  // a boarding: the entry keys show for kTeachMs
 			g_boardedAt = GetTickCount64();
-			const int rides = ++g_rides;
+			++g_rides;
 			{
 				std::lock_guard lk(g_lay.lock);
 				SaveLayout();
 			}
-			if (rides == kTeachRides + 1 && g_hintsKey > 0)
-				notify::Show("Control hints now hide after 10 s | %s shows them", bindings::Label(bindings::Action::ShowHints, g_hintsKey > 0 ? int(g_hintsKey) : 0).c_str());
 		}
 		was = inVehicle;
 		g_inVehicle = inVehicle;
@@ -2893,222 +2789,137 @@ namespace hoverui
 		g_reset = true;
 		std::lock_guard lk(g_scanLock);
 		g_placeName.clear(); g_placeAt = 0;
-		g_scanText.clear(); g_targetPlaced = false;
+		g_scanText.clear();
 		g_routeText.clear();
 		g_routeSkipKey.clear();g_routeClearKey.clear();g_routeRetryKey.clear();
 	}
 
 	namespace
 	{
-		// The editor's pick order in the vehicle (caller holds g_lay.lock).
-		std::vector<int> SelOrder()
+		// The editor's pick order (caller holds g_lay.lock): the added rows, then in the vehicle the entry keys (WASD), the
+		// VTOL instrument and the rover widget's own clips.
+		std::vector<int> SelOrder(bool inVehicle)
 		{
-			std::vector<int> o;
-			for (int i = 0; i <= kSelRows; ++i) if (i != kGearUp) o.push_back(i);  // (hidden: one Alt button now)
-			for(int i=0;i<hudchildren::CardCount;++i)o.push_back(hudchildren::CardBase+i);
-            o.push_back(kSelRoute);
-            for(int i=0;i<hudchildren::RouteCount;++i)o.push_back(hudchildren::RouteBase+i);
-            for(int i=0;i<hudchildren::ActionCount;++i)o.push_back(hudchildren::ActionBase+i);
-			o.push_back(kSelAttitude);
-			o.push_back(kSelAttitudeText);
+			std::vector<int> o = { kSelHud, kSelAim, kSelScanActions, kSelRouteInfo };
+			if (!inVehicle) return o;
+			for (int i : { int(kSelAttitude), int(kSelAttitudeText) }) o.push_back(i);
 			for (int i = 0; i < int(g_lay.natNames.size()); ++i) o.push_back(kSelNative + i);
-			for (int i : { int(kSelCluster), int(kSelColumn), int(kSelExtras), int(kSelAll) }) o.push_back(i);
+			o.push_back(kSelAll);
 			return o;
 		}
-
-        std::vector<int> FootSelOrder(){
-            std::vector<int> order={0,1,2,3};
-            for(int i=0;i<hudchildren::CardCount;++i)order.push_back(hudchildren::CardBase+i);
-            for(int i:{4,5,6,7,kFootEls,kFootEls+1})order.push_back(i);
-            for(int i=0;i<hudchildren::RouteCount;++i)order.push_back(hudchildren::RouteBase+i);
-            for(int i=0;i<hudchildren::ActionCount;++i)order.push_back(hudchildren::ActionBase+i);
-            return order;
-        }
 
 		// The picked element's on-screen name (caller holds g_lay.lock).
 		std::string SelName(bool inVehicle)
 		{
-            const int selected=inVehicle?g_lay.sel:g_lay.fsel;
-            if(hudchildren::IsSelection(selected))return hudchildren::Name(selected);
-			if (!inVehicle) {
-				const char* foot[kFootEls + 2] = { "Summon vehicle", "Follow / cover", "Vehicle prompt (passenger / get out)", "Foot status card", "Target (information)", "Passenger seat", "Pull out driver", "Escort list (preview)", "Foot HUD group", "Route" };
-				if (g_lay.fsel == kFootEls + 1 && ScannerOpen()) return "Route (scanner held)";
-				return foot[std::clamp(g_lay.fsel, 0, kFootEls+1)];
+			const int s = inVehicle ? g_lay.sel : g_lay.fsel;
+			switch (s) {
+			case kSelHud: return "HUD row (by Health)";
+			case kSelAim: return "Target (scanner)";
+			case kSelScanActions: return "Scanner actions";
+			case kSelRouteInfo: return "Route and escorts";
+			case kSelAttitude: return "VTOL attitude";
+			case kSelAttitudeText: return "VTOL attitude text";
+			case kSelAll: return "All vehicle HUD";
+			default: break;
 			}
-			const int s = g_lay.sel;
-			if(s==kSelRoute)return ScannerOpen()?"Route (scanner held)":"Route";
-			if(s==kSelAttitude)return "VTOL attitude";
-			if(s==kSelAttitudeText)return "VTOL attitude text";
-			const char* names[kSelAll + 1] = { "Accelerate", "Turn / roll left", "Brake", "Turn / roll right", "Change gear", "Gear (legacy)", "Hover / land", "Gear display", "Autopilot", "Target (information)", "Vehicle status card", "Movement controls", "Flight controls", "Vehicle information",
-                "All vehicle HUD" };
-			if (s >= 0 && s <= kSelAll) return names[s];
-			if (s >= kSelNative && s - kSelNative < int(g_lay.natNames.size())) return hudprompts::NativeName(g_lay.natNames[s-kSelNative],std::size_t(s-kSelNative));
-            return "HUD element "+std::to_string(s);
+			if (s >= kSelNative && s - kSelNative < int(g_lay.natNames.size())) return hudprompts::NativeName(g_lay.natNames[s - kSelNative], std::size_t(s - kSelNative));
+			return "HUD element " + std::to_string(s);
 		}
 	}
 
 	void EditTick(bool focused)
 	{
+		SampleVehicle(focused);
 		// F7 on the local map belongs to the traffic route editor (routeedit.cpp); drain the HUD editor's key meanwhile.
 		if (routeedit::MapOpen(1000) || routeedit::PhotoOpen()) { bindings::Triggered(bindings::Action::HudEdit); return; }
 		static bool down[14] = {};
 		static ULONGLONG repeatAt[14] = {};
 		// 10..13: + / - on the main row and the number pad (the size, while editing).
-        const bindings::Action commands[14]={bindings::Action::HudEdit,bindings::Action::HudPrevious,bindings::Action::HudNext,
-            bindings::Action::HudLeft,bindings::Action::HudRight,bindings::Action::HudUp,bindings::Action::HudDown,
-            bindings::Action::HudSpacingLess,bindings::Action::HudSpacingMore,bindings::Action::HudReset,
-            bindings::Action::HudGrow,bindings::Action::HudGrow,bindings::Action::HudShrink,bindings::Action::HudShrink};
-        const ULONGLONG now=GetTickCount64();bool press[14]{};
-        for(int i=0;i<14;++i){
-            const bool held=focused&&bindings::Held(commands[i],0);
-            press[i]=bindings::Triggered(commands[i]);
-            if(held&&!down[i])repeatAt[i]=now+350;
-            else if(held&&((i>=3&&i<=8)||i>=10)&&now>=repeatAt[i]){press[i]=true;repeatAt[i]=now+40;}
-            down[i]=held;
-        }
-		std::lock_guard lk(g_lay.lock);
-		{
-			// The hints key (J, else O / Y; the first free in play and in vehicles): every hint and panel on / off.
-			static bool hintsDown = false;
-            g_hintsKey='J';
-			const bool hd=focused&&bindings::Triggered(bindings::Action::ShowHints);
-			if (hd) {
-				g_showAll = !g_showAll;
-				SaveLayout();
-				notify::Show(g_showAll ? "Contextual hints shown" : "Hints: only what you need now");
-				logger::Write("Hover UI: contextual hints %s", g_showAll ? "ON" : "OFF");
-			}
-			hintsDown = hd;
+		const bindings::Action commands[14]={bindings::Action::HudEdit,bindings::Action::HudPrevious,bindings::Action::HudNext,
+			bindings::Action::HudLeft,bindings::Action::HudRight,bindings::Action::HudUp,bindings::Action::HudDown,
+			bindings::Action::HudSpacingLess,bindings::Action::HudSpacingMore,bindings::Action::HudReset,
+			bindings::Action::HudGrow,bindings::Action::HudGrow,bindings::Action::HudShrink,bindings::Action::HudShrink};
+		const ULONGLONG now=GetTickCount64();bool press[14]{};
+		for(int i=0;i<14;++i){
+			const bool held=focused&&bindings::Held(commands[i],0);
+			press[i]=bindings::Triggered(commands[i]);
+			if(held&&!down[i])repeatAt[i]=now+350;
+			else if(held&&((i>=3&&i<=8)||i>=10)&&now>=repeatAt[i]){press[i]=true;repeatAt[i]=now+40;}
+			down[i]=held;
 		}
+		std::lock_guard lk(g_lay.lock);
 		g_editOn = g_lay.edit;
+		const bool vehicle = g_inVehicle.load();
+		int& selected = vehicle ? g_lay.sel : g_lay.fsel;
 		if (press[0]) {
 			if (!bindings::Allowed() && !g_lay.edit) return;  // the buttons are visible in the rover or on foot
-            if(!g_lay.edit){
-                if(hudprompts::IsSelection(g_lay.sel)||g_lay.sel==hudprompts::Group)g_lay.sel=kSelTarget;
-                if(hudprompts::IsSelection(g_lay.fsel)||g_lay.fsel==hudprompts::Group)g_lay.fsel=4;
-            }
+			if (!g_lay.edit) {
+				const auto order = SelOrder(vehicle);
+				if (std::find(order.begin(), order.end(), selected) == order.end()) selected = kSelHud;
+			}
 			g_lay.edit = !g_lay.edit;
 			g_editOn = g_lay.edit;
 			if (!g_lay.edit) SaveLayout();
 			logger::Write("Hover UI: layout edit %s", g_lay.edit ? "ON" : "OFF, saved to hoverui.ini");
-			notify::Show(g_lay.edit ? "UI edit: %s" : "UI saved", g_lay.edit ? SelName(g_inVehicle.load()).c_str() : "");
+			notify::Show(g_lay.edit ? "Editing: %s" : "HUD saved", g_lay.edit ? SelName(vehicle).c_str() : "");
 			return;
 		}
 		if (!g_lay.edit) return;
+		if (press[1] || press[2]) {
+			const auto order = SelOrder(vehicle);
+			const auto found = std::find(order.begin(), order.end(), selected);
+			int index = found == order.end() ? 0 : int(found - order.begin());
+			index = (index + (press[1] ? int(order.size()) - 1 : 1)) % int(order.size());
+			selected = order[std::size_t(index)];
+			notify::Show("Editing: %s", SelName(vehicle).c_str());
+		}
+		const int sel = selected;
+		const bool all = vehicle && sel == kSelAll;
+		const auto picked = [&](int which) { return all || sel == which; };
+		struct Added { int sel; double *x, *y, *size; };
+		const Added added[4] = { { kSelHud, &g_lay.hudX, &g_lay.hudY, &g_lay.hudSize }, { kSelAim, &g_lay.aimX, &g_lay.aimY, &g_lay.aimSize },
+			{ kSelScanActions, &g_lay.scanX, &g_lay.scanY, &g_lay.scanSize }, { kSelRouteInfo, &g_lay.infoX, &g_lay.infoY, &g_lay.infoSize } };
+		bool changed = false;
 		if (press[10] || press[11] || press[12] || press[13]) {
 			// + / -: the selected element (or every member of a selected group) grows / shrinks by 5 %, saved at once.
 			const double delta = (press[10] || press[11]) ? 0.05 : -0.05;
-			const bool car = g_inVehicle.load();
-			std::vector<double*> picked;
-            const bool scan=ScannerOpen();
-            double& routeSize=scan?g_lay.routeSSize:g_lay.routeSize;  // the route group on screen now
-            if(auto* child=hudchildren::Find(g_lay.children,car,car?g_lay.sel:g_lay.fsel,scan))picked.push_back(&child->scale);
-            else if (!car) {
-				if (g_lay.fsel < kFootEls) picked.push_back(&g_lay.footSize[g_lay.fsel]);
-				else if (g_lay.fsel == kFootEls) for (auto& v : g_lay.footSize) picked.push_back(&v);
-				else picked.push_back(&routeSize);
+			std::vector<double*> sizes;
+			for (const auto& a : added) if (picked(a.sel)) sizes.push_back(a.size);
+			if (vehicle) {
+				if (picked(kSelAttitude)) sizes.push_back(&g_lay.attitudeSize);
+				if (picked(kSelAttitudeText)) sizes.push_back(&g_lay.attitudeTextSize);
 			}
+			if (sizes.empty()) notify::Show("%s: size can't be changed", SelName(vehicle).c_str());
 			else {
-				const int sel = g_lay.sel;
-				const bool all = sel == kSelAll;
-				for (int i = 0; i < kButtons; ++i) {
-					const int group = i <= kD ? kSelCluster : i == kGear ? -1 : kSelColumn;
-					if (all || sel == i || sel == group) picked.push_back(&g_lay.btnSize[i]);
-				}
-				for (int i = 0; i < kCarEls; ++i) if (all || sel == kSelExtras || sel == kSelLine + i) picked.push_back(&g_lay.carSize[i]);
-				if (all || sel == kSelRoute) picked.push_back(&routeSize);
-				if (all || sel == kSelAttitude) picked.push_back(&g_lay.attitudeSize);
-				if (all || sel == kSelAttitudeText) picked.push_back(&g_lay.attitudeTextSize);
-			}
-			if (picked.empty()) notify::Show("UI edit: %s keeps the game's own size", SelName(car).c_str());
-			else {
-				for (double* v : picked) *v = std::clamp(std::round((*v + delta) * 100.0) / 100.0, kMinSize, kMaxSize);
-				SaveLayout();
-				notify::Show("UI edit: %s size %.0f%%", SelName(car).c_str(), *picked.front() * 100.0);
-				logger::Write("Hover UI: %s size -> %.2f (%zu elements)", SelName(car).c_str(), *picked.front(), picked.size());
+				for (double* v : sizes) *v = std::clamp(std::round((*v + delta) * 100.0) / 100.0, kMinSize, kMaxSize);
+				changed = true;
+				logger::Write("Hover UI: %s size -> %.2f (%zu elements)", SelName(vehicle).c_str(), *sizes.front(), sizes.size());
 			}
 		}
-		const double step=focused&&bindings::Held(bindings::Action::HudFast,VK_CONTROL)?10.0:1.0;
+		const double step = focused && bindings::Held(bindings::Action::HudFast, VK_CONTROL) ? 10.0 : 1.0;
 		const double dx = (press[4] ? step : 0.0) - (press[3] ? step : 0.0);
 		const double dy = (press[6] ? step : 0.0) - (press[5] ? step : 0.0);
-		const double dd = (press[8] ? step : 0.0) - (press[7] ? step : 0.0);
-        if(press[1]||press[2]){
-            const auto order=g_inVehicle.load()?SelOrder():FootSelOrder();
-            auto& selected=g_inVehicle.load()?g_lay.sel:g_lay.fsel;
-            const auto found=std::find(order.begin(),order.end(),selected);
-            int index=found==order.end()?0:int(found-order.begin());
-            index=(index+(press[1]?int(order.size())-1:1))%int(order.size());selected=order[std::size_t(index)];
-            notify::Show("UI edit: %s",SelName(g_inVehicle.load()).c_str());
-        }
-
-        const bool vehicle=g_inVehicle.load();
-        const int selected=vehicle?g_lay.sel:g_lay.fsel;
-        const bool scanHeld=ScannerOpen();
-        double& routeX=scanHeld?g_lay.routeSX:g_lay.routeX;double& routeY=scanHeld?g_lay.routeSY:g_lay.routeY;  // the route group on screen now
-        if(auto* child=hudchildren::Find(g_lay.children,vehicle,selected,scanHeld)){
-            const double parentScale=kBaseScale*(hudchildren::In(selected,hudchildren::CardBase,hudchildren::CardCount)?
-                (vehicle?g_lay.carSize[2]:g_lay.footSize[3]):(scanHeld?g_lay.routeSSize:g_lay.routeSize));
-            if(dx||dy){hudchildren::Move(*child,dx,dy,parentScale);SaveLayout();}
-            if(press[9]){*child=huddefaults::Child(vehicle,selected);SaveLayout();}
-            return;
-        }
-		if (!vehicle) {
-			// On foot: Page Up / Page Down pick Summon, Follow, Get in, status, target or the whole panel; the arrows move it.
-			if(g_lay.fsel==kFootEls+1){
-				if(dx!=0||dy!=0){routeX+=dx;routeY+=dy;SaveLayout();}
-				if(press[9]){routeX=kDefRouteX;routeY=kDefRouteY;SaveLayout();}return;
-			}
-			if (dx != 0.0 || dy != 0.0) {
-				if (g_lay.fsel == kFootEls) { g_lay.fpx += dx; g_lay.fpy += dy; }
-				else { g_lay.footOff[g_lay.fsel][0] += dx; g_lay.footOff[g_lay.fsel][1] += dy; }
-				SaveLayout();
-			}
-			if (press[9] && g_lay.fsel < kFootEls) { g_lay.footOff[g_lay.fsel][0] = kDefFoot[g_lay.fsel][0]; g_lay.footOff[g_lay.fsel][1] = kDefFoot[g_lay.fsel][1]; SaveLayout(); }
-			return;
-		}
-		if(g_lay.sel==kSelAttitude){
-			if(dx!=0||dy!=0){g_lay.attitudeX+=dx;g_lay.attitudeY+=dy;SaveLayout();}
-			if(press[9]){g_lay.attitudeX=kDefAttX;g_lay.attitudeY=kDefAttY;g_lay.attitudeSize=kDefAttSize;SaveLayout();}return;
-		}
-		if(g_lay.sel==kSelAttitudeText){
-			if(dx!=0||dy!=0){g_lay.attitudeTextX+=dx;g_lay.attitudeTextY+=dy;SaveLayout();}
-			if(press[9]){g_lay.attitudeTextX=kDefAttTextX;g_lay.attitudeTextY=kDefAttTextY;g_lay.attitudeTextSize=kDefAttTextSize;SaveLayout();}return;
-		}
-		if(g_lay.sel==kSelRoute){
-			if(dx!=0||dy!=0){routeX+=dx;routeY+=dy;SaveLayout();}
-			if(press[9]){routeX=kDefRouteX;routeY=kDefRouteY;SaveLayout();}return;
-		}
-		const int sel = g_lay.sel;
-		const bool all = sel == kSelAll;
-		bool changed = false;
 		if (dx != 0.0 || dy != 0.0) {
-			if (all || sel == kSelCluster) { g_lay.cx += dx; g_lay.cy += dy; }
-			if (all || sel == kSelColumn) { g_lay.colRight += dx; g_lay.colTop += dy; }
-			if (all || sel == kGear) { g_lay.gx += dx; g_lay.gy += dy; }
-            // Extras already inherit cx/cy when the entire HUD moves.
-			if (sel == kSelExtras) { g_lay.eox += dx; g_lay.eoy += dy; }
-            if(all){g_lay.routeX+=dx;g_lay.routeY+=dy;g_lay.routeSX+=dx;g_lay.routeSY+=dy;g_lay.attitudeX+=dx;g_lay.attitudeY+=dy;g_lay.attitudeTextX+=dx;g_lay.attitudeTextY+=dy;}
-			if (sel >= 0 && sel < kGear) { g_lay.off[sel][0] += dx; g_lay.off[sel][1] += dy; }
-			if (sel >= kSelLine && sel <= kSelRows) { g_lay.carOff[sel - kSelLine][0] += dx; g_lay.carOff[sel - kSelLine][1] += dy; }
-			for (int i = 0; i < int(g_lay.natNames.size()); ++i) {
-				if (all || sel == kSelNative + i) {
+			for (const auto& a : added) if (picked(a.sel)) { *a.x += dx; *a.y += dy; }
+			if (vehicle) {
+				if (picked(kSelAttitude)) { g_lay.attitudeX += dx; g_lay.attitudeY += dy; }
+				if (picked(kSelAttitudeText)) { g_lay.attitudeTextX += dx; g_lay.attitudeTextY += dy; }
+				for (int i = 0; i < int(g_lay.natNames.size()); ++i) {
+					if (!picked(kSelNative + i)) continue;
 					auto& o = g_lay.natOff[g_lay.natNames[i]];
-					o.first += dx;
-					o.second += dy;
+					o.first += dx; o.second += dy;
 				}
 			}
 			changed = true;
 		}
 		if (press[9]) {
 			// Delete: the picked element back to its default place.
-			if (sel >= 0 && sel < kGear) { g_lay.off[sel][0] = kDefOff[sel][0]; g_lay.off[sel][1] = kDefOff[sel][1]; changed = true; }
-			if (sel >= kSelLine && sel <= kSelRows) { g_lay.carOff[sel - kSelLine][0] = kDefCar[sel - kSelLine][0]; g_lay.carOff[sel - kSelLine][1] = kDefCar[sel - kSelLine][1]; changed = true; }
-			if (sel >= kSelNative && sel - kSelNative < int(g_lay.natNames.size())) { g_lay.natOff.erase(g_lay.natNames[sel - kSelNative]); changed = true; }
-		}
-		if (dd != 0.0) {
-			// Home / End: the WASD keys move apart / together at equal distance; the column's rows likewise.
-			if (sel == kSelCluster || (sel >= kW && sel <= kD)) { g_lay.d = std::max(20.0, g_lay.d + dd); changed = true; }
-			if (sel == kSelColumn || (sel >= kGearDown && sel <= kHover)) { g_lay.colStep = std::max(10.0, g_lay.colStep + dd); changed = true; }
+			for (const auto& a : added) if (sel == a.sel) { *a.x = 0; *a.y = 0; *a.size = 1.0; changed = true; }
+			if (vehicle) {
+				if (sel == kSelAttitude) { g_lay.attitudeX = kDefAttX; g_lay.attitudeY = kDefAttY; g_lay.attitudeSize = kDefAttSize; changed = true; }
+				if (sel == kSelAttitudeText) { g_lay.attitudeTextX = kDefAttTextX; g_lay.attitudeTextY = kDefAttTextY; g_lay.attitudeTextSize = kDefAttTextSize; changed = true; }
+				if (sel >= kSelNative && sel - kSelNative < int(g_lay.natNames.size())) { g_lay.natOff.erase(g_lay.natNames[sel - kSelNative]); changed = true; }
+			}
 		}
 		if (changed) SaveLayout();
 	}

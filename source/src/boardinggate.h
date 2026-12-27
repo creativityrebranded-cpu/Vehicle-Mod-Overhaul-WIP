@@ -2,15 +2,23 @@
 #include <cstdint>
 
 namespace boardinggate {
-enum class PassengerAction { Wait, Start, Complete, Cancel };
+enum class PassengerAction { Wait, Start, Complete, Cancel, Seat };
+// The game walks you to the seat in a straight line and has no way round the car: joined from in front of its nose, you were pushed against it for
+// the whole 10 s (2026-12-27 01:04). On your feet and not a step further in this long: the walk cannot get there, and you are seated instead.
+inline constexpr double kWalkStepM = 0.3;
+inline constexpr std::uint64_t kWalkStuckMs = 1500;
 struct PassengerAttempt {
     std::uint64_t at = 0;
     bool asked = false;
-    PassengerAction Step(std::uint64_t now, bool complete, bool invalid, bool transitioning) {
+    double x = 0, y = 0; std::uint64_t movedAt = 0; bool seatTried = false;
+    // onFeet: walking there, not yet in the get-in itself. px, py: where you are.
+    PassengerAction Step(std::uint64_t now, bool complete, bool invalid, bool transitioning, bool onFeet, double px, double py) {
         if (complete) return PassengerAction::Complete;
         if (invalid || now < at || now - at >= 10000) return PassengerAction::Cancel;
         // Give the native Activate handler a frame to start; never build a second interaction over it.
         if (transitioning) asked = true;
+        if (!asked || !onFeet || !movedAt || (px - x) * (px - x) + (py - y) * (py - y) > kWalkStepM * kWalkStepM) { x = px; y = py; movedAt = now; }
+        else if (!seatTried && now - movedAt >= kWalkStuckMs) { seatTried = true; return PassengerAction::Seat; }
         if (asked || now - at < 150) return PassengerAction::Wait;
         asked = true;
         return PassengerAction::Start;

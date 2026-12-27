@@ -11,9 +11,10 @@ import zipfile
 DLL = 'SFSE/Plugins/FlyingVehicleOverhaul.dll'
 LITE_DLL = 'SFSE/Plugins/FlyingVehicleOverhaul-Lite.dll'
 PILOTS = 'FVO_NPCPilots.esm'
+FOLLOWER_PEX = 'Scripts/FVO_FollowerCmd.pex'
 PATCH = 'FVO_ParkedVehiclesPatch.esm'
 CITY = 'FVO_CityPlacements.esm'
-TRAFFIC_ADDON_VERSION = '0.4.3'  # API 13 retained for prior-version compatibility; 0.4.x works with FVO 1.3.x/1.4.x core fleet exports
+TRAFFIC_ADDON_VERSION = '1.0.0'  # API 13 retained for prior-version compatibility; 1.0.0 works with FVO 1.5.0 core fleet exports
 CITY_DLL = 'SFSE/Plugins/FVO_Traffic.dll'  # FVO Traffic (was FVO_CityPlacements.dll before 2026-10-29)
 OLD_CITY_DLL = 'SFSE/Plugins/FVO_CityPlacements.dll'  # never install both
 CITY_TRAFFIC = 'SFSE/Plugins/FVO_Traffic/NewAtlantis.ini'
@@ -80,6 +81,7 @@ FEATURE_GROUPS = {
     'NpcVehicles':FEATURE_PAGES[1], 'Traffic':None,
     'VehicleDamage':FEATURE_PAGES[1], 'CombatAi':FEATURE_PAGES[1],
     'StatusCard':FEATURE_PAGES[0], 'HealthBars':FEATURE_PAGES[0],
+    'Garage':FEATURE_PAGES[1], 'Followers':FEATURE_PAGES[1],
     'RouteMarkers':None, 'WallPass':None,
     'HoverOrDrive':None, 'NativeGround':None, 'Witnesses':None,
     'PhysicalAi':None, 'Placement':None, 'PlacementMode':None, 'DebugLog':None, 'Radar':None, 'ScriptMode':None,
@@ -90,6 +92,12 @@ MODULAR_CHOICES = (
     ('npc_vehicles', 'NPCs Use Vehicles',
      'NPCs board, drive, fly and fight in vehicles around the world. Uncheck for player-only flight and autopilot without NPC drivers.',
      ('NpcVehicles',), True),
+    ('followers', 'Follower System',
+     'One-button follower vehicle control on Up: tap to get in, hold to get out, double tap on a vehicle to give it to them or take it back. Requires NPCs Use Vehicles.',
+     ('Followers',), True),
+    ('garage', 'Garage System',
+     'Keep taken vehicles in a saved garage with a picker, names, paint, and theft bounty rules. Uncheck to hide while keeping saved data.',
+     ('Garage',), True),
     ('vehicle_combat', 'Vehicle Combat (Damage, Wrecks & Combat AI)',
      'Vehicles take damage from weapons and crashes, hurt occupants, wreck at 0 health, and use full vehicle combat AI (dogfights, squads, morale). Uncheck for invincible vehicles and basic combat.',
      ('VehicleDamage', 'CombatAi'), True),
@@ -136,7 +144,7 @@ def feature_definitions(source_dir):
     for name,label,description,section,key,default in re.findall(pattern,source):
         items.append({'id':name,'label':label,'description':description,'section':section,'key':key,'default':default=='true',
                       'page':FEATURE_GROUPS[name],'configurable':name not in FIXED_FEATURES})
-    if len(items)!=20 or len({(f['section'],f['key']) for f in items})!=len(items):
+    if len(items)!=22 or len({(f['section'],f['key']) for f in items})!=len(items):
         raise ValueError('Feature list changed or could not be parsed; review installer coverage')
     return items
 
@@ -229,14 +237,12 @@ def module_config(dependencies, features, route_texts):
                              'plugins', order='Explicit')
     full = ET.SubElement(editions, 'plugin', name='Full / Modular Edition')
     ET.SubElement(full, 'description').text = (
-        'Complete modular install: player hover flight (4 gears, boost, climb/descend, terrain following), autopilot '
-        '(summon, follow, cover, guard, scanner routes), Xbox idle hover-rumble filter, and full module selection on the next page. '
-        'Choose independently whether to enable NPCs Using Vehicles, Vehicle Combat (Damage, Wrecks & AI), Vehicle HUD, '
-        'Everyday Traffic, Physical Flight, Free Roll, Flight Assist, Control Presets, Traffic Addon, City Placements, and Patches. '
+        'Complete modular install: player hover flight, autopilot, Garage, Follower vehicle controls, and full module selection on the next page. '
+        'Default keys are set. Change them in the game\'s settings. '
         'Requires Steam Starfield 1.16.244 and its matching SFSE build. When upgrading, replace your previous FVO install.')
     ET.SubElement(full, 'image', path=HEADER_PATH)
     full_files = ET.SubElement(full, 'files')
-    for name in (DLL, PILOTS):
+    for name in (DLL, PILOTS, FOLLOWER_PEX):
         ET.SubElement(full_files, 'file', source='00 Core/'+name, destination=name, priority='0')
     ET.SubElement(ET.SubElement(full, 'conditionFlags'), 'flag', name='edition').text = 'Full'
     ET.SubElement(ET.SubElement(full, 'typeDescriptor'), 'type', name='Recommended')
@@ -252,8 +258,8 @@ def module_config(dependencies, features, route_texts):
     ET.SubElement(ET.SubElement(lite, 'conditionFlags'), 'flag', name='edition').text = 'Lite'
     ET.SubElement(ET.SubElement(lite, 'typeDescriptor'), 'type', name='Optional')
 
-    # Page 2: Modular Features, Controls & Optional Addons (Full Edition only).
-    step = ET.SubElement(steps, 'installStep', name='Modules, Controls & Addons')
+    # Page 2: Modular Features & Optional Addons (Full Edition only). Default keys apply; keys are changed in-game.
+    step = ET.SubElement(steps, 'installStep', name='Features & Addons')
     ET.SubElement(ET.SubElement(step, 'visible', operator='And'), 'flagDependency', flag='edition', value='Full')
     p2_groups = ET.SubElement(step, 'optionalFileGroups', order='Explicit')
 
@@ -275,14 +281,6 @@ def module_config(dependencies, features, route_texts):
         ET.SubElement(files, 'file', source='30 Feature Setup/' + ('Apply.ini' if apply else 'Keep.ini'), destination=PROFILE + 'mode.ini', priority='0')
         ET.SubElement(ET.SubElement(plugin, 'conditionFlags'), 'flag', name='configure_features').text = 'Yes' if apply else 'No'
         ET.SubElement(ET.SubElement(plugin, 'typeDescriptor'), 'type', name='Recommended' if apply else 'Optional')
-
-    controls = ET.SubElement(ET.SubElement(p2_groups, 'group', name='Controls and keybinds', type='SelectExactlyOne'), 'plugins', order='Explicit')
-    for key, label, desc, kind in BINDINGS_PRESETS:
-        plugin = ET.SubElement(controls, 'plugin', name=label)
-        ET.SubElement(plugin, 'description').text = desc
-        files = ET.SubElement(plugin, 'files')
-        ET.SubElement(files, 'file', source=f'35 Controls/{key}.ini', destination=PROFILE + 'bindings.preset.ini', priority='0')
-        ET.SubElement(ET.SubElement(plugin, 'typeDescriptor'), 'type', name=kind)
 
     addons = ET.SubElement(ET.SubElement(p2_groups, 'group', name='Optional addons', type='SelectAny'),
                            'plugins', order='Explicit')
@@ -390,7 +388,7 @@ def build(data_dir, source_dir, sfse_dir, output, version, schema=None, test_res
         raise ValueError('Invalid version label')
     if not (sfse_dir/'sfse/PluginAPI.h').is_file():
         raise FileNotFoundError('SFSE headers missing: '+str(sfse_dir))
-    inputs = {name: (data_dir/name).read_bytes() for name in (DLL, LITE_DLL, PILOTS, PATCH, CITY, CITY_DLL, ROUTE_GUIDE, *ROUTE_FILES)}
+    inputs = {name: (data_dir/name).read_bytes() for name in (DLL, LITE_DLL, PILOTS, FOLLOWER_PEX, PATCH, CITY, CITY_DLL, ROUTE_GUIDE, *ROUTE_FILES)}
     if inputs[DLL][:2] != b'MZ' or inputs[LITE_DLL][:2] != b'MZ':
         raise ValueError('Expected Windows DLLs for Full and Lite builds')
     if b'Installer features:' not in inputs[DLL]:
@@ -435,7 +433,7 @@ Optional addons (the Traffic Addon and City Placements are ticked by default):
   Save in the Traffic Manager applies route edits; save the game to keep a snapshot.
   Loading an older game save restores its traffic setup. Back up TrafficProfiles with saves.
   Traffic can start already flying (vehicles with
-  seated drivers, made once per save) or empty. Route beacons can be shown or hidden.
+  seated drivers, made once per save) or empty.
 - City Placements: FVO_CityPlacements.esm adds parked vehicles in nine cities.
   Requires: {', '.join(dependencies[CITY])}. Enable it after its masters.
 Remove the old FVO_CityTraffic.esm and FlyingVehicleOverhaul - Placements.esm if present.
@@ -498,14 +496,13 @@ validation.
     entries = {'fomod/ModuleConfig.xml': config, 'fomod/info.xml': xml_bytes(info), HEADER_IMAGE: header.read_bytes(),
                'fomod/features.json': (json.dumps(features,indent=2)+'\n').encode(),
                'README.txt': readme, '00 Core/Docs/FlyingVehicleOverhaul-INSTALL.txt': readme,
-               '00 Core/'+DLL: inputs[DLL], '00 Core/'+PILOTS: inputs[PILOTS],
+               '00 Core/'+DLL: inputs[DLL], '00 Core/'+PILOTS: inputs[PILOTS], '00 Core/'+FOLLOWER_PEX: inputs[FOLLOWER_PEX],
                '01 Lite/'+DLL: inputs[LITE_DLL],
                '20 Parked Vehicles Patch/'+PATCH: inputs[PATCH],
                '10 City Placements/'+CITY: inputs[CITY],
                '11 Route Traffic/'+CITY_DLL: inputs[CITY_DLL],
                '11 Route Traffic/'+ROUTE_GUIDE: inputs[ROUTE_GUIDE]}
     entries.update(feature_payload(features))
-    entries.update(bindings_payload())
     for name,data in route_texts.items():
         entries['11 Route Traffic/Flying/'+name]=data
     output.mkdir(parents=True, exist_ok=True)
@@ -514,7 +511,7 @@ validation.
     sources = {}
     for folder in ('src', 'tests'):
         for path in (source_dir/folder).rglob('*'):
-            if path.is_file() and path.suffix in ('.cpp', '.h', '.hpp', '.esm', '.md'):
+            if path.is_file() and path.suffix in ('.cpp', '.h', '.hpp', '.inl', '.esm', '.md'):
                 sources['plugin/'+path.relative_to(source_dir).as_posix()] = path.read_bytes()
     cmake = (source_dir/'CMakeLists.txt').read_bytes()
     sources['plugin/CMakeLists.txt'] = cmake

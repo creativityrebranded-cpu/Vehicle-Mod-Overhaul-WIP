@@ -101,7 +101,7 @@ namespace secretunpause
     {
         if (g_active) return Result::Started;
         if (PlayerInCombat()) {
-            notify::Show("In combat: traffic can't be updated. Exit combat first.");
+            notify::Show("Can't update traffic in combat");
             logger::Write("Secret unpause: refused, the player is in combat");
             RefusedForCombat();
             return Result::InCombat;
@@ -200,7 +200,7 @@ namespace secretunpause
             else if (!g_calmSince) g_calmSince = GetTickCount64();
             else if (GetTickCount64() - g_calmSince > 3000) {
                 g_promptAfterCombat = false;
-                notify::Show("Combat over: open the map and press Start/Swap to update traffic.");
+                notify::Show("Combat over. You can update traffic now");
                 logger::Write("Secret unpause: combat over; prompted the player to update traffic");
             }
         }
@@ -209,7 +209,7 @@ namespace secretunpause
         if (!routeedit::MapOpen(1000) && !routeedit::PhotoOpen()) { End("the traffic view closed"); return; }
         if (PlayerInCombat()) {
             End("combat started");
-            notify::Show("Combat started: traffic update paused. Exit combat first.");
+            notify::Show("Can't update traffic in combat");
             RefusedForCombat();
         }
     }

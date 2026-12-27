@@ -1,6 +1,16 @@
+#include "carmodel.h"
+#include "abandonrules.h"
+#include "runtimeforms.h"
+#include "inputgate.h"
 #include "fvo_addon_api.h"
+#include "holdrules.h"
+#include "playclock.h"
 #include "pairlease.h"
 #include "npcvehicles.h"
+#include "followerbutton.h"
+#include "vehicleowners.h"
+#include "flightsave.h"
+#include "scantarget.h"
 #include "extralock.h"
 #include "trafficpool.h"
 #include "loadedarea.h"
@@ -30,6 +40,11 @@
 #include "log.h"
 #include "modscene.h"
 #include "notify.h"
+#include "shipmodel.h"
+#include "handoffstage.h"
+#include "handoffledger.h"
+#include "vehiclerecord.h"
+#include <set>
 #include "passenger.h"
 #include "runtimecells.h"
 #include "pilotquest.h"
@@ -107,6 +122,7 @@ namespace npcvehicles
 		// Follow (the user, 2026-10-17: "the same as my rover", to see both): the rover's follow numbers (vehicleflight
 		// kFollow*), on the player's left (the rover trails on the right), each pilot a little further out.
 		constexpr double kFollowBack = 12.0, kFollowSide = 4.0, kFollowSpread = 6.0, kFollowNear = 6.0, kFollowStop = 3.0;
+		constexpr double kComeRadius = 15.0;  // "come": anywhere this close to you counts, and they get out there
 		constexpr double kFollowRelaunch = 25.0;   // m: a parked NPC vehicle lifts off again when the player is this far
 		constexpr double kFollowLead = 1.5;        // s: the follow point leads a moving target by its velocity
 		constexpr double kFollowFar = 20.0;        // m: closer than this with the player still: it parks
@@ -146,7 +162,6 @@ namespace npcvehicles
 			ULONGLONG stillSince = 0;
 			double watchX = 0, watchY = 0, watchZ = 0;  // the aboard watchdog: where the vehicle stood when it last moved
 			ULONGLONG watchAt = 0, watchLog = 0;
-			ULONGLONG watchTickAt = 0;  // the last idle-aboard check (paused time is skipped)
 			bool directTried = false;
 			bool standing = false;           // the get-in only stood the NPC up: ask again shortly
 			bool pkgSampled = false;         // the 1 s package check of this boarding was logged
@@ -168,6 +183,14 @@ namespace npcvehicles
 			bool gang = false;                 // started by the gang (mirrors the player), not by the force key
 			double originX = 0, originY = 0;   // where the NPC stood when the job began (the leash is measured from here)
 			bool haveOrigin = false;
+			bool landing = false;              // due to let someone out but still in the air: bring it down first
+			bool ordered = false;              // your follower order runs this car (ground by default; ends if they leave your followers)
+			double stallX = 0, stallY = 0;
+			std::uint64_t stallAt = 0;         // coming, but the car has not moved since
+			bool getOut = false;               // told to get out: brake, then stand up
+			bool joinOnFoot = false;           // "come": you are on foot, so drive up, get out and walk with you
+			std::uint64_t comeAt = 0, comeLook = 0;  // inside the radius: braking since, last look (0 = still driving up)
+			double comeX = 0, comeY = 0, comeSeenX = 0, comeSeenY = 0;
 			bool passenger = false;            // boarding as a passenger (seat index `seat` >= 1): once aboard it moves to g_riders and the slot is freed
 			unsigned seat = 0;
 			bool cmd = false;                  // sent with the game's own follower command (Walk key): no instant-seat fallback
@@ -225,6 +248,8 @@ namespace npcvehicles
 			bool repeatTraffic = false;
 			trafficcycle::Dwell trafficDwell;
 			double taskX = 0, taskY = 0;       // transit: where to; parking: the clear spot
+			double parkFloor = std::numeric_limits<double>::quiet_NaN();  // parking: the search never sinks below this
+			ULONGLONG playAt = 0;              // the last Update: frozen time is taken out of this job's timers
 			std::uint32_t startPlace = 0;      // transit: the owner of the place it set out from (0: open ground)
 			double homeX = 0, homeY = 0;       // where the vehicle was taken from
 			bool haveHome = false;
@@ -253,8 +278,8 @@ namespace npcvehicles
 			bool sideEvents[3] = {};           // this frame: an ally wrecked, an ally driver killed, the leader killed
 			bool reinforced = false;
 		} g_jobs[kJobs];
-		// A new job takes a slot that is idle and not flying a driverless car.
-		bool SlotFree(const Job& j) { return j.phase == Phase::Idle && !vehicleflight::VehicleOwnedPilot(int(&j - g_jobs) + 1); }
+		// A new job takes an idle slot: the one that already flies its vehicle when traffic has it on the road (carpilot.h), else one no car holds.
+		bool SlotFree(const Job& j, std::uint32_t vehicle) { return j.phase == Phase::Idle && vehicleflight::PilotSlotFor(int(&j - g_jobs) + 1, vehicle); }
 		// Boarding steps (2026-10-17 15:21-15:22: the walk package was accepted, board -> 1, but 5 of 6 NPCs never moved):
 		// 1 walk (FUN_141951FB0); 2 no 2 m of progress after kWalkMs: direct board (FUN_141993710); 3 still out kDirectMs
 		// later: moved next to the vehicle and direct-boarded again.
@@ -310,10 +335,46 @@ namespace npcvehicles
 		int g_walkKey = 0, g_exitKey = 0, g_aggroKey = 0;
 		std::uint32_t g_ctrlTarget = 0;
 		bool g_walkDown = false, g_exitDown = false;
+		// Followers sent to a spot on foot (their quest fill and marker are saved by the game; the pairs by us).
+		struct Post { std::uint32_t npc = 0, spot = 0; };
+		Post g_posts[pilotquest::kPosts];
+		std::vector<std::uint32_t> g_spotTrash;  // markers still to delete
+		// Followers getting out to walk with you (2026-12-27, user: the exit service is buggy, the steal works): what the steal does,
+		// the job ended and the game's own get-up asked. The exit service's dismount and instant exit are not used.
+		// Followers lent aggression for an ordered attack; given back when their fight ends or you call them (saved with the game).
+		struct Attacker { std::uint32_t npc = 0; ULONGLONG at = 0; };
+		std::vector<Attacker> g_attackers;
+		struct StandTask { std::uint32_t npc = 0, vehicle = 0; int tries = 0; ULONGLONG at = 0; float x = 0, y = 0, z = 0; };
+		std::vector<StandTask> g_standing;
+		struct Switch { std::uint32_t npc = 0, vehicle = 0; ULONGLONG at = 0; };
+		std::vector<Switch> g_switches;
+		vehicleowners::Owners g_owners;  // whose vehicle is whose (saved)
+		bool PlayerStandsOnFoot();  // defined with the follower button
+		bool Tag(uptr actor, std::uint32_t keyword, bool on);
+		std::set<std::uint32_t> g_followOff;  // followers whose "follow the player" package stands aside (saved)
+		// The car is not moving and not in the air.
+		bool CarStands(std::uint32_t id, uptr car)
+		{
+			static thread_local world::Snapshot s;
+			if (!world::VehiclesAndHeld(s)) return false;
+			for (std::uint32_t i = 0; i < s.count && i < world::kMaxVehicles; ++i) if (s.v[i].formId == id) {
+				if (std::hypot(std::hypot(s.v[i].vel[0], s.v[i].vel[1]), s.v[i].vel[2]) > 0.75) return false;
+				const auto site = environment::BoardingSite(car);
+				return !site.supported || double(At<game::Vec3>(car, off::kRefPosition).z) - site.ground <= 4.0;
+			}
+			return false;
+		}
+		std::set<std::uint32_t> g_excluded;  // followers carrying the game's "does not ride with you" tag
+		std::set<std::uint32_t> g_crimeCharged;  // vehicles already checked for theft in this save
+		bool g_spareOut = false;
+		std::uint32_t g_spareBack = 0;
+		// The one-press follower test (2026-12-27, user: "aim at an NPC, all these run automatically in order").
 #ifndef FVO_RELEASE
         int g_pairMoveKey=0;
         bool g_pairMoveDown=false;
-        int g_fastSeatKey=0;
+        int g_followKey=0;                        // test key: make the NPC you look at a follower
+        bool g_followDown=false;
+        std::set<std::uint32_t> g_testFollowers;  // made followers by that key; kept with the save
         bool g_fastSeatDown=false;
         std::uint32_t g_testPairVehicle=0,g_testPairDriver=0;
         int g_farKey=0;   // far tier test key (notes/FAR_TIER_TEST_20261121.md)
@@ -901,6 +962,72 @@ namespace npcvehicles
 			return std::hypot(double(p.x) - q.x, double(p.y) - q.y);
 		}
 
+#ifndef FVO_RELEASE
+		// Test key (2026-12-26, the user: "look at an NPC and press it to make an NPC a follower"). The NPC under the
+		// crosshair (or the driver of the vehicle under it) is flagged the player's teammate and counted by Followers();
+		// pressed again on them, released. The list is kept with the save, as the game keeps the teammate flag there.
+		bool Focused();
+		int PeopleNear(uptr player, double x, double y, double range, uptr* out, int max, bool team = false);
+		bool SetTeammate(uptr actor, bool on)
+		{
+			constexpr std::uint32_t kSetPlayerTeammate = 0x01FD17C0;  // Actor.SetPlayerTeammate's body: bit 5 of actor+0x378
+			__try { EngineFn<void (*)(void*, void*, uptr, char)>(kSetPlayerTeammate)(nullptr, nullptr, actor, on ? 1 : 0); return true; }
+			__except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+		}
+
+		void TestFollowerKey(uptr player)
+		{
+			static unsigned load = 0;
+			std::vector<std::string> lines;
+			if (flightsave::Loaded("testfollow", load, lines)) {
+				g_testFollowers.clear();
+				for (const auto& line : lines) if (const auto id = std::uint32_t(std::strtoul(line.c_str(), nullptr, 16))) g_testFollowers.insert(id);
+			}
+			const bool down = g_followKey && Focused() && (GetAsyncKeyState(g_followKey) & 0x8000) != 0;
+			const bool pressed = down && !g_followDown && bindings::Allowed();
+			g_followDown = down;
+			if (!pressed) return;
+			if (!features::On(features::Id::Followers)) { notify::Show("Follower system is switched off"); return; }
+			std::uint32_t id = vehiclehits::CrosshairTarget();
+			uptr actor = id ? RefById(id) : 0;
+			if (actor && IsVehicle(actor)) { id = VehicleDriverId(id); actor = id ? RefById(id) : 0; }
+			if (!actor || actor == player || !IsActorRef(actor)) {
+				// The game's crosshair value is often empty for calm people (2026-12-26 test: "Talk" offered, value 0):
+				// take the nearest person in front of you instead.
+				const auto at = At<game::Vec3>(player, off::kRefPosition);
+				const double facing = At<game::Vec3>(player, off::kRefRotation).z;
+				uptr people[32];
+				const int n = PeopleNear(player, at.x, at.y, 6.0, people, 32, true);
+				double best = 1e9;
+				actor = 0; id = 0;
+				for (int i = 0; i < n; ++i) {
+					const auto q = At<game::Vec3>(people[i], off::kRefPosition);
+					const double dx = double(q.x) - at.x, dy = double(q.y) - at.y;
+					double turn = std::atan2(dx, dy) - facing;
+					while (turn > 3.14159265) turn -= 6.28318531;
+					while (turn < -3.14159265) turn += 6.28318531;
+					const double score = std::hypot(dx, dy) * (1.0 + 2.0 * std::fabs(turn));
+					if (std::fabs(turn) < 0.9 && score < best) { best = score; actor = people[i]; id = At<std::uint32_t>(actor, off::kFormId); }
+				}
+			}
+			if (!actor || actor == player || !IsActorRef(actor) || Dead(actor)) {
+				logger::Write("OBS system=testfollow event=no_target looked=%08X", id);
+				notify::Show("Look at a person, then press again");
+				return;
+			}
+			const bool release = g_testFollowers.count(id) != 0;
+			// 2026-12-27 (the user: "the NPC doesn't follow me"): the game's own recruit (SQ_Followers), not only the teammate flag.
+			pilotquest::Follower(release ? pilotquest::Command::Release : pilotquest::Command::Recruit, id);
+			const bool done = !release || SetTeammate(actor, false);  // (older test followers had only the flag)
+			if (release) g_testFollowers.erase(id); else g_testFollowers.insert(id);
+			std::string out;
+			for (const auto f : g_testFollowers) { char t[16]; std::snprintf(t, sizeof(t), "%08X\n", f); out += t; }
+			flightsave::Section("testfollow", out);
+			logger::Write("OBS system=testfollow event=%s npc=%08X flag=%d count=%zu", release ? "released" : "made", id, int(done), g_testFollowers.size());
+			notify::Show(release ? "No longer your follower" : "Now your follower");
+		}
+#endif
+
 		void ChooseKey()
 		{
 			if (g_keyChosen) return;
@@ -911,12 +1038,8 @@ namespace npcvehicles
 			g_walkKey = controlmap::ClaimFirst("npcveh", "board (debug)", { VK_OEM_1, VK_OEM_4 });  // ; first
 			g_exitKey = controlmap::Claim("npcveh", "exit (debug)", VK_INSERT) ? VK_INSERT : 0;
 #ifndef FVO_RELEASE
-            g_pairMoveKey=controlmap::Claim("npcveh","move seated test pair (debug)",VK_NUMPAD3)?VK_NUMPAD3:0;
-            g_fastSeatKey=controlmap::Claim("npcveh","spawn and time a seated test driver",VK_OEM_PERIOD)?VK_OEM_PERIOD:0;
-            logger::Write("Fast seat test: aim at an empty vehicle and press %s",
-                g_fastSeatKey?controlmap::KeyName(g_fastSeatKey).c_str():"no available key");
-            logger::Write("Pair move test: press %s after the debug-boarded NPC is seated and stopped",
-                g_pairMoveKey?controlmap::KeyName(g_pairMoveKey).c_str():"no available key");
+            g_followKey=controlmap::ClaimFirst("npcveh","make the NPC you look at a follower, or release them",{VK_OEM_7});  // ' (the user's rule: punctuation test keys, never numbers)
+            logger::Write("OBS system=testfollow event=key key=%s",g_followKey?controlmap::KeyName(g_followKey).c_str():"none");
             // Starfield's own bindings can hold Numpad 1 (2026-11-21 log: no available key), so later keys are tried in turn.
             g_farKey=controlmap::ClaimFirst("npcveh","far tier test: move the faced seated pair past the loaded wall (debug)",
                 {VK_NUMPAD1,VK_NUMPAD5,VK_NUMPAD6,VK_NUMPAD9,VK_NUMPAD7,VK_NUMPAD8});
@@ -1439,6 +1562,7 @@ namespace npcvehicles
         }
 
 		void CrimeAlarms(uptr victim, uptr vehicle, uptr player, bool assault, bool theft = true);
+		bool PlayerAboard(){const auto p=Ptr(addr::kPlayerCharacterPtr);return p&&VehicleOf(p);}
 		template<class... Args>void FollowerNotice(std::uint32_t id,const char*format,Args...args){
 			const auto player=Ptr(addr::kPlayerCharacterPtr),actor=RefById(id);
 			if(player&&actor&&IsFollower(player,actor))notify::Show(format,args...);
@@ -1646,7 +1770,7 @@ namespace npcvehicles
 			double best = 1e9;
 			for (auto& j : g_jobs) {
 				if (j.phase != Phase::Following || j.profile != Profile::Escort || j.order == int(CrewOrder::Marker) || j.order == int(CrewOrder::Recall) ||
-					j.order == int(CrewOrder::Guard) || !targetsession::CanFollow(j.vehicle,vehicleflight::OwnRoverId())) continue;
+					j.order == int(CrewOrder::Guard) || (!j.order && !targetsession::CanFollow(j.vehicle,vehicleflight::OwnRoverId()))) continue;
 				const uptr v = RefById(j.vehicle);
 				if (!v) continue;
 				const double d = Dist(v, player);
@@ -1809,7 +1933,6 @@ namespace npcvehicles
 				g_combatIni.zonePursuit = GetPrivateProfileIntW(L"combat", L"zonePursuit", 400, ini.c_str());
 				g_combatIni.stage = GetPrivateProfileIntW(L"combat", L"stage", 4, ini.c_str());
 				g_combatIni.ai = features::On(features::Id::CombatAi);  // [combat] ai
-				g_combatIni.sw.steering = GetPrivateProfileIntW(L"combat", L"steering", 1, ini.c_str()) != 0;
 				g_combatIni.sw.dogfight = GetPrivateProfileIntW(L"combat", L"dogfight", 1, ini.c_str()) != 0;
 				g_combatIni.sw.tactics = GetPrivateProfileIntW(L"combat", L"tactics", 1, ini.c_str()) != 0;
 				g_combatIni.sw.squads = GetPrivateProfileIntW(L"combat", L"squads", 1, ini.c_str()) != 0;
@@ -1828,8 +1951,8 @@ namespace npcvehicles
 				g_combatIni.stage, g_combatIni.zoneEscort, g_combatIni.zonePursuit, g_combatIni.boost ? "on" : "off", g_combatIni.breakOff * 100.0,
 				g_combatIni.holdMs);
 			const auto& w = g_combatIni.sw;
-			logger::Write("NPC vehicles: full combat AI %s: steering %d, dogfight %d, tactics %d, squads %d, morale %d, personality %d", g_combatIni.ai ? "ON" : "off (staged manoeuvres)",
-				w.steering, w.dogfight, w.tactics, w.squads, w.morale, w.personality);
+			logger::Write("NPC vehicles: full combat AI %s: dogfight %d, tactics %d, squads %d, morale %d, personality %d", g_combatIni.ai ? "ON" : "off (staged manoeuvres)",
+				w.dogfight, w.tactics, w.squads, w.morale, w.personality);
 		}
 
 		// One frame of the manoeuvre fight: sets the goal (a cruise carrot) and sends the nose / throttle / strafe commands. pursuer: the 250 m zone;
@@ -1921,16 +2044,16 @@ namespace npcvehicles
 			g.stop = plan.hold ? 3.0 : 0.0; g.hold = plan.hold; g.cruise = !plan.hold; g.cruiseSpeed = plan.speed;
 			vehicleflight::Command c;
 			c.set = 0;
+			// The planner moves it; this only says where the nose should point.
 			if (plan.aim && mayAim) {
 				const double t = vehiclehits::ShotTime(j.vehicle,Dist3(vehicle,aimRef));
 				const double ax = fp.x + j.manFvx * t, ay = fp.y + j.manFvy * t, az = fp.z + (foeInVeh ? 1.0 : kAimHeight);
-				c.set |= vehicleflight::Command::kYaw | vehicleflight::Command::kPitch;
+				c.set |= vehicleflight::PilotCombatAim(j.pilot, ax, ay, az, true, true) ? vehicleflight::Command::kPitch : vehicleflight::Command::kYaw | vehicleflight::Command::kPitch;
 				c.yawRate = std::clamp(2.5 * WrapAngle(std::atan2(ax - vp.x, ay - vp.y) - vr.z), -1.6, 1.6);
 				c.pitch = std::clamp(std::atan2(az - vp.z, std::max(5.0, std::hypot(ax - vp.x, ay - vp.y))), -0.6, 0.6);
-				if (!std::isnan(plan.throttle)) { c.set |= vehicleflight::Command::kThrottle | vehicleflight::Command::kGear; c.throttle = plan.throttle; c.gear = 2; }
-				if (!std::isnan(plan.strafe)) { c.set |= vehicleflight::Command::kStrafe; c.strafe = plan.strafe; }
 			}
-			if (!std::isnan(plan.vertical)) { c.set |= vehicleflight::Command::kVertical; c.vertical = plan.vertical; }
+			else vehicleflight::PilotCombatAim(j.pilot, g.x, g.y, g.z, false, true);
+			if (!std::isnan(plan.vertical)) g.z = vp.z + 1.5 * plan.vertical;  // a height change in the turn: part of the goal
 			c.holdMs=100; vehicleflight::PilotCommand(j.pilot,c);
 			return true;
 		}
@@ -2457,7 +2580,7 @@ namespace npcvehicles
 			if (out.changed) {
 				logger::Write("NPC vehicles: [%d] %s; enemy %08X %.0f m, health %.0f%% vs %.0f%%, morale %.2f (%s), %s", j.pilot, out.log, foeId,
 					std::hypot(double(fp.x) - vp.x, double(fp.y) - vp.y), s.me.unit.health * 100.0, s.foe.unit.health * 100.0, j.ai.morale.value, brain::Name(j.ai.mood),
-					out.useCommands ? (out.avoiding ? "steering (avoidance)" : "steering") : out.terrainBlocked ? "planner (terrain ahead)" : out.hold ? "planner (firing hold)" : "planner (steering disabled)");
+					out.avoiding ? "avoiding" : out.terrainBlocked ? "terrain ahead" : out.hold ? "firing hold" : "moving");
 			}
 			if (out.moodChanged) logger::Write("NPC vehicles: [%d] morale %.2f: %s", j.pilot, j.ai.morale.value, brain::Name(j.ai.mood));
 			// The goal: the carrot (cruise; a held spot arrives); the planner keeps it safe.
@@ -2471,34 +2594,22 @@ namespace npcvehicles
 			vehicleflight::Command c;
 			c.set = 0;
 			// CB-2 (combat on the plan): tactics unchanged; the carrot above is the goal, the aim is Route's facing. While a combat line
-			// drives this pilot only the aim pitch goes as a stick; a stun, or a refused line, keeps today's stick path.
+			// drives this pilot only the aim pitch is commanded. With no line the planner drives to the goal; nothing here moves the car.
 			const bool aimNow = out.aim && mayAim;
 			const bool onPlan = vehicleflight::PilotCombatAim(j.pilot, out.aimPoint.x, out.aimPoint.y, out.aimPoint.z, aimNow, now >= j.stunUntil);
 			if (onPlan != j.aiPlan) {
 				j.aiPlan = onPlan;
-				logger::Write("OBS system=plan.combat vehicle=%08X pilot=%d event=%s aim=%d reason=%s", j.vehicle, j.pilot, onPlan ? "sticks_dropped" : "sticks_back", int(aimNow),
+				logger::Write("OBS system=plan.combat vehicle=%08X pilot=%d event=%s aim=%d reason=%s", j.vehicle, j.pilot, onPlan ? "combat_line" : "planner_goal", int(aimNow),
 					onPlan ? "combat_line_drives_the_plan_moves_it" : now < j.stunUntil ? "stunned" : "no_combat_line_this_frame");
 			}
 			if (onPlan) {
-				if (aimNow && !std::isnan(out.cmd.pitch)) { c.set = vehicleflight::Command::kPitch; c.pitch = out.cmd.pitch; }
-				else if (aimNow) { c.set = vehicleflight::Command::kPitch; c.pitch = std::clamp(std::atan2(out.aimPoint.z-vp.z,std::max(1.0,std::hypot(out.aimPoint.x-vp.x,out.aimPoint.y-vp.y))),-0.6,0.6); }
+				if (aimNow) { c.set = vehicleflight::Command::kPitch; c.pitch = std::clamp(std::atan2(out.aimPoint.z-vp.z,std::max(1.0,std::hypot(out.aimPoint.x-vp.x,out.aimPoint.y-vp.y))),-0.6,0.6); }
 			}
 			else if (now < j.stunUntil) {
 				// Rammed: out of control, drifting along the hit and spinning.
 				const double h = vr.z;
 				c.set = vehicleflight::Command::kYaw | vehicleflight::Command::kThrottle | vehicleflight::Command::kStrafe;
 				c.yawRate = j.stunSpin; c.throttle = j.stunX * std::sin(h) + j.stunY * std::cos(h); c.strafe = j.stunX * std::cos(h) - j.stunY * std::sin(h);
-			}
-			else if (out.useCommands) {
-				c.set = vehicleflight::Command::kYaw | vehicleflight::Command::kThrottle | vehicleflight::Command::kStrafe | vehicleflight::Command::kVertical |
-					vehicleflight::Command::kGear | vehicleflight::Command::kBrake;
-				c.yawRate = out.cmd.yawRate; c.throttle = out.cmd.throttle; c.strafe = out.cmd.strafe; c.vertical = out.cmd.vertical; c.gear = out.cmd.gear; c.brake = out.cmd.brake;
-				if (out.aim && mayAim && !std::isnan(out.cmd.pitch)) { c.set |= vehicleflight::Command::kPitch; c.pitch = out.cmd.pitch; }
-				if (!mayAim && out.aim) {
-					// Weapons "never": no nose on the target; fly along the desired velocity instead.
-					const double want = std::atan2(out.carrot.x - vp.x, out.carrot.y - vp.y);
-					c.yawRate = std::clamp(2.5 * WrapAngle(want - vr.z), -s.me.turnRate, s.me.turnRate);
-				}
 			}
 			else if (out.hold && out.aim && mayAim && std::hypot(out.carrot.x-vp.x,out.carrot.y-vp.y)<10.0) {
 				// At the firing position, let navigation hold still while the hull aims.
@@ -2585,6 +2696,7 @@ namespace npcvehicles
 		{
 			j.repeatTraffic = false;
 			j.trafficDwell = {};
+			j.parkFloor = std::numeric_limits<double>::quiet_NaN();
 			if(!ParkSpot(j.vehicle,player,x,y,j.taskX,j.taskY)) {
                 // Keep the parking search active; an unchecked original point is never treated as safe.
                 j.taskX=x;j.taskY=y;
@@ -2791,7 +2903,7 @@ namespace npcvehicles
 				if (vehicleflight::AtDestination(vehicle,g.x,g.y,g.z,g.stop) && environment::BoardingSite(vehicle).verdict==environment::Verdict::Safe) {
 					j.task = 7;
 					j.taskAt = now;
-					vehicleflight::PilotStop(j.pilot, "supply run: unloading");
+					vehicleflight::PilotStop(j.pilot, "supply run: cargo drop");  // not "unloading": "load" stops at once, even in the air
 					logger::Write("NPC vehicles: [%d] supply run: arrived; waiting %.0f s", j.pilot, kSupplyWaitMs / 1000.0);
 					return;
 				}
@@ -2839,7 +2951,9 @@ namespace npcvehicles
                     // 2026-10-28 (04:08 run, the user: "if arrived why not slowly descend?"): a route trip arrives ~330 m over its
                     // place, too high for the spot checks to see the ground, and this held it there for good. Until a spot is
                     // confirmed it now sinks slowly over the place (the terrain clearance still floors the goal).
-                    g.x=j.taskX;g.y=j.taskY;g.z=vp.z-20.0;g.stop=1.5;g.hold=true;g.nav.speedLimit=8.0f;
+                    // 2026-12-25: "20 m below the car", asked anew each frame, took a car under the city. The floor is fixed once.
+                    if(!std::isfinite(j.parkFloor))j.parkFloor=holdrules::ParkFloor(vp.z,j.parkFloor);
+                    g.x=j.taskX;g.y=j.taskY;g.z=holdrules::ParkSink(vp.z,j.parkFloor);g.stop=1.5;g.hold=true;g.nav.speedLimit=8.0f;
                     vehicleflight::PilotFly(j.pilot,vehicle,g);return;
                 }
                 j.taskX=parkX;j.taskY=parkY;
@@ -2900,6 +3014,7 @@ namespace npcvehicles
 #endif
 				if (trafficcycle::Destination(r)) {
 					BeginPark(j, player, tg.x, tg.y, j.trip.name ? j.trip.name : "scripted trip: at its destination");
+					j.parkFloor = tg.z;
 					j.repeatTraffic = trafficcycle::Repeat(r) && g_trafficCycle; return;
 				}
 				if (r != 0) {
@@ -3512,6 +3627,15 @@ namespace npcvehicles
 
 		void Update(Job& j, uptr player)
 		{
+			{   // 2026-12-25: F8 (photo mode) kept the clocks running: trips "stuck 90 s" and "task took too long" for frozen cars.
+				const ULONGLONG t = GetTickCount64();
+				if (j.playAt && (!playclock::Running() || t - j.playAt > 1000)) {
+					const ULONGLONG gap = t - j.playAt;
+					for (ULONGLONG* c : { &j.since, &j.taskAt, &j.watchAt, &j.stillSince, &j.no3DSince, &j.exitWaitSince, &j.armedAt, &j.arrStill, &j.directAt })
+						holdrules::Skip(*c, gap, t);
+				}
+				j.playAt = t;
+			}
 			if (j.scheduledTraffic) return; // timetable owns boarding, movement, unload and recovery
 			const ULONGLONG now = GetTickCount64();
 			if (ExitTaskFor(j.npc)) return;  // an exit request owns this NPC until it finishes
@@ -3520,7 +3644,7 @@ namespace npcvehicles
 			// cutoff was derived from a visibility heuristic, not measured physics coverage.
 			if (!npc || !vehicle) {
 				logger::Write("NPC vehicles: [%d] %s lost", j.pilot, !npc ? "NPC" : "vehicle");
-				vehicleflight::PilotStop(j.pilot, !npc ? "driver lost" : "vehicle lost");  // a driver lost leaves the vehicle to descend first
+				if (vehicle) vehicleflight::PilotDriverLost(j.pilot, j.vehicle); else vehicleflight::PilotStop(j.pilot, "vehicle lost");
 				Set(j, Phase::Idle);
 				return;
 			}
@@ -3563,8 +3687,6 @@ namespace npcvehicles
 				// 2026-10-29 14:38 run (the user: vehicles on the route "just fall"): Start/Swap runs on the local map, which pauses the
 				// game; nothing moved, the wall clock ran on, and 90 s later nine trips were "stuck" at once and dropped. A gap of more than
 				// a second between these checks (map, menus, a load) is paused time: the watch moves forward by it.
-				if (j.watchAt && j.watchTickAt && now - j.watchTickAt > 1000) j.watchAt += now - j.watchTickAt;
-				j.watchTickAt = now;
 				// A traffic pilot held still far from you (vehicleflight::PilotHeldFar, the 2026-10-29 performance pass) is waiting, not stuck.
 				if (!j.watchAt || vehicleflight::PilotHeldFar(j.pilot) || std::hypot(std::hypot(vp.x - j.watchX, vp.y - j.watchY), vp.z - j.watchZ) > 2.0) {
 					j.watchX = vp.x; j.watchY = vp.y; j.watchZ = vp.z; j.watchAt = now;
@@ -3658,7 +3780,7 @@ namespace npcvehicles
                     }
                     else logger::Write("NPC vehicles: [%d] NPC %08X on its way without calm (%.1f -> %.1f m, in combat %d)", j.pilot, j.npc, j.startDist, d, InCombat(npc) ? 1 : 0);
                 }
-                if(const auto entry=environment::EntrySite(vehicle);!j.armed && !aboard && entry.verdict!=environment::Verdict::Safe) {
+                if(const auto entry=environment::EntrySite(vehicle);!j.armed && !aboard && entry.verdict!=environment::Verdict::Safe && !(j.ordered && CarStands(j.vehicle, vehicle))) {
                     if(now-j.since>kBoardTimeoutMs){pilotquest::Release(j.pilot-1);Set(j,Phase::Idle);logger::Write("Boarding refused: vehicle %08X not at rest (%s)",j.vehicle,entry.reason);}
                     return;
                 }
@@ -3688,7 +3810,7 @@ namespace npcvehicles
 				}
 				if (j.cmd && !aboard && j.cmdTries == 0 && j.arrStill && now - j.arrStill >= 8000 && now - j.since > 15000 && Dist(npc, vehicle) >= kSnapRange) {
 					logger::Write("NPC vehicles: [%d] NPC %08X stopped %.1f m from the vehicle: no path to it from here; giving up", j.pilot, j.npc, Dist(npc, vehicle));
-					FollowerNotice(j.npc,"The NPC can't reach that vehicle from here");
+					FollowerNotice(j.npc,"They can't reach that vehicle");
 					pilotquest::Release(j.pilot - 1);
 					Set(j, Phase::Idle);
 					break;
@@ -3848,7 +3970,7 @@ namespace npcvehicles
 					// Wrecked (vehiclehits: 0 health): the weapon is dead (SubmitFire), the autopilot banned; the driver gets out and fights on foot.
 					if (j.firing) { SubmitFire(j.pilot - 1, j.vehicle, false); j.firing = false; }
 					vehicleflight::PilotStop(j.pilot, "wrecked");
-					FollowerNotice(j.npc, "Your follower's vehicle is wrecked | they get out");
+					FollowerNotice(j.npc, "Follower's vehicle wrecked. They're getting out");
 					logger::Write("NPC vehicles: [%d] vehicle %08X wrecked; NPC %08X gets out", j.pilot, j.vehicle, j.npc);
 					vcontract::ExitRequest eject;
 					eject.mode = vcontract::ExitMode::Eject; eject.waitLanded = true; eject.timeoutMs = 12000;  // ride the wreck down, out at rest
@@ -3941,7 +4063,7 @@ namespace npcvehicles
 					else OrbitGoal(j, aimRef, vehicle, pg);
 				}
 				// Orders and context for escorts: rescue wins over everything, a fight over the rest; then a crew marker order, then scouting.
-				const bool escortJob = j.profile == Profile::Escort && have && escortNav && targetsession::CanFollow(j.vehicle,vehicleflight::OwnRoverId());
+				const bool escortJob = j.profile == Profile::Escort && have && escortNav && (j.order || targetsession::CanFollow(j.vehicle,vehicleflight::OwnRoverId()));
 				const bool rescuer = escortJob && mode==overrides::Mode::None && j.order!=int(CrewOrder::Marker) && g_ec.mode == EscMode::Rescue && g_ec.rescuer == j.pilot;
 				const bool scouting = escortJob && !defending && !rescuer && g_ec.mode == EscMode::Scout && g_ec.scout == j.pilot && j.order != int(CrewOrder::Marker) &&
 					mode == overrides::Mode::None;
@@ -3959,12 +4081,22 @@ namespace npcvehicles
 					pg.x = pp.x; pg.y = pp.y; pg.z = std::numeric_limits<double>::quiet_NaN(); pg.stop = kRecallBoard * 0.6; pg.hold = false;
 					toMarker = true;  // N: straight to the player, whatever the fight
 				}
+				else if (j.joinOnFoot || j.getOut) {
+					// Come: drive to anywhere inside the radius (a little under it, so the get-out check is met), not onto you.
+					pg.x = pp.x; pg.y = pp.y; pg.z = std::numeric_limits<double>::quiet_NaN(); pg.stop = kComeRadius - 1.0; pg.hold = false;
+					if (j.comeAt || j.landing) { pg.x = j.comeX; pg.y = j.comeY; pg.stop = 1.5; pg.hold = true; }  // inside: stand, which brings a car in the air down (drivedesk.h)
+					toMarker = true;
+				}
 				else if (mode == overrides::Mode::Guard) {
-					pg.x=j.orderX; pg.y=j.orderY; pg.z=j.orderZ; pg.stop=1.5; pg.hold=true;
+					pg.x=j.orderX; pg.y=j.orderY; pg.z=j.orderZ; pg.stop=1.5; { const auto at = At<game::Vec3>(vehicle, off::kRefPosition); pg.hold = std::hypot(at.x - j.orderX, at.y - j.orderY) <= 4.0; }  // 2026-12-27: "hold" means stand now
 					toMarker=true; // the guard point beats a fight; the escort defends from it
 				}
+				else if (escortJob && !defending && j.ordered && j.order == int(CrewOrder::Follow) && PlayerStandsOnFoot()) {
+					pg.x = pp.x; pg.y = pp.y; pg.z = std::numeric_limits<double>::quiet_NaN(); pg.stop = 5.0; pg.hold = false;
+					toMarker = true;
+				}
 				else if (escortJob && !defending && j.order == int(CrewOrder::Hold)) {
-					pg.x=j.orderX; pg.y=j.orderY; pg.z=j.orderZ; pg.stop=1.5; pg.hold=true;
+					pg.x=j.orderX; pg.y=j.orderY; pg.z=j.orderZ; pg.stop=1.5; { const auto at = At<game::Vec3>(vehicle, off::kRefPosition); pg.hold = std::hypot(at.x - j.orderX, at.y - j.orderY) <= 4.0; }  // 2026-12-27: "hold" means stand now
 					toMarker=true; // explicit hold takes priority over the ordinary escort formation
 				}
 				else if (escortJob && !defending && j.order == int(CrewOrder::Marker)) {
@@ -4047,9 +4179,9 @@ namespace npcvehicles
 					}
 				}
 				else if (mode == overrides::Mode::Recall && toPlayer < kRecallBoard) {
-					vehicleflight::PilotStop(j.pilot, "recall: beside the player");
+					vehicleflight::PilotStop(j.pilot, "called: beside the player");  // not "recall": that word stops at once, even in the air
 					j.parked = true;
-					FollowerNotice(j.npc, "Your vehicle is here | your follower gets out");
+					FollowerNotice(j.npc, "Your vehicle is here");
 					logger::Write("NPC vehicles: [%d] recall: %.0f m from you; NPC %08X gets out for you", j.pilot, toPlayer, j.npc);
 					Set(j, Phase::Settling);
 				}
@@ -4076,7 +4208,7 @@ namespace npcvehicles
 						j.rescueParked = true;
 						j.parked = true;
 						vehicleflight::PilotStop(j.pilot, "rescue: landed beside you");
-						FollowerNotice(j.npc,"Your follower is here - get in");
+						FollowerNotice(j.npc,"Your follower is here. Get in");
 						logger::Write("NPC vehicles: [%d] rescue: landed %.0f m from you", j.pilot, toPlayer);
 					}
 				}
@@ -4232,7 +4364,7 @@ namespace npcvehicles
 		std::atomic<uptr> g_swapVehicle{ 0 }, g_swapKeyword{ 0 }, g_swapped{ 0 };
 		std::atomic<uptr> g_boardVehicle{ 0 }, g_boardKeyword{ 0 };
 		std::atomic<ULONGLONG> g_boardUntil{ 0 };
-		std::uint32_t g_passengerRequest = 0;
+		std::atomic<std::uint32_t> g_passengerRequest{0};
 		boardinggate::PassengerAttempt g_passengerAttempt;
 		// 2026-10-28 (04:36 run: hold E pulled the driver out, then the player glitched in the seat): seating the player as the
 		// driver after a pull-out asked the seat picker too, and the swap, still seeing the driver who had just left, gave the
@@ -4557,6 +4689,7 @@ namespace npcvehicles
 			// KO-1 (2026-11-08, kick-out port): the player takes this vehicle now: recorded at once, so traffic lets go of the pair (no re-seat, bring or move
 			// of its driver) and a birth-held chassis is released to the player (2026-11-07 21:12: FF100075 re-seated 2 s after the pull-out, FF10006C frozen).
 			trafficpool::NotePlayerTook(At<std::uint32_t>(vehicle, off::kFormId), !std::strcmp(why, "hijack") ? "hijack" : !std::strcmp(why, "hand-over") ? "hand_over" : "pulled_out");
+			handoffstage::CarTaken(At<std::uint32_t>(vehicle, off::kFormId));
 			for (auto& j : g_jobs) {
 				if (j.phase != Phase::Idle && j.npc == oid) {
 					vehicleflight::PilotStop(j.pilot, why);
@@ -4723,8 +4856,8 @@ namespace npcvehicles
 			if (vehicle) logger::Write("Boarding gate: player entry into %08X: reserved %d, driven by another %d, wrecked %d -> %s", id, id && OursVehicle(id),
 				DrivenByOther(target, player), id && vehiclehits::Wrecked(id), refusal == boardinggate::Refusal::None ? "native get-in" : "refused");
 			boardinggate::Begin(refusal, [&] { g_playerEntryOriginal(actor, target); }, [&](auto why) {
-				notify::Show("%s", why == boardinggate::Refusal::Wrecked ? "That vehicle is wrecked" :
-					why == boardinggate::Refusal::Occupied ? "Tap to ride; hold to take the wheel" : "That vehicle is taken");
+				if (why != boardinggate::Refusal::Occupied) notify::Show("%s", why == boardinggate::Refusal::Wrecked ? "That vehicle is wrecked" :
+					"Someone else has that vehicle");
 				logger::Write("Boarding gate: player entry into %08X refused BEFORE animation (%s); player state untouched", id,
 					why == boardinggate::Refusal::Wrecked ? "wrecked" : why == boardinggate::Refusal::Occupied ? "occupied" : "NPC reservation");
 			});
@@ -4901,6 +5034,7 @@ namespace npcvehicles
 			slot->vehicle = At<std::uint32_t>(vehicle, off::kFormId);
 			slot->gang = false;
 			{ const auto op = At<game::Vec3>(npc, off::kRefPosition); slot->originX = op.x; slot->originY = op.y; slot->haveOrigin = true; }
+			slot->coldStart = false;  // the slot may still carry it from a car that was seated instantly: this one walks (2026-12-26 test: teleported)
 			slot->passenger = seat > 0;
 			slot->seat = seat;
 			slot->profile = Profile::Escort;
@@ -4919,7 +5053,7 @@ namespace npcvehicles
 		{
 			Job* slot = nullptr;
 			for (auto& j : g_jobs) {
-				if (SlotFree(j)) {
+				if (SlotFree(j, 0)) {
 					slot = &j;
 					break;
 				}
@@ -5011,6 +5145,114 @@ namespace npcvehicles
         std::uint64_t g_fastSeatMoveLease=0;
         constexpr std::uint64_t kFastSeatLimitMs=20000, kFastSeatRetryMs=250;
 
+#ifndef FVO_RELEASE
+        // Facts for the drawn drivers (notes/VIRTUAL_DRIVER_DESIGN_20261226.md), five times a second: every traffic car the core
+        // has seen a driver on, the real driver seated in it now, and a dead one. Reads only.
+        // A wrecked car shows a person getting out. One with only a drawn driver gets a real one made in the seat, who then
+        // leaves as any wreck's driver does; after that the car is never drawn again.
+        struct WreckDriver { unsigned driver=0; ULONGLONG since=0,snapped=0; bool done=false; };
+        std::map<unsigned,WreckDriver> g_wreckDrivers;
+        std::set<unsigned> g_copyKeyCars;  // cars the test key put a copy on: watched like traffic
+
+        void WreckTick(unsigned id,uptr car,shipmodel::DriverCar& f,ULONGLONG now)
+        {
+            auto& w=g_wreckDrivers[id];
+            if(!w.since)w.since=now;
+            if(w.done){f.dead=w.driver?w.driver:1;return;}
+            const auto finish=[&](const char* how){
+                w.done=true;
+                logger::Write("OBS system=drivercopy event=wreck vehicle=%08X driver=%08X result=%s after_ms=%llu",id,w.driver,how,now-w.since);
+            };
+            if(!w.driver){
+                if(f.seated||f.outside){w.driver=f.seated?f.seated:f.outside;finish("real_driver_already");return;}
+                const auto receipt=trafficpool::FastSeatBirth(id,(1ull<<40)|id,trafficpair::SeatPose{0,0,.3f},w.since,true);
+                if(receipt){
+                    w.driver=unsigned(*receipt);
+                    logger::Write("OBS system=drivercopy event=wreck_birth vehicle=%08X driver=%08X",id,w.driver);
+                    if(!w.driver)finish("birth_refused");
+                }else if(now-w.since>8000)finish("birth_timeout");
+                return;
+            }
+            const uptr actor=RefById(w.driver);
+            if(actor&&Has3D(actor)&&InVehicle(actor)==car&&SitState(actor)==trafficpair::kSitting){
+                vcontract::ExitRequest eject;
+                eject.mode=vcontract::ExitMode::Eject;eject.waitLanded=true;eject.timeoutMs=12000;
+                finish(StartExit(actor,eject)?"seated_and_getting_out":"exit_refused");
+                return;
+            }
+            if(actor&&Has3D(actor)&&ProcessLevel(actor)==0&&now-w.snapped>=500&&!lifecycle::Pending(w.driver,"wreck-seat")){
+                w.snapped=now;
+                const unsigned driverId=w.driver;
+                lifecycle::Post("wreck-seat:"+std::to_string(id),driverId,[=]()->lifecycle::Work{
+                    const auto a=lifecycle::Keep(actor,driverId),v=lifecycle::Keep(car,id);
+                    if(!a||!v)return {};
+                    return [=]()->std::uint64_t{
+                        if(!lifecycle::InService())return 0;
+                        return SeatNewborn(reinterpret_cast<uptr>(a.get()),reinterpret_cast<uptr>(v.get()))>0;
+                    };
+                });
+            }
+            if(now-w.since>8000)finish("seat_timeout");
+        }
+
+        void EngineTraffic(const std::vector<shipmodel::DriverCar>& cars,ULONGLONG now);
+        void DrawnDrivers(uptr player)
+        {
+            static ULONGLONG at=0;
+            const auto now=GetTickCount64();
+            if(now-at<200)return;
+            at=now;
+            static std::uint32_t vehicles[512],drivers[512];
+            std::unordered_map<std::uint32_t,shipmodel::DriverCar> cars;
+            auto take=[&](int count){
+                for(int i=0;i<count;++i){
+                    if(!vehicles[i]||!trafficpool::TrafficVehicle(vehicles[i]))continue;
+                    const uptr car=RefById(vehicles[i]);
+                    if(!car||InVehicle(player)==car)continue;  // you took it: no copy beside you
+                    auto& f=cars[vehicles[i]];
+                    if(!f.vehicle){f.vehicle=vehicles[i];f.seatKeyword=DriverSeatKeyword(car);}
+                    const uptr driver=RefById(drivers[i]);
+                    if(!driver)continue;
+                    if(Dead(driver)){f.dead=drivers[i];continue;}
+                    if(Has3D(driver)&&InVehicle(driver)==car&&SitState(driver)==trafficpair::kSitting&&SeatDist(driver,car)<=4.0)f.seated=drivers[i];
+                    else if(Has3D(driver)&&SeatDist(driver,car)<=30.0)f.outside=drivers[i];
+                }
+            };
+            take(trafficpool::MadeDrivers(vehicles,drivers,512));
+            take(trafficpool::LinkedTrafficDrivers(vehicles,drivers,512));
+            // Every car traffic drives has somebody in its seat: until its driver is made, the stand-in (handoffledger::StandInShows).
+            // Listed only with a made driver, 32 of 35 cars drove with an empty seat (2026-12-26 20:44 run).
+            for(int i=0,n=vehicleflight::TrafficCars(vehicles,512);i<n;++i){
+                if(cars.count(vehicles[i])||!trafficpool::TrafficVehicle(vehicles[i]))continue;
+                const uptr car=RefById(vehicles[i]);
+                if(!car||!Has3D(car)||InVehicle(player)==car)continue;
+                auto& f=cars[vehicles[i]];f.vehicle=vehicles[i];f.seatKeyword=DriverSeatKeyword(car);
+            }
+            // the test cars seated with '.': same rule, so both keys work on a parked car
+            for(const auto& [vehicle,driver]:g_fastSeatDrivers){
+                const uptr car=RefById(vehicle),actor=RefById(driver);
+                if(!car||!actor||InVehicle(player)==car)continue;
+                auto& f=cars[vehicle];
+                if(!f.vehicle){f.vehicle=vehicle;f.seatKeyword=DriverSeatKeyword(car);}
+                if(Dead(actor))f.dead=driver;
+                else if(Has3D(actor)&&InVehicle(actor)==car&&SitState(actor)==trafficpair::kSitting)f.seated=driver;
+            }
+            for(const auto vehicle:g_copyKeyCars){
+                const uptr car=RefById(vehicle);
+                if(!car||InVehicle(player)==car)continue;
+                auto& f=cars[vehicle];
+                if(!f.vehicle){f.vehicle=vehicle;f.seatKeyword=DriverSeatKeyword(car);}
+            }
+            for(auto& [id,f]:cars)
+                if(vehiclehits::Wrecked(id))if(const uptr car=RefById(id))WreckTick(id,car,f,now);
+            std::vector<shipmodel::DriverCar> list;
+            list.reserve(cars.size());
+            for(const auto& [id,f]:cars)list.push_back(f);
+            EngineTraffic(list,now);
+            shipmodel::DriverCars(std::move(list));
+        }
+#endif
+
         void FastSeatStart(uptr player)
         {
             const auto vehicle=FacingVehicle(player);
@@ -5024,7 +5266,7 @@ namespace npcvehicles
                  trafficpool::PlayerOwnsHandoff(id))?"vehicle_occupied_or_claimed":nullptr;
             if(why){
                 logger::Write("OBS system=seat.fast event=refused vehicle=%08X reason=%s",id,why);
-                notify::Show("Fast seat test needs a nearby empty vehicle");
+                notify::Show("Swap test needs a nearby empty car");
                 return;
             }
             if(g_fastSeatMoveLease)CancelFactoryLease(g_fastSeatMoveVehicle,g_fastSeatMoveDriver,g_fastSeatMoveLease);
@@ -5092,22 +5334,7 @@ namespace npcvehicles
                     g_testPairVehicle=t.vehicle;g_testPairDriver=t.driver;
                     logger::Write("OBS system=seat.fast event=first_seated trial=%llu vehicle=%08X driver=%08X elapsed_ms=%llu frames=%u frames_after_receipt=%u snaps=%u",
                         t.serial,t.vehicle,t.driver,now-t.requested,t.frame,t.frame-t.receiptFrame,t.attempts);
-                    notify::Show("Driver seated in %llu ms. Look away for the spot test",now-t.requested);
-                }
-                if(!t.lease&&!Busy(t.vehicle)&&!InVehicle(player)&&now-t.lastPilotAsk>=kFastSeatRetryMs){
-                    t.lastPilotAsk=now;
-                    t.lease=StartFactoryStockLease(a,v);
-                    if(t.lease)logger::Write("OBS system=seat.fast event=spot_requested trial=%llu vehicle=%08X elapsed_ms=%llu lease=%llu",
-                        t.serial,t.vehicle,now-t.requested,t.lease);
-                }
-                if(t.lease){
-                    const auto pilot=PilotFor(t.vehicle);
-                    if(vehicleflight::HandoffPhysics(t.vehicle).live)FactoryLeaseReleased(t.vehicle);
-                    if(!t.firstSpot&&pilot>0&&vehicleflight::FactoryMotionProved(pilot,t.vehicle,t.lease)){
-                        t.firstSpot=now;
-                        logger::Write("OBS system=seat.fast event=spot_proved trial=%llu vehicle=%08X elapsed_ms=%llu",
-                            t.serial,t.vehicle,now-t.requested);
-                    }
+                    notify::Show("Driver seated in %llu ms",now-t.requested);
                 }
             }else {
                 t.seatedSince=0;
@@ -5119,17 +5346,11 @@ namespace npcvehicles
                 }
             }
             const bool held=trafficpair::ProveHeld(t.seatedSince,now);
-            if((!held||!t.firstSpot)&&now-(t.firstSeat?t.firstSeat:t.requested)<kFastSeatLimitMs)return;
+            if(!held&&now-(t.firstSeat?t.firstSeat:t.requested)<kFastSeatLimitMs)return;
             const auto elapsed=[&](std::uint64_t stage){return stage?static_cast<long long>(stage-t.requested):-1ll;};
             logger::Write("OBS system=seat.fast event=complete trial=%llu vehicle=%08X driver=%08X held=%d first_3d_ms=%lld first_process_ms=%lld first_link_ms=%lld first_seated_ms=%lld spot_proved_ms=%lld total_ms=%llu",
                 t.serial,t.vehicle,t.driver,int(held),elapsed(t.first3D),elapsed(t.firstProcess),elapsed(t.firstLink),elapsed(t.firstSeat),elapsed(t.firstSpot),now-t.requested);
-            if(held&&t.firstSpot){
-                g_fastSeatMoveVehicle=t.vehicle;g_fastSeatMoveDriver=t.driver;g_fastSeatMoveLease=t.lease;
-                notify::Show("Spot test passed. Numpad 3 moves the seated pair");
-            }else {
-                if(t.lease)CancelFactoryLease(t.vehicle,t.driver,t.lease);
-                notify::Show("Fast seat test timed out. See seat.fast in the log");
-            }
+            if(!held)notify::Show("Could not seat a driver. See seat.fast in the log");
             game::Vec3 da{},dv{};
             if(held&&t.base&&ScenePos(a,da)&&ScenePos(v,dv)){
                 auto& evidence=g_fastSeatEvidence[t.base];
@@ -5528,6 +5749,102 @@ namespace npcvehicles
                 observed.arrival.x, observed.arrival.y, observed.arrival.z, chassis.pos[0], chassis.pos[1], chassis.pos[2], travel,
                 (unsigned long long)(now - observed.startedAt), (unsigned long long)steps, autopilot.live ? 1 : 0, seated ? 1 : 0, readable ? 1 : 0);
             observed = {};
+        }
+
+        // The one handoff engine: it alone chooses near or far (Decide) and when each system changes side.
+        handoffledger::Engine& g_engine=handoffstage::TheEngine();
+        // What is really there against what the record says, before a car is shown as real and again after.
+        const char* Unsound(std::uint32_t id)
+        {
+            const uptr car=RefById(id);const std::uint32_t driverId=VehicleDriverId(id);const uptr driver=driverId?RefById(driverId):0;
+            if(!car||!driver)return "driver_not_seated";
+            handoffledger::Truth t;
+            const uptr base=At<uptr>(car,0x98);t.baseNow=base?At<std::uint32_t>(base,off::kFormId):0;t.driverNow=driverId;
+            {std::lock_guard record(vehiclerecord::Lock());if(const auto* known=vehiclerecord::Records().Find(id)){t.baseRecord=known->base;if(known->Is(vehiclerecord::Traffic))t.driverRecord=known->driver;}}
+            t.seated=SeatedNow(driver,car,InVehicle(driver)==car);t.driverApart=SeatDist(driver,car);
+            return handoffledger::Discontinuity(t);
+        }
+        void TellUnsound(std::uint32_t id,const char* why,const char* when)
+        {
+            static std::map<std::uint32_t,const char*> told;auto& last=told[id];
+            if(last==why)return;
+            last=why;if(why)logger::Write("OBS system=handoff event=discontinuity vehicle=%08X when=%s why=%s",id,when,why);
+        }
+        void EngineWire()
+        {
+            using namespace handoffledger;
+            if(g_engine.log)return;
+            g_engine.log=[](std::uint32_t id,const Ledger& l,const char* what){
+                if(std::strcmp(what,"switching")&&std::strcmp(what,"switched"))  // every car: starts, ends, failures
+                    logger::Write("OBS system=handoff event=%s vehicle=%08X side=%s target=%s number=%u system=%s why=%s",what,id,l.side==Side::Far?"far":"near",l.target==Side::Far?"far":"near",l.number,l.system,l.why);
+            };
+            const auto view=[](std::uint32_t id){shipmodel::DriverView v;shipmodel::DriverViewOf(id,v);return v;};
+            auto& driver=g_engine.systems[int(Sys::Driver)];
+            driver.check=[view](std::uint32_t id,Side to,std::uint32_t){  // the incoming one must be there before anything swaps
+                const auto v=view(id);
+                if(v.never)return Answer::Ready;
+                if(to==Side::Far)return v.copyReady?Answer::Ready:Answer::NotYet;
+                const char* why=Unsound(id);TellUnsound(id,why,"before");
+                if(!why&&v.realSeated)return Answer::Ready;
+                SeatDriver(RefById(VehicleDriverId(id)),RefById(id));  // ask for it, not only wait. The stand-in stays until the check passes
+                return Answer::NotYet;};
+            driver.change=[](std::uint32_t id,Side to,std::uint32_t){shipmodel::DriverShow(id,to==Side::Far);};
+            driver.settled=[view](std::uint32_t id,Side to,std::uint32_t){
+                const auto v=view(id);
+                return v.never||(to==Side::Far?v.copyShown&&!v.realShown:v.realShown&&!v.copyShown)?Answer::Ready:Answer::NotYet;};
+            driver.verify=[view](std::uint32_t id,Side to){  // after the switch: what really shows. A failure puts the stand-in back
+                const auto v=view(id);if(v.never||to==Side::Far)return true;
+                const char* why=Unsound(id);TellUnsound(id,why,"after");
+                return !why&&v.realShown;};
+            auto& movement=g_engine.systems[int(Sys::Movement)];  // the driving code carries out the engine's choice; the engine checks that it did
+            movement.check=[](std::uint32_t id,Side to,std::uint32_t){return (to==Side::Far)==vehicleflight::relocate::OnRail(id)?Answer::Ready:Answer::NotYet;};
+            driver.undo=[](std::uint32_t id,Side back,std::uint32_t){shipmodel::DriverShow(id,back==Side::Far);};
+        }
+
+        // Trace only (2026-12-26): the moment a traffic car goes wrong, once per change: position jump, standing 30 s, no driver at the car,
+        // or tipped. Reads, never writes.
+        void TrafficTrace(const shipmodel::DriverCar& f,uptr ref,ULONGLONG now)
+        {
+            struct Seen { float x=0,y=0,z=0,sx=0,sy=0,sz=0; ULONGLONG at=0,movedAt=0; unsigned state=0; };
+            static std::unordered_map<std::uint32_t,Seen> seen;
+            auto& s=seen[f.vehicle];
+            if(s.at&&now-s.at<1000)return;
+            const auto v=At<game::Vec3>(ref,off::kRefPosition),r=At<game::Vec3>(ref,off::kRefRotation);
+            const bool fresh=s.at&&now-s.at<2500;  // a longer gap is a pause or a load, not a jump
+            const double jumped=fresh?std::hypot(std::hypot(v.x-s.x,v.y-s.y),v.z-s.z):0.0;
+            if(!fresh||std::hypot(std::hypot(v.x-s.sx,v.y-s.sy),v.z-s.sz)>2.0){s.sx=v.x;s.sy=v.y;s.sz=v.z;s.movedAt=now;}
+            s.x=v.x;s.y=v.y;s.z=v.z;s.at=now;
+            const unsigned state=(now-s.movedAt>=30000?1u:0u)|(!f.seated&&!f.outside?2u:0u)|(f.outside?4u:0u)|
+                (std::fabs(r.x)>0.7f||std::fabs(r.y)>0.7f?8u:0u);
+            if(state==s.state&&jumped<40.0)return;
+            s.state=state;
+            const uptr player=RefById(0x14);
+            logger::Write("OBS system=traffic.car event=change vehicle=%08X jumped=%.0f still=%d no_driver=%d driver_out=%d tipped=%d at=%.0f,%.0f,%.1f you=%.0f rail=%d model=%d cell=%d seated=%08X outside=%08X dead=%08X",
+                f.vehicle,jumped,int(state&1),int((state>>1)&1),int((state>>2)&1),int((state>>3)&1),v.x,v.y,v.z,player?Dist(ref,player):-1.0,
+                int(vehicleflight::relocate::OnRail(f.vehicle)),int(Has3D(ref)),int(CellAttached(ref)),f.seated,f.outside,f.dead);
+        }
+
+        // Every traffic car: the engine's own choice, carried through each system in order.
+        void EngineTraffic(const std::vector<shipmodel::DriverCar>& cars,ULONGLONG now)
+        {
+            using namespace handoffledger;
+            static std::set<std::uint32_t> held;
+            EngineWire();
+            std::set<std::uint32_t> seen;
+            for(const auto& f:cars){
+                const uptr ref=RefById(f.vehicle);
+                const uptr base=ref?At<uptr>(ref,0x98):0;
+                if(!base)continue;
+                seen.insert(f.vehicle);
+                TrafficTrace(f,ref,now);
+                if(!Has3D(ref)||!VehicleDriverId(f.vehicle))continue;  // no driver on record: none to switch to (the copy stays)  // no model: nothing is shown, so nothing to switch (2026-12-26 run: 19 timeouts retrying on unloaded cars)
+                const Side side=g_engine.Chosen(f.vehicle);
+                g_engine.See(f.vehicle,At<std::uint32_t>(base,off::kFormId),Side::Near,now);
+                if(vehiclehits::Wrecked(f.vehicle))g_engine.Emergency(f.vehicle,now);
+                else g_engine.Want(f.vehicle,side,now);  // it stays at least two seconds on a side: no flickering at the boundary
+            }
+            for(const auto id:held)if(!seen.count(id))g_engine.Drop(id);
+            held=std::move(seen);
         }
 
         void PairMoveKey(uptr player){
@@ -6139,14 +6456,20 @@ namespace npcvehicles
 		int Followers(uptr player, uptr* out, int max)
 		{
 			int n = 0;
+			if (!features::On(features::Id::Followers)) return 0;  // the Follower system is switched off: nobody counts as one
+#ifndef FVO_RELEASE
+			for (const auto id : g_testFollowers) {  // the test key's followers count like the game's own
+				const uptr a = n < max ? RefById(id) : 0;
+				if (a && a != player && IsActorRef(a) && !Dead(a)) out[n++] = a;
+			}
+#endif
 			__try {
 				const uptr data = EngineFn<uptr (*)(uptr, std::uint32_t)>(kGetExtra)(At<uptr>(player, 0xC8), 0x1B);
-				if (!data) return 0;
-				const std::uint32_t count = std::min<std::uint32_t>(At<std::uint32_t>(data, 0x18), 64);
-				const auto* arr = At<const std::uint32_t*>(data, 0x20);
+				const std::uint32_t count = data ? std::min<std::uint32_t>(At<std::uint32_t>(data, 0x18), 64) : 0;
+				const auto* arr = data ? At<const std::uint32_t*>(data, 0x20) : nullptr;
 				for (std::uint32_t i = 0; arr && i < count && n < max; ++i) {
 					const uptr a = HandleRef(arr[i * 2]);
-					if (a && EngineFn<bool (*)(uptr, uptr)>(kIsFollowing)(a, player)) out[n++] = a;
+					if (a && std::find(out, out + n, a) == out + n && EngineFn<bool (*)(uptr, uptr)>(kIsFollowing)(a, player)) out[n++] = a;
 				}
 			}
 			__except (EXCEPTION_EXECUTE_HANDLER) {
@@ -6179,24 +6502,55 @@ namespace npcvehicles
 			}
 		}
 
+		// Ends a get-in the game has not finished, the way its own give-up does (FUN_141A59040): the getting-on flag and its timer, then the running
+		// package (FUN_1419FDBA0). The game's player update gives your controls back in the first frame it finds no package. Before 2026-12-27 a join that
+		// ran out of time was only forgotten here: the game went on walking you to the seat and you could not move.
+		bool EndPlayerGetIn(uptr player, const char* why)
+		{
+			int type = -1; bool ended = false; unsigned before = 0;
+			__try {
+				const uptr proc = At<uptr>(player, 0x228), mh = proc && At<std::uint8_t>(proc, 0xE7) < 2 ? At<uptr>(proc, 8) : 0, run = mh ? At<uptr>(mh, 0x40) : 0;
+				type = run ? At<std::int8_t>(run, 0x3C) : -1; before = At<std::uint8_t>(player, 0x1129);
+				if (type == 0x29 && !InVehicle(player)) {  // 0x29: the get-in's own package; anything else is not ours to end
+					At<std::uint32_t>(player, 0x378) &= ~8u; At<std::uint32_t>(mh, 0x4D8) = 0xFF7FFFFF;
+					EngineFn<void (*)(uptr, uptr)>(0x019FDBA0)(proc, player); ended = true;
+				}
+			}
+			__except (EXCEPTION_EXECUTE_HANDLER) { type = -2; }
+			logger::Write("Passenger: get-in ended (%s): package type %d, %s, player control byte %02X", why, type, ended ? "ended" : "nothing of ours was running", before);
+			return ended;
+		}
+		void ForgetPassengerRequest() { g_passengerRequest = 0; g_boardVehicle = 0; g_boardKeyword = 0; g_swapped = 0; }
+
 		// The player's Activate at a vehicle: tap = hand-over (gang) or blocked; held kPullMs = pull the driver out.
 		void SeatTick(uptr player)
 		{
 			const ULONGLONG now = GetTickCount64();
+			static ULONGLONG checkAt = 0;  // a second after a get-in was ended: did the game give control back?
+			if (checkAt && now >= checkAt) { checkAt = 0; logger::Write("Passenger: one second after the get-in ended: player control byte %02X (bit 40 clear: you have control), in a vehicle %d", At<std::uint8_t>(player, 0x1129), InVehicle(player) != 0); }
 			if (g_passengerRequest) {
 				const uptr v = RefById(g_passengerRequest), in = InVehicle(player);
 				const bool complete = v && in == v && passenger::RidingVehicle() == g_passengerRequest;
 				const bool invalid = !v || (in && in != v) || vehiclehits::Wrecked(g_passengerRequest) ||
 					(!in && v && EdgeDistance(player, v) > kReachRange + 3.0);
-				const auto action = g_passengerAttempt.Step(now, complete, invalid, SitState(player) > 0 || (At<std::uint32_t>(player, 0x378) & 8) != 0);
-				if (action == boardinggate::PassengerAction::Start) {
+				const auto action = g_passengerAttempt.Step(now, complete, invalid, SitState(player) > 0 || (At<std::uint32_t>(player, 0x378) & 8) != 0,
+					!in && SitState(player) <= 0, At<game::Vec3>(player, off::kRefPosition).x, At<game::Vec3>(player, off::kRefPosition).y);
+				if (action == boardinggate::PassengerAction::Seat) {
+					EndPlayerGetIn(player, "the walk to the seat is blocked"); checkAt = now + 1000;
+					const bool seated = passenger::FinishPassengerSeat(player, v);
+					logger::Write("Passenger: %08X could not be reached on foot -> %s", g_passengerRequest.load(), seated ? "seated" : "the seat refused you; you are free to move");
+					if (!seated) notify::Show("Could not get in. Try again");
+					ForgetPassengerRequest();
+				}
+				else if (action == boardinggate::PassengerAction::Start) {
 					const bool started = PlayerGetIn(player, v);
-					logger::Write("Passenger: native boarding request for %08X -> %s", g_passengerRequest, started ? "started; waiting for completion" : "refused by the game");
-					if (!started) { g_passengerRequest = 0; g_boardVehicle = 0; g_boardKeyword = 0; g_swapped = 0; }
+					logger::Write("Passenger: native boarding request for %08X -> %s", g_passengerRequest.load(), started ? "started; waiting for completion" : "refused by the game");
+					if (!started) ForgetPassengerRequest();
 				}
 				else if (action == boardinggate::PassengerAction::Complete || action == boardinggate::PassengerAction::Cancel) {
-					logger::Write("Passenger: boarding %08X %s", g_passengerRequest, complete ? "completed" : invalid ? "cancelled: target unavailable or out of reach" : "timed out after 10 s");
-					g_passengerRequest = 0; g_boardVehicle = 0; g_boardKeyword = 0; g_swapped = 0;
+					logger::Write("Passenger: boarding %08X %s", g_passengerRequest.load(), complete ? "completed" : invalid ? "cancelled: target unavailable or out of reach" : "timed out after 10 s");
+					if (!complete) { EndPlayerGetIn(player, invalid ? "cancelled" : "out of time"); checkAt = now + 1000; }
+					ForgetPassengerRequest();
 				}
 			}
 			if (g_standNpc) {  // a pulled-out NPC standing up: out of the vehicle -> done; still seated after 4 s -> the instant exit
@@ -6304,8 +6658,9 @@ namespace npcvehicles
 				const uptr v = RefById(g_intent.vehicle);
 				const uptr occ = v ? DriverOf(v, player) : 0;
 				if (!v || !occ || EdgeDistance(player, v) > kReachRange + 1.0) return;
+				if (g_passengerRequest) EndPlayerGetIn(player, "you pull the driver out instead");
 				TakeSeat(player, v, occ, g_intent.relation == Relation::Gang ? "hand-over" : g_intent.relation == Relation::Hostile ? "hijack" : "pulled out");
-				g_passengerRequest = 0; g_boardVehicle = 0; g_boardKeyword = 0; g_swapped = 0;
+				ForgetPassengerRequest();
 				if (g_intent.relation != Relation::Gang) CrimeAlarms(occ, v, player, g_intent.relation == Relation::Neutral);
 				if (g_intent.relation == Relation::Hostile) Aggro(occ, player);
 				logger::Write(g_intent.relation == Relation::Gang ? "They hand you the wheel" : g_intent.relation == Relation::Hostile ? "Hijacked" : "You pulled them out");
@@ -6438,7 +6793,7 @@ namespace npcvehicles
 						}
 						else if (g_force.kind == Forcer::Hijacker) {
 							for (auto& j : g_jobs) {
-								if (!SlotFree(j)) continue;
+								if (!SlotFree(j, g_force.vehicle)) continue;
 								if (StartJob(j, a, v, false)) {
 									j.profile = Profile::Pursuit;
 									logger::Write("NPC vehicles: [%d] force-out: hijacker %08X takes %08X and comes after you", j.pilot, g_force.actor, g_force.vehicle);
@@ -6801,10 +7156,10 @@ namespace npcvehicles
 		if (wdown && !g_walkDown) Force(player);
 		g_walkDown = wdown;
 #ifndef FVO_RELEASE
-        const bool fastDown=g_fastSeatKey&&Focused()&&(GetAsyncKeyState(g_fastSeatKey)&0x8000)!=0;
-        if(fastDown&&!g_fastSeatDown&&bindings::Allowed()&&!hoverui::IsScannerOpen()&&!InVehicle(player))FastSeatStart(player);
-        g_fastSeatDown=fastDown;
         FastSeatTick(player);
+        TestFollowerKey(player);
+        DrawnDrivers(player);
+        g_engine.Tick(GetTickCount64(),8);
         PairMoveKey(player);
         FarTick(player);
 #endif
@@ -6817,6 +7172,9 @@ namespace npcvehicles
 			logger::Write("NPC vehicles: cold-start driver %08X: its AI wants to dismount; refused while its autopilot flies it", cold);
 		for(auto&pending:g_nativeExits)if(const auto id=pending.exchange(0)) {
 			if(const auto actor=RefById(id);actor && InVehicle(actor)) {
+				bool ordered=false;
+				for(const auto& j:g_jobs)if(j.phase!=Phase::Idle&&j.npc==id&&j.order)ordered=true;
+				if(ordered){logger::Write("OBS system=follow.exit event=refused npc=%08X reason=driving_on_your_order",id);continue;}  // Hold the follower key to bring them out
 				vcontract::ExitRequest req;req.timeoutMs=8000;StartExit(actor,req);
 			}
 		}
@@ -6855,7 +7213,7 @@ namespace npcvehicles
 			if (g_jobs[i].phase == Phase::Following && !g_jobs[i].firing) PushDrive(g_jobs[i]);
 			// A driverless traffic car's pilot (vehicleflight) has no job: its wheel controls are submitted here.
 			static bool carDriving[kJobs] = {};
-			const auto car = g_jobs[i].phase == Phase::Idle ? vehicleflight::VehicleOwnedPilot(i + 1) : 0u;
+			const auto car = g_jobs[i].phase == Phase::Following ? 0u : vehicleflight::CarOnItsRoute(i + 1);  // also while its driver sits down
 			vehicleflight::DriveInput di;
 			const bool drv = car && vehicleflight::DriveFor(car, di);
 			if (car && (drv || carDriving[i])) SubmitFire(i, car, false);
@@ -6959,6 +7317,25 @@ namespace npcvehicles
 		ApplyInput_t g_applyOriginal = nullptr;
 		unsigned g_gateOpened = 0;
 
+		// The game's steering controller (in FUN_141324650) adds up its error once per call. A player calls it every frame, we about 18 times a second:
+		// it came 200-300 ms late and went 1.4 times too far, and every car swung about its line (run of 2026-12-26 22:40, 28 % of half seconds). A car we
+		// steer gets the input itself, through the inverse of the game's own shaping; the controller's memory is emptied so it starts clean for a player.
+		bool SetSteering(uptr component, float share)
+		{
+			__try {
+				const uptr car = *reinterpret_cast<uptr*>(component + 0x10); if (!car) return false;
+				const uptr status = *reinterpret_cast<uptr*>(car + 0xE8), shape = *reinterpret_cast<uptr*>(car + 0x40); if (!status || !shape) return false;
+				const float input = float(carmodel::Unshaped(share, *reinterpret_cast<float*>(shape + 0x18), *reinterpret_cast<float*>(shape + 0x1C)));
+				if (!(input >= -1.0f && input <= 1.0f)) return false;
+				*reinterpret_cast<float*>(status + 0x18) = input; *reinterpret_cast<float*>(component + 0x570) = 0; *reinterpret_cast<float*>(component + 0x574) = 0; return true;
+			}
+			__except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+		}
+		void SteerDirect(uptr component)
+		{
+			vehicleflight::DriveInput di; const auto id = At<std::uint32_t>(component, 0xC); if (!vehicleflight::DriveFor(id, di) || !di.direct) return;
+			const bool set = SetSteering(component, di.steer); logger::Observe("vehicle.steer", id, 0x90000ull + set, "event=direct set=%d share=%.2f", int(set), di.steer);
+		}
 		void ApplyInputDetour(uptr component, uptr input)
 		{
 			bool ours = false;
@@ -6996,12 +7373,13 @@ namespace npcvehicles
             }
             if (!ours || !component) {
 				g_applyOriginal(component, input);
+				if (component) SteerDirect(component);
 				return;
 			}
 			auto* gate = reinterpret_cast<std::uint8_t*>(component + 0x579);
 			const std::uint8_t was = *gate;
 			*gate = 1;
-			g_applyOriginal(component, input);
+			g_applyOriginal(component, input); SteerDirect(component);
 			*gate = was;
 			if (!was && g_gateOpened++ % 200 == 0) logger::Write("NPC vehicles: weapon input applied to an NPC vehicle (gate opened %u times)", g_gateOpened);
 		}
@@ -7303,6 +7681,12 @@ namespace npcvehicles
 		return player && v && DriverOf(v, player) != 0;
 	}
 
+    bool DriverKilled(std::uint32_t vehicle)
+    {
+        const auto id=vehiclerecord::DriverFor(vehicle);const uptr driver=id?RefById(id):0;
+        return driver&&Dead(driver);
+    }
+
     std::uint64_t RelocationMark(std::uint32_t vehicle)
     {
 #ifndef FVO_RELEASE
@@ -7358,7 +7742,7 @@ namespace npcvehicles
 			const int seat = PickPassengerSeat(vehicle, kw);
 			if (!seat) return false;
 			for (auto& j : g_jobs) {
-				if (!SlotFree(j)) continue;
+				if (!SlotFree(j, 0)) continue;
 				j.pilot = int(&j - g_jobs) + 1;
 				return StartWalkBoard(&j, actor, vehicle, unsigned(seat));
 			}
@@ -7368,7 +7752,7 @@ namespace npcvehicles
 		if (Locked(npcId) || Dead(actor) || InVehicle(actor) || Busy(vehId) || Busy(npcId)) return false;
 		if (!DriverSeatKeyword(vehicle) && !CanMount(actor, vehicle)) return false;
 		for (auto& j : g_jobs) {
-			if (!SlotFree(j)) continue;
+			if (!SlotFree(j, vehId)) continue;
 			j.pilot = int(&j - g_jobs) + 1;
 			if (!StartWalkBoard(&j, actor, vehicle)) return false;
 			const auto vp = At<game::Vec3>(vehicle, off::kRefPosition);
@@ -7381,8 +7765,8 @@ namespace npcvehicles
     int ClaimScheduled(std::uintptr_t actor,std::uintptr_t vehicle) {
         if(!actor||!vehicle||Dead(actor))return 0;
         const auto a=At<std::uint32_t>(actor,off::kFormId),v=At<std::uint32_t>(vehicle,off::kFormId);
-        if(v==vehicleflight::OwnRoverId()||Busy(a)||Busy(v)||vehicleflight::PlayerDriving(v))return 0;
-        for(auto&j:g_jobs)if(j.phase==Phase::Idle){
+        if(v==vehicleflight::OwnRoverId()||Busy(a)||Busy(v)||vehicleflight::PlayerDriving(v)||trafficpool::PlayersCar(v))return 0;
+        for(auto&j:g_jobs)if(SlotFree(j,v)){
             j=Job{};j.pilot=int(&j-g_jobs)+1;j.npc=a;j.vehicle=v;
             j.scheduledTraffic=true;j.phase=Phase::Following;j.since=GetTickCount64();return j.pilot;
         }
@@ -7405,6 +7789,7 @@ namespace npcvehicles
 	{
 		if (!actor || !vehicle) return false;
 		if (At<std::uint32_t>(vehicle, off::kFormId) == vehicleflight::OwnRoverId()) return false;
+		if (InVehicle(actor) != vehicle && trafficpool::PlayersCar(At<std::uint32_t>(vehicle, off::kFormId))) return false;
 		const uptr owner = OwnerForm(vehicle);
 		if (!owner) return true;
 		const uptr player = Ptr(addr::kPlayerCharacterPtr);
@@ -7471,6 +7856,11 @@ namespace npcvehicles
 	bool FighterMayTake(std::uintptr_t actor, std::uintptr_t vehicle)
 	{
 		if (!actor || !vehicle || At<std::uint32_t>(vehicle, off::kFormId) == vehicleflight::OwnRoverId()) return false;
+		// A car you took and left (the user, 2026-12-26): in a fight an enemy may use it like any other; it stays on your garage list.
+		// Never one with someone in it or that you ride. settings.ini [Theft] enabled=0 keeps them off your cars.
+		if (const auto id = At<std::uint32_t>(vehicle, off::kFormId); trafficpool::PlayersCar(id))
+			return !HasDriver(id) && passenger::RidingVehicle() != id && !vehicleflight::PlayerDriving(id) &&
+				GetPrivateProfileIntW(L"Theft", L"enabled", 1, fvopaths::Settings().c_str()) != 0;
 		const uptr player = Ptr(addr::kPlayerCharacterPtr);
 		const uptr base = At<uptr>(actor, 0x98);
 		auto belongs = [&](uptr owner) {
@@ -7516,46 +7906,28 @@ namespace npcvehicles
 			}
 		}
 
-		// Pick-ups (2026-10-20), every 2 s: a crew job following the player takes free followers within 40 m as passengers (squad); any vehicle in
+		// Pick-ups (2026-10-20), every 2 s: any vehicle in
 		// a fight takes a wounded ally on foot within 50 m (health under 30%) as a passenger: escorts a follower, pursuers a hostile, who then retreats.
-		// 2026-10-28 (the user: with a follower, getting in should be "the same as theirs": the follower takes the other seat, as
-		// NPC passengers do). While the player drives a stopped vehicle, followers within 40 m board its free passenger seats, one
-		// a second; when the player gets out, the followers riding in it get out too.
+		// When you get out, followers riding in your vehicle get out too. The mod no longer seats them with you itself (2026-12-27,
+		// the user: they snapped into your vehicle right after being told out); joining you is left to the game.
 		std::uint32_t g_rideVehicle = 0;
-		ULONGLONG g_rideAt = 0;
-		game::Vec3 g_ridePos{};
-		void FollowersRide(uptr player, ULONGLONG now)
+		void FollowersRide(uptr player, ULONGLONG)
 		{
 			const uptr pv = InVehicle(player);
 			const std::uint32_t pid = pv ? At<std::uint32_t>(pv, off::kFormId) : 0;
-			uptr gang[32];
-			if (pv && passenger::RidingVehicle() != pid) {
-				if (now - g_rideAt < 1000) return;
-				g_rideAt = now;
-				const auto p = At<game::Vec3>(pv, off::kRefPosition);
-				const bool stopped = g_rideVehicle == pid && std::hypot(p.x - g_ridePos.x, p.y - g_ridePos.y) < 2.0;
-				g_rideVehicle = pid;
-				g_ridePos = p;
-				if (!stopped) return;
-				const int n = Followers(player, gang, 32);
-				for (int i = 0; i < n; ++i) {
-					const uptr f = gang[i];
-					if (!f || Dead(f) || InVehicle(f) || Busy(At<std::uint32_t>(f, off::kFormId)) || Dist(f, pv) > 40.0) continue;
-					if (BoardNpc(f, pv, false)) {
-						logger::Write("NPC vehicles: follower %08X takes a passenger seat in your vehicle %08X", At<std::uint32_t>(f, off::kFormId), pid);
-						return;
-					}
-				}
-				return;
-			}
+			if (pv && passenger::RidingVehicle() != pid) { g_rideVehicle = pid; return; }
 			if (!g_rideVehicle) return;
 			const uptr v = RefById(g_rideVehicle);
 			const std::uint32_t was = g_rideVehicle;
 			g_rideVehicle = 0;
 			if (!v || pv == v) return;
+			uptr gang[32];
 			const int n = Followers(player, gang, 32);
 			for (int i = 0; i < n; ++i) {
 				if (!gang[i] || InVehicle(gang[i]) != v) continue;
+				// Only riders leave with you: one you told into this vehicle stays in it.
+				const std::uint32_t rider = At<std::uint32_t>(gang[i], off::kFormId);
+				if (std::any_of(std::begin(g_jobs), std::end(g_jobs), [&](const Job& j) { return j.phase != Phase::Idle && j.npc == rider && j.order; })) continue;
 				const bool ok = StartExit(gang[i], vcontract::ExitRequest{});
 				logger::Write("NPC vehicles: you got out of %08X: follower %08X gets out -> %s", was, At<std::uint32_t>(gang[i], off::kFormId), ok ? "ok" : "refused");
 			}
@@ -7572,16 +7944,6 @@ namespace npcvehicles
 				if (!v || !npc || InVehicle(npc) != v) continue;
 				uptr gang[32];
 				const int n = Followers(player, gang, 32);
-				if (j.order == int(CrewOrder::Follow) || j.order == int(CrewOrder::Cover)) {
-					for (int i = 0; i < n; ++i) {
-						const uptr f = gang[i];
-						if (!f || f == npc || Dead(f) || InVehicle(f) || Dist(f, v) > 40.0) continue;
-						if (BoardNpc(f, v, false)) {
-							logger::Write("NPC vehicles: [%d] squad: follower %08X boards as a passenger", j.pilot, At<std::uint32_t>(f, off::kFormId));
-							return;  // one a round
-						}
-					}
-				}
 				if (!InCombat(player) && !InCombat(npc)) continue;
 				if (j.profile == Profile::Escort) {
 					for (int i = 0; i < n; ++i) {
@@ -7591,7 +7953,7 @@ namespace npcvehicles
 						if (!CanMount(f, v)) continue;
 						if (BoardNpc(f, v, false)) {
 							logger::Write("NPC vehicles: [%d] picks up wounded follower %08X (%.0f%%)", j.pilot, At<std::uint32_t>(f, off::kFormId), share * 100.0f);
-							FollowerNotice(j.npc,"A follower vehicle picks up a wounded follower");
+							FollowerNotice(j.npc,"A follower is picking up the wounded");
 							return;
 						}
 					}
@@ -7617,9 +7979,10 @@ namespace npcvehicles
 			if (!ActorFree(actor) || !vehicle) return false;
 			const std::uint32_t vehId = At<std::uint32_t>(vehicle, off::kFormId);
 			if (Busy(vehId) || vehicleflight::AutopilotDisabled(vehId)) return false;
+			if (InVehicle(actor) != vehicle && trafficpool::PlayersCar(vehId)) return false;  // a passenger's driver is already aboard
 			if (!DriverSeatKeyword(vehicle) && !CanMount(actor, vehicle)) return false;
 			for (auto& j : g_jobs) {
-				if (!SlotFree(j)) continue;
+				if (!SlotFree(j, vehId)) continue;
 				j.pilot = int(&j - g_jobs) + 1;
 				if (!StartWalkBoard(&j, actor, vehicle)) return false;
 				const auto vp = At<game::Vec3>(vehicle, off::kRefPosition);
@@ -7645,6 +8008,7 @@ namespace npcvehicles
 		return true;
 	}
 	bool StartSupply(std::uintptr_t actor, std::uintptr_t vehicle, double x, double y) { return StartTask(actor, vehicle, 5, x, y); }
+	std::uint32_t PlayerBoarding() { return g_passengerRequest.load(); }
 	bool RequestPassengerBoard(std::uintptr_t player, std::uintptr_t vehicle)
 	{
 		if (!player || !vehicle) return false;
@@ -7691,6 +8055,48 @@ namespace npcvehicles
 		return false;
 	}
 
+	void LetGoForPlayer(std::uint32_t vehicleId)
+	{
+		for (auto& j : g_jobs) {
+			if (!vehicleId || j.phase == Phase::Idle || j.vehicle != vehicleId || (!j.task && !j.scheduledTraffic)) continue;
+			vehicleflight::PilotStop(j.pilot, "the player took the car");
+			logger::Write("OBS system=traffic.taken vehicle=%08X event=job_ended driver=%08X pilot=%d task=%d", vehicleId, j.npc, j.pilot, j.task);
+			Set(j, Phase::Idle);
+		}
+	}
+
+	std::vector<std::uint32_t> JobVehicles()
+	{
+		std::vector<std::uint32_t> out;
+		for (const auto& j : g_jobs) if (j.phase != Phase::Idle && j.vehicle) out.push_back(j.vehicle);
+		return out;
+	}
+	std::vector<std::uint32_t> FollowerVehicles()
+	{
+		std::vector<std::uint32_t> out;
+		const uptr player = Ptr(addr::kPlayerCharacterPtr);
+		for (const auto& j : g_jobs) {
+			if (j.phase == Phase::Idle || !j.vehicle || !player) continue;
+			const uptr npc = RefById(j.npc);
+			if (npc && IsFollower(player, npc)) out.push_back(j.vehicle);
+		}
+		return out;
+	}
+	bool OwnedByPlayer(std::uintptr_t vehicle)
+	{
+		if (!vehicle) return false;
+		const uptr owner = OwnerForm(vehicle), player = Ptr(addr::kPlayerCharacterPtr);
+		return owner && player && owner == At<uptr>(player, 0x98);
+	}
+	bool OwnedByPerson(std::uintptr_t vehicle)
+	{
+		if (!vehicle) return false;
+		const uptr owner = OwnerForm(vehicle);
+		const uptr player = Ptr(addr::kPlayerCharacterPtr);
+		if (!owner || (player && owner == At<uptr>(player, 0x98))) return false;
+		return At<std::uint8_t>(owner, 0x2E) != 0x0D;  // 0x0D: a faction
+	}
+
 	const char* ScriptedRefusal(std::uintptr_t actor, std::uintptr_t vehicle)
 	{
 		if (!actor || !vehicle) return "no vehicle or driver";
@@ -7708,7 +8114,7 @@ namespace npcvehicles
 		if (Busy(npcId)) return "the driver already has an NPC job";
 		if (vehicleflight::AutopilotDisabled(vehId)) return "autopilot is off for this vehicle";
 
-		for (const auto& j : g_jobs) if (SlotFree(j)) return "";
+		for (const auto& j : g_jobs) if (SlotFree(j, vehId)) return "";
 		return "every NPC job slot is in use";
 	}
 
@@ -7719,7 +8125,7 @@ namespace npcvehicles
 		const std::uint32_t vehId = At<std::uint32_t>(vehicle, off::kFormId), npcId = At<std::uint32_t>(actor, off::kFormId);
 		if (Busy(vehId) || Busy(npcId) || vehicleflight::AutopilotDisabled(vehId)) return false;
 		for (auto& j : g_jobs) {
-			if (!SlotFree(j)) continue;
+			if (!SlotFree(j, vehId)) continue;
 			j = Job{};
 			j.pilot = int(&j - g_jobs) + 1;
 			j.npc = npcId; j.vehicle = vehId;
@@ -7870,7 +8276,7 @@ namespace npcvehicles
         job->factoryReleased=job->factoryStock=false;
         job->homeX=at.x;job->homeY=at.y;job->haveHome=true;
         job->originX=at.x;job->originY=at.y;job->haveOrigin=true;
-        job->since=job->taskAt=job->watchAt=job->watchTickAt=GetTickCount64();
+        job->since=job->taskAt=job->watchAt=GetTickCount64();
         routeguidance::Clear(job->pilot);
         g_stockTransfers.erase(grant);
         logger::Write("OBS system=factory.lease vehicle=%08X driver=%08X event=promoted token=%llu pilot=%d relocation_serial=%llu",
@@ -7893,7 +8299,7 @@ namespace npcvehicles
             vehicleId, driverId, token, job->pilot);
         job->factoryLease = 0;
         job->factoryReleased = false;
-        job->since = job->taskAt = job->watchAt = job->watchTickAt = GetTickCount64();
+        job->since = job->taskAt = job->watchAt = GetTickCount64();
         return true;
     }
 
@@ -7948,7 +8354,7 @@ namespace npcvehicles
 		}
 		const std::uint32_t npcId = At<std::uint32_t>(actor, off::kFormId);
 		for (auto& j : g_jobs) {
-			if (!SlotFree(j)) continue;
+			if (!SlotFree(j, vehId)) continue;
 			j = Job{};
 			j.pilot = int(&j - g_jobs) + 1;
 			j.npc = npcId; j.vehicle = vehId;
@@ -7981,7 +8387,7 @@ namespace npcvehicles
 	}
 	bool TrafficPilotFree()
 	{
-		for (const auto& j : g_jobs) if (SlotFree(j)) return true;
+		for (const auto& j : g_jobs) if (SlotFree(j, 0)) return true;
 		return false;
 	}
     handoff::WheelAdmission AdmitWheelOutput(int pilot, unsigned vehicle)
@@ -8005,7 +8411,7 @@ namespace npcvehicles
 		const std::uint32_t vehId = At<std::uint32_t>(vehicle, off::kFormId), npcId = At<std::uint32_t>(actor, off::kFormId);
 		if (Busy(vehId) || Busy(npcId) || vehicleflight::AutopilotDisabled(vehId)) return false;
 		for (auto& j : g_jobs) {
-			if (!SlotFree(j)) continue;
+			if (!SlotFree(j, vehId)) continue;
 			j = Job{};
 			j.pilot = int(&j - g_jobs) + 1;
 			j.npc = npcId; j.vehicle = vehId;
@@ -8082,31 +8488,35 @@ namespace npcvehicles
         for(const auto& j:g_jobs)if(j.npc==id&&j.phase!=Phase::Idle&&j.phase!=Phase::Following&&j.phase!=Phase::Boarding)return true;
         return false;
     }
-    bool BringToVehicle(std::uintptr_t actor,std::uintptr_t vehicle) {
-        // Only while still listed in that vehicle. One who got out (pulled out by the player, a fight, a wreck) has no link and is a person in the world, never pulled back.
-        if(!actor||!vehicle||!Has3D(actor)||!Has3D(vehicle)||IsDead(actor)||InVehicle(actor)!=vehicle)return false;
-        if(!trafficpair::NeedsBringing(SitState(actor),Dist3(actor,vehicle)))return false;
-        return PlaceSeated(actor,vehicle,{});
-    }
-    int SnapNow(std::uintptr_t actor,std::uintptr_t vehicle) {
-        if(!actor||!vehicle)return 0;
-        const double d=SnapDistance(actor,vehicle);
-        const int sit=SitState(actor);
-        if(InVehicle(actor)==vehicle&&trafficpair::Sitting(sit)&&std::isfinite(d)&&d<=8.0)return 2;  // sitting in it: never snapped again
-        // Sitting with a pilot flying it: the reference lags behind in flight (2026-11-01: "30 m away" once a second for 165 s, with the model 1 m from the seat).
-        if(InVehicle(actor)==vehicle&&trafficpair::Sitting(sit)&&(vehicleflight::PilotHolds(At<std::uint32_t>(vehicle,off::kFormId))||vehicleflight::FleetRailActive(At<std::uint32_t>(vehicle,off::kFormId))))return 2;
-        if(!Has3D(actor)||!Has3D(vehicle))return 0;  // the snap needs both models (the driver's animation graph)
-        if(InVehicle(actor)==vehicle&&ProcessLevel(actor)>=1)return 1;  // reduced simulation: held in its seat, snapped once fully simulated
-        if(!trafficpair::NeedsSnap(true,true,sit,d)){
-            struct Told {ULONGLONG at=0;unsigned quiet=0;};static std::map<std::uint32_t,Told> told;
-            auto& t=told[At<std::uint32_t>(actor,off::kFormId)];const auto now=GetTickCount64();
-            if(!t.at||now-t.at>=10000){
-                logger::Write("NPC vehicles: driver %08X is %.1f m from vehicle %08X: not snapped into the seat from there (%u more in the last 10 s)",At<std::uint32_t>(actor,off::kFormId),d,At<std::uint32_t>(vehicle,off::kFormId),t.quiet);
-                t.at=now;t.quiet=0;
-            }else ++t.quiet;
-            return -3;
-        }
-        return SeatNewborn(actor,vehicle);
+    // The one way a driver gets into the seat of their own car. Placing and sitting happen in the same engine step: done in two, a moving car
+    // had left before the second (logs to 2026-12-26: 3672 refusals with the driver 5-30 m away, 134 of 146 handoffs timed out waiting for it).
+    // 2 seated, 1 on the way or held in reduced simulation, 0 not possible yet, -3 out in the world and not at the car (never pulled back).
+    int SeatDriver(std::uintptr_t actor,std::uintptr_t vehicle) {
+        if(!actor||!vehicle||IsDead(actor))return 0;
+        const std::uint32_t id=At<std::uint32_t>(actor,off::kFormId),vid=At<std::uint32_t>(vehicle,off::kFormId);
+        const bool linked=InVehicle(actor)==vehicle;
+        const double from=SnapDistance(actor,vehicle);
+        if(linked&&trafficpair::Sitting(SitState(actor))&&((std::isfinite(from)&&from<=8.0)||vehicleflight::PilotHolds(vid)||vehicleflight::FleetRailActive(vid)))return 2;
+        if(!Has3D(actor)||!Has3D(vehicle))return 0;  // the seat needs both models
+        if(linked&&ProcessLevel(actor)>=1)return 1;
+        if(!trafficpair::MaySeat(linked,from))return -3;
+        const auto done=lifecycle::Poll("seat-driver:"+std::to_string(id)+":"+std::to_string(vid),id,[=]()->lifecycle::Work {
+            const auto a=lifecycle::Keep(actor,id),v=lifecycle::Keep(vehicle,vid);if(!a||!v)return {};
+            return [=]()->std::uint64_t {
+                const auto driver=reinterpret_cast<uptr>(a.get()),car=reinterpret_cast<uptr>(v.get());
+                if(!lifecycle::InService()||IsDead(driver)||Disabled(car)||trafficpool::PlayerOwnsHandoff(vid)||!Has3D(driver)||!Has3D(car)||ProcessLevel(driver)!=0)return 0;
+                const auto in=InVehicle(driver);if(in&&in!=car)return 0;
+                if(in==car&&trafficpair::Sitting(SitState(driver))&&!trafficpair::NeedsBringing(trafficpair::kSitting,Dist3(driver,car)))return 2;
+                const double apart=Dist3(driver,car);
+                const bool placed=in==car&&trafficpair::NeedsBringing(SitState(driver),apart)&&PlaceSeatedNow(driver,car,{});
+                if(placed&&trafficpair::Sitting(SitState(driver)))return 2;  // already sitting, only left behind: never sat down twice
+                if(!placed&&!trafficpair::NeedsSnap(true,true,SitState(driver),SnapDistance(driver,car)))return 0;
+                const int result=SeatNewborn(driver,car);
+                logger::Write("OBS system=seat.driver vehicle=%08X driver=%08X event=seated result=%d sit=%d apart=%.1f placed=%d linked=%d",vid,id,result,SitState(driver),apart,int(placed),int(in==car));
+                return result>0?std::uint64_t(result):0;
+            };
+        });
+        return done?int(*done):1;
     }
     bool ResumeSavedSeat(std::uintptr_t actor,std::uintptr_t vehicle) {
         if(!actor||!vehicle||IsDead(actor)||InVehicle(actor)!=vehicle)return false;
@@ -8389,12 +8799,13 @@ namespace npcvehicles
 	void Reset()
 	{
 #ifndef FVO_RELEASE
-        g_fastSeat={};g_fastSeatDrivers.clear();g_fastSeatEvidence.clear();g_fastSeatDown=false;
+        g_fastSeat={};g_fastSeatDrivers.clear();g_fastSeatEvidence.clear();g_fastSeatDown=false;g_wreckDrivers.clear();g_copyKeyCars.clear();g_testFollowers.clear();
         g_fastSeatMoveVehicle=g_fastSeatMoveDriver=0;g_fastSeatMoveLease=0;
         g_testPairVehicle=0;g_testPairDriver=0;g_pairMoveDown=false;
         g_pairMoveReceipt=0;g_pairMoveObservation={};
         ++g_relocEpoch;FinishRelocation();g_stockTransfers.clear();FarReset();
 #endif
+		for(auto& p:g_posts)p={};g_spotTrash.clear();g_standing.clear();g_switches.clear();g_spareOut=false;g_owners.list.clear();g_excluded.clear();g_followOff.clear();g_attackers.clear();g_crimeCharged.clear();handoffstage::TheEngine().Clear();
 		g_passengerRequest = 0; g_passengerAttempt = {};
 		g_boardVehicle = 0; g_boardKeyword = 0; g_boardUntil = 0;
 		g_swapVehicle = 0; g_swapKeyword = 0; g_swapped = 0;
@@ -8472,10 +8883,10 @@ namespace npcvehicles
 		const auto vp = At<game::Vec3>(vehicle, off::kRefPosition);
 		const uptr actor = FreeFollower(player, vp.x, vp.y, 80.0);
 		const std::uint32_t vehId = At<std::uint32_t>(vehicle, off::kFormId);
-		if(!targetsession::CanFollow(vehId,vehicleflight::OwnRoverId()))return false;
+		if (OwnedByPerson(vehicle)) return false;  // somebody's car is not a follower's to drive
 		if (!actor || Busy(vehId)) return false;
 		for (auto& j : g_jobs) {
-			if (!SlotFree(j)) continue;
+			if (!SlotFree(j, vehId)) continue;
 			j.pilot = int(&j - g_jobs) + 1;
 			if (!StartWalkBoard(&j, actor, vehicle)) return false;
 			j.order = int(order);
@@ -8485,6 +8896,845 @@ namespace npcvehicles
 			return true;
 		}
 		return false;
+	}
+
+	namespace
+	{
+		std::uint32_t g_orderFollower = 0;  // the follower picked for the next order
+		ULONGLONG g_orderPicked = 0;
+		FollowerPrompt g_prompt;
+		int PeopleNear(uptr player, double x, double y, double range, uptr* out, int max, bool team);
+		void SaveAttackers()
+		{
+			std::string out;
+			for (const auto& x : g_attackers) { char t[16]; std::snprintf(t, sizeof(t), "%08X\n", x.npc); out += t; }
+			flightsave::Section("followattack", out);
+		}
+
+		void SavePosts()
+		{
+			std::string out;
+			for (const auto& p : g_posts) if (p.npc) { char t[32]; std::snprintf(t, sizeof(t), "%08X %08X\n", p.npc, p.spot); out += t; }
+			for (const auto spot : g_spotTrash) { char t[32]; std::snprintf(t, sizeof(t), "%08X %08X\n", 0u, spot); out += t; }
+			flightsave::Section("followerpost", out);
+		}
+
+		void ReleasePost(int slot)
+		{
+			Post& p = g_posts[slot];
+			if (!p.npc) return;
+			pilotquest::Unhold(slot, RefById(p.npc));  // (a hold saved by the first version of this)
+			pilotquest::CombatRelease(slot, RefById(p.npc));
+			pilotquest::Follower(pilotquest::Command::Follow, p.npc);
+			if (p.spot) g_spotTrash.push_back(p.spot);
+			logger::Write("OBS system=follow.post event=released slot=%d npc=%08X spot=%08X", slot, p.npc, p.spot);
+			p = {};
+			SavePosts();  // (the marker is in g_spotTrash by now, so it stays on record until deleted)
+		}
+
+		void PostsTick(uptr player)
+		{
+			static unsigned load = 0;
+			std::vector<std::string> lines;
+			if (flightsave::Loaded("followerpost", load, lines)) {
+				for (auto& p : g_posts) p = {};
+				int slot = 0;
+				for (const auto& line : lines) {
+					Post p;
+					if (std::sscanf(line.c_str(), "%X %X", &p.npc, &p.spot) != 2) continue;
+					if (!p.npc) g_spotTrash.push_back(p.spot); else if (slot < pilotquest::kPosts) g_posts[slot++] = p;
+				}
+				for (int i = 0; i < pilotquest::kPosts; ++i) if (g_posts[i].npc) ReleasePost(i);  // holding a spot is no longer an order
+			}
+			static unsigned attackLoad = 0;
+			if (flightsave::Loaded("followattack", attackLoad, lines)) {
+				g_attackers.clear();
+				for (const auto& line : lines) if (const auto id = std::uint32_t(std::strtoul(line.c_str(), nullptr, 16))) g_attackers.push_back({ id, GetTickCount64() });
+			}
+			static ULONGLONG at = 0;
+			const ULONGLONG now = GetTickCount64();
+			if (now - at < 500) return;
+			at = now;
+			for (std::size_t i = 0; i < g_attackers.size();) {  // the fight over (or it never started): peaceful again
+				const uptr a = RefById(g_attackers[i].npc);
+				if (now - g_attackers[i].at < 30000 || (a && !Dead(a) && InCombat(a))) { ++i; continue; }
+				pilotquest::Follower(pilotquest::Command::StandDown, g_attackers[i].npc);
+				g_attackers.erase(g_attackers.begin() + i);
+				SaveAttackers();
+			}
+			for (int i = 0; i < pilotquest::kPosts; ++i) if (const uptr a = g_posts[i].npc ? RefById(g_posts[i].npc) : 0; a && Dead(a)) ReleasePost(i);
+			bool cleared = false;
+			for (std::size_t i = 0; i < g_spotTrash.size();) if (pilotquest::DeleteSpot(g_spotTrash[i])) { g_spotTrash.erase(g_spotTrash.begin() + i); cleared = true; } else ++i;
+			if (cleared) SavePosts();
+			const auto here = At<game::Vec3>(player, off::kRefPosition);
+			for (auto& j : g_jobs) {  // every car on a follower order
+				if (j.phase == Phase::Idle) { j.ordered = false; continue; }
+				vehicleflight::PilotGroundOnly(j.pilot, j.ordered);
+				if (const uptr who = j.ordered ? RefById(j.npc) : 0; who && !Dead(who) && !PlayerTeam(who) && j.phase == Phase::Following && !j.getOut) {  // no longer your follower: out
+					const uptr v = RefById(j.vehicle);
+					if (v) { const auto at_ = At<game::Vec3>(v, off::kRefPosition); j.ordered = j.joinOnFoot = false; j.getOut = j.landing = true; j.comeAt = 0; j.comeX = at_.x; j.comeY = at_.y; if (!j.order) j.order = int(CrewOrder::Follow); }
+				}
+			}
+			for (auto& j : g_jobs) {
+				if (!j.joinOnFoot && !j.getOut) continue;
+				if (j.phase == Phase::Idle || !j.order || (!j.getOut && PlayerAboard())) { j.joinOnFoot = j.getOut = false; j.comeAt = 0; continue; }
+				const uptr car = RefById(j.vehicle), a = RefById(j.npc);
+				if (j.phase != Phase::Following || !car || !a) continue;
+				const auto q = At<game::Vec3>(car, off::kRefPosition);
+				// Never let go of a car in the air: everyone aboard would fall with it. Unknown height counts as in the air.
+				const double height = vehicleflight::PilotAboveGround(j.pilot, car);
+				const bool low = std::isfinite(height) && height <= 4.0;
+				if (!j.comeAt) {
+					const double away = std::hypot(std::hypot(double(q.x) - here.x, double(q.y) - here.y), low ? double(q.z) - here.z : 0.0);
+					if (!j.getOut && away > kComeRadius) {  // still driving up; a car that cannot get nearer on the ground lets them walk
+						j.landing = false;
+						if (!low || !j.stallAt || std::hypot(q.x - j.stallX, q.y - j.stallY) > 1.0) { j.stallAt = now; j.stallX = q.x; j.stallY = q.y; continue; }
+						if (now - j.stallAt < 8000) continue;
+						logger::Write("OBS system=follow.post event=cannot_get_closer npc=%08X vehicle=%08X away=%.0f", j.npc, j.vehicle, away);
+					}
+					if (!low) { if (!j.landing) { j.landing = true; j.comeX = q.x; j.comeY = q.y; } continue; }
+					j.landing = false;
+					j.comeAt = j.comeLook = now; j.comeX = j.comeSeenX = q.x; j.comeY = j.comeSeenY = q.y;
+					continue;
+				}
+				// Release only a car that has stopped (a released moving car rolls on for tens of metres); 15 s at the latest.
+				if (now - j.comeLook < 500) continue;
+				if (now - j.comeLook > 1500) { j.comeLook = now; j.comeSeenX = q.x; j.comeSeenY = q.y; continue; }  // a pause lies between the two looks
+				const bool stopped = std::hypot(q.x - j.comeSeenX, q.y - j.comeSeenY) < 0.2;
+				j.comeLook = now; j.comeSeenX = q.x; j.comeSeenY = q.y;
+				if (!low) { j.comeAt = 0; continue; }
+				if (!stopped && now - j.comeAt < 15000) continue;
+				j.comeAt = 0;
+				vehicleflight::PilotStop(j.pilot, j.getOut ? "get out" : "come to you");
+				std::erase_if(g_standing, [&](const StandTask& t) { return t.npc == j.npc; });
+				g_standing.push_back({ j.npc, j.vehicle, 0, now, q.x, q.y, q.z });
+				j.order = 0; j.joinOnFoot = j.getOut = false;
+				Set(j, Phase::Idle);
+			}
+			for (std::size_t i = 0; i < g_standing.size();) {
+				auto& s = g_standing[i];
+				const uptr a = RefById(s.npc), car = RefById(s.vehicle);
+				if (!a || !car || Dead(a) || !InVehicle(a)) {
+					if (a && s.tries) logger::Write("OBS system=follow.post event=got_out npc=%08X vehicle=%08X tries=%d", s.npc, s.vehicle, s.tries);
+					g_standing.erase(g_standing.begin() + i); continue;
+				}
+				const auto q = At<game::Vec3>(car, off::kRefPosition);
+				const auto site = environment::BoardingSite(car);
+				const bool still = std::hypot(double(q.x - s.x), double(q.y - s.y), double(q.z - s.z)) < 0.2  // since the last look (0.5 s)
+					&& site.supported && double(q.z) - site.ground <= 4.0;  // and on the ground
+				s.x = q.x; s.y = q.y; s.z = q.z;
+				if (still && now - s.at >= (s.tries ? 5000u : 500u)) {
+					if (s.tries >= 4) { logger::Write("OBS system=follow.post event=still_seated npc=%08X vehicle=%08X", s.npc, s.vehicle); notify::Show("Your follower couldn't get out"); g_standing.erase(g_standing.begin() + i); continue; }
+					++s.tries; s.at = now;
+					const bool asked = StandUp(a);
+					logger::Write("OBS system=follow.post event=get_up npc=%08X vehicle=%08X try=%d asked=%d", s.npc, s.vehicle, s.tries, int(asked));
+				}
+				++i;
+			}
+		}
+
+		bool InGarage(std::uint32_t id);
+		// ---- The one follower button (followerbutton.h) -------------------------------------------------------------------------
+		bool LastCarUsable(uptr player, std::uint32_t id)
+		{
+			if (!id) return false;
+			const uptr car = RefById(id);
+			if (!car) return InGarage(id);  // gone from the world: the summon remakes it
+			return !DriverOf(car, player) && !vehiclehits::Wrecked(id) && !Busy(id) && !OwnedByPerson(car) && VehicleOf(player) != car;
+		}
+		std::uint32_t FreeCarNear(uptr player, double x, double y, const std::vector<std::uint32_t>& taken)
+		{
+			static thread_local world::Snapshot snap;
+			double best = followerbutton::kNear; std::uint32_t found = 0;
+			if (world::Vehicles(snap))
+				for (std::uint32_t i = 0; i < snap.count && i < world::kMaxVehicles; ++i) {
+					const auto& v = snap.v[i];
+					const uptr car = v.ref ? RefById(v.formId) : 0;
+					if (!car || DriverOf(car, player) || vehiclehits::Wrecked(v.formId) || Busy(v.formId) || OwnedByPerson(car) || VehicleOf(player) == car ||
+						std::find(taken.begin(), taken.end(), v.formId) != taken.end()) continue;
+					const double d = std::hypot(double(v.pos[0]) - x, double(v.pos[1]) - y);
+					if (d < best) { best = d; found = v.formId; }
+				}
+			return found;
+		}
+		bool Seat(uptr a, std::uint32_t vehicle)
+		{
+			const uptr car = RefById(vehicle);
+			if (!a || !car || InVehicle(a)) return false;
+			for (auto& j : g_jobs) {
+				if (!SlotFree(j, vehicle)) continue;
+				j.pilot = int(&j - g_jobs) + 1;
+				if (Tag(a, 0x0009C16D, true)) g_followOff.insert(At<std::uint32_t>(a, off::kFormId));  // before the get-in order re-weighs their packages (FollowOffTick keeps or removes it)
+				if (!StartWalkBoard(&j, a, car)) return false;
+				SetForceRun(a, true); j.forcedRun = true;  // told to: they run (cleared once aboard)
+				j.order = int(CrewOrder::Follow); j.ordered = true; j.joinOnFoot = j.getOut = j.landing = false; j.comeAt = 0;
+				return true;
+			}
+			return false;
+		}
+		Job* JobOf(std::uint32_t npc) { for (auto& j : g_jobs) if (j.phase != Phase::Idle && j.npc == npc) return &j; return nullptr; }
+		// What a follower is doing that a press would end: 0 nothing, 1 getting in, 2 seated (not riding with you), 3 waiting for a summon.
+		int Engaged(uptr player, uptr a)
+		{
+			const auto id = At<std::uint32_t>(a, off::kFormId);
+			if (vehicleflight::Fetching(id)) return 3;
+			const uptr car = InVehicle(a);
+			const Job* j = JobOf(id);
+			if (car) return j && (j->joinOnFoot || j->getOut) ? 0 : 2;  // riding with you counts as seated
+			return j && j->phase == Phase::Boarding ? 1 : 0;
+		}
+		// A follower told from one vehicle into another boards once they are out; a spare garage car summoned to them is only
+		// "yours" for that trip.
+		// The game itself seats one follower with you when you take the wheel (FUN_14131C920) and skips anyone tagged
+		// VehiclePassengerExclusionKeyword. A follower told out, or into a vehicle, carries the tag until both of you are on foot.
+		bool Tag(uptr actor, std::uint32_t keyword, bool on)
+		{
+			const uptr kw = RefById(keyword);
+			if (!actor || !kw) return false;
+			if (on) return GiveKeyword(actor, kw);
+			__try {
+				struct { uptr ref, unused1, unused2; } object{ actor, 0, 0 };  // ObjectReference.RemoveKeyword's native
+				EngineFn<void (*)(void*, std::uint64_t, void*, uptr)>(0x0207E630)(nullptr, 0, &object, kw);
+				return true;
+			}
+			__except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+		}
+		bool RideTag(uptr actor, bool on) { return Tag(actor, 0x003197BE, on); }  // VehiclePassengerExclusionKeyword (Starfield.esm)
+		// SQ_Followers_UseFollowPlayerCustom (Starfield.esm): while it is on, the game's "follow the player" package stands aside.
+		// Without it that package outranked our get-in one: told into a car, they walked after you (2026-12-27 16:28 run).
+		void FollowOffTick()
+		{
+			std::set<std::uint32_t> want;
+			for (const auto& j : g_jobs) if (j.phase != Phase::Idle && j.ordered) want.insert(j.npc);
+			bool changed = false;
+			for (const auto id : want) if (!g_followOff.contains(id)) {
+				const uptr a = RefById(id);
+				if (a && Tag(a, 0x0009C16D, true)) { g_followOff.insert(id); changed = true; logger::Write("OBS system=follow.walk npc=%08X event=follow_set_aside", id); }
+			}
+			for (auto it = g_followOff.begin(); it != g_followOff.end();) {
+				const uptr a = want.contains(*it) ? 0 : RefById(*it);
+				if (!a || !Tag(a, 0x0009C16D, false)) { ++it; continue; }
+				logger::Write("OBS system=follow.walk npc=%08X event=follow_back", *it);
+				it = g_followOff.erase(it); changed = true;
+			}
+			static std::set<std::uint32_t> saved;  // (Seat adds to the list too)
+			if (changed || g_followOff != saved) { saved = g_followOff; std::string out; for (const auto id : g_followOff) { char s[16]; std::snprintf(s, sizeof(s), "%08X\n", id); out += s; } flightsave::Section("followeraside", out); }
+		}
+		// You are on foot and have stood for 2 s: their car pulls up beside you instead of holding its place behind.
+		bool PlayerStandsOnFoot()
+		{
+			static double x = 0, y = 0; static std::uint64_t since = 0, seen = 0;
+			const uptr player = Ptr(addr::kPlayerCharacterPtr);
+			if (!player || InVehicle(player)) { since = 0; return false; }
+			const auto p = At<game::Vec3>(player, off::kRefPosition);
+			const std::uint64_t now = GetTickCount64();
+			if (!since || now - seen > 1500 || std::hypot(double(p.x) - x, double(p.y) - y) > 1.0) { x = p.x; y = p.y; since = now; }
+			seen = now;
+			return now - since > 2000;
+		}
+		void SaveExcluded()
+		{
+			std::string out;
+			for (const auto id : g_excluded) { char t[16]; std::snprintf(t, sizeof(t), "%08X\n", id); out += t; }
+			flightsave::Section("followerexclude", out);
+		}
+		void Exclude(uptr actor)
+		{
+			const auto id = At<std::uint32_t>(actor, off::kFormId);
+			if (g_excluded.contains(id) || !RideTag(actor, true)) return;
+			g_excluded.insert(id); SaveExcluded();
+			logger::Write("OBS system=follow.ridetag event=added npc=%08X", id);
+		}
+		void ExcludedTick()
+		{
+			static unsigned load = 0;
+			std::vector<std::string> saved;
+			if (flightsave::Loaded("followerexclude", load, saved)) {
+				g_excluded.clear();
+				for (const auto& line : saved) if (const auto id = std::uint32_t(std::strtoul(line.c_str(), nullptr, 16))) g_excluded.insert(id);
+			}
+			const uptr player = Ptr(addr::kPlayerCharacterPtr);
+			if (!player || InVehicle(player)) return;
+			for (auto it = g_excluded.begin(); it != g_excluded.end();) {
+				const auto id = *it;
+				const uptr a = RefById(id);
+				const bool busy = !a || InVehicle(a) || JobOf(id) || vehicleflight::Fetching(id) ||
+					std::any_of(g_standing.begin(), g_standing.end(), [&](const StandTask& t) { return t.npc == id; }) ||
+					std::any_of(g_switches.begin(), g_switches.end(), [&](const Switch& x) { return x.npc == id; });
+				if (busy || !RideTag(a, false)) { ++it; continue; }
+				logger::Write("OBS system=follow.ridetag event=removed npc=%08X", id);
+				it = g_excluded.erase(it); SaveExcluded();
+			}
+		}
+		void ButtonTick()
+		{
+			ExcludedTick();
+			static unsigned asideLoad = 0;
+			std::vector<std::string> aside;
+			if (flightsave::Loaded("followeraside", asideLoad, aside)) { g_followOff.clear(); for (const auto& l : aside) if (const auto id = std::uint32_t(std::strtoul(l.c_str(), nullptr, 16))) g_followOff.insert(id); }
+			FollowOffTick();
+			static unsigned ownersLoad = 0;
+			std::vector<std::string> owned;
+			if (flightsave::Loaded("vehicleowners", ownersLoad, owned)) g_owners.Load(owned);
+			for (const auto& e : g_owners.list) if (vehiclehits::Wrecked(e.first)) { g_owners.Drop(e.first); flightsave::Section("vehicleowners", g_owners.Save()); break; }  // destroyed: off the list
+			static unsigned spareLoad = 0;
+			std::vector<std::string> saved;
+			if (flightsave::Loaded("followerspare", spareLoad, saved)) {  // saved mid-trip: your pick comes back
+				for (const auto& line : saved) if (!line.empty()) trafficpool::SelectGarage(std::uint32_t(std::strtoul(line.c_str(), nullptr, 16)));
+				flightsave::Section("followerspare", "");
+			}
+			if (g_spareOut) { trafficpool::SelectGarage(g_spareBack); g_spareOut = false; flightsave::Section("followerspare", ""); }
+			const ULONGLONG now = GetTickCount64();
+			for (std::size_t i = 0; i < g_switches.size();) {
+				const auto s = g_switches[i];
+				const uptr a = RefById(s.npc);
+				const bool out = a && !InVehicle(a) && !JobOf(s.npc);
+				if (out && !Seat(a, s.vehicle)) notify::Show("Your follower cannot get in");
+				if (!a || out || now - s.at > 60000) g_switches.erase(g_switches.begin() + i); else ++i;
+			}
+		}
+		// Another garage vehicle of yours, not the one you use: the nearest to them (one gone from the world still counts, far).
+		std::uint32_t SpareCar(uptr player, double x, double y, const std::vector<std::uint32_t>& taken, double& away)
+		{
+			std::uint32_t found = 0;
+			away = 1e9;
+			const std::uint32_t mine = vehicleflight::OwnRoverId();
+			std::vector<std::uint32_t> owned{ vehicleflight::LinkedOwnRoverId() };  // the game's own one is not on the garage list
+			for (const auto& g : trafficpool::Garage()) owned.push_back(g.vehicle);
+			for (const auto id : owned) {
+				if (!id || id == mine || std::find(taken.begin(), taken.end(), id) != taken.end() || Busy(id) || vehiclehits::Wrecked(id)) continue;
+				const uptr car = RefById(id);
+				if (car && (DriverOf(car, player) || VehicleOf(player) == car)) continue;
+				const auto at = car ? At<game::Vec3>(car, off::kRefPosition) : game::Vec3{};
+				const double d = car ? std::hypot(double(at.x) - x, double(at.y) - y) : 1e8;
+				if (!found || d < away) { found = id; away = d; }
+			}
+			return found;
+		}
+		void Give(std::uint32_t vehicle, std::uint32_t follower)
+		{
+			g_owners.Give(vehicle, follower);
+			flightsave::Section("vehicleowners", g_owners.Save());
+			logger::Write("OBS system=follow.owner vehicle=%08X npc=%08X event=given", vehicle, follower);
+		}
+		std::vector<std::uint32_t> OthersCars(std::uint32_t follower)  // never theirs to take
+		{
+			std::vector<std::uint32_t> out;
+			if (!features::On(features::Id::Garage)) return out;
+			for (const auto& e : g_owners.list) if (e.second != follower) out.push_back(e.first);
+			return out;
+		}
+		enum class Key { Enter, Leave, Give };
+		bool GarageOn() { return features::On(features::Id::Garage); }  // off: the list is kept and ignored
+		// Double tap: the vehicle you look at becomes theirs, or (already theirs) is taken back.
+		void GiveLooked(uptr player, uptr* gang, int n, std::uint32_t look)
+		{
+			if (!GarageOn()) { notify::Show("The garage is off"); return; }
+			const uptr car = look ? RefById(look) : 0;
+			if (!car) { notify::Show("Look at a vehicle"); return; }
+			const uptr driver = DriverOf(car, player);
+			if (vehiclehits::Wrecked(look) || (driver && !PlayerTeam(driver)) || OwnedByPerson(car)) { notify::Show("That vehicle is taken or wrecked"); return; }
+			const auto at = At<game::Vec3>(car, off::kRefPosition);
+			uptr who = 0; double best = 1e18;
+			for (int i = 0; i < n; ++i) {
+				const uptr a = gang[i];
+				if (!a || Dead(a)) continue;
+				const Job* j = nullptr;
+				for (const auto& x : g_jobs) if (x.phase != Phase::Idle && x.npc == At<std::uint32_t>(a, off::kFormId)) j = &x;
+				const auto p = At<game::Vec3>(a, off::kRefPosition);
+				const double d = InVehicle(a) == car || (j && j->vehicle == look) ? -1.0 : std::hypot(double(p.x) - at.x, double(p.y) - at.y);
+				if (d < best) { best = d; who = a; }
+			}
+			if (!who) return;
+			const auto id = At<std::uint32_t>(who, off::kFormId);
+			if (g_owners.Of(look) == id) {
+				g_owners.Drop(look); flightsave::Section("vehicleowners", g_owners.Save());
+				logger::Write("OBS system=follow.owner vehicle=%08X npc=%08X event=taken_back", look, id);
+				notify::Show("Taken back");
+			}
+			else { Give(look, id); notify::Show("That vehicle is theirs now"); }
+		}
+		void PressButton(uptr player, Key key)
+		{
+			uptr gang[32];
+			const int n = Followers(player, gang, 32);
+			if (!n) { notify::Show("No follower here"); return; }
+			const uptr yours = VehicleOf(player);
+			// The vehicle you look at (never the one you sit in).
+			const std::uint32_t cross = vehiclehits::CrosshairTarget();
+			const uptr seen = cross ? RefById(cross) : 0;
+			std::uint32_t look = seen && IsVehicle(seen) ? cross : std::uint32_t(vehiclehits::VehicleInView());
+			if (look && yours && RefById(look) == yours) look = 0;
+			if (key == Key::Give) { GiveLooked(player, gang, n, look); return; }
+			if (key == Key::Leave) look = 0;  // getting out never depends on where you look
+			const std::uint32_t last = vehicleflight::OwnRoverId();
+			std::vector<std::uint32_t> taken;
+			bool usedLast = false;
+			for (const auto& j : g_jobs) if (j.phase != Phase::Idle) taken.push_back(j.vehicle);
+			for (int i = 0; i < n; ++i) {
+				const uptr a = gang[i];
+				if (!a || Dead(a)) continue;
+				const auto id = At<std::uint32_t>(a, off::kFormId);
+				const auto them = At<game::Vec3>(a, off::kRefPosition);
+				const int doing = Engaged(player, a);
+				followerbutton::Seen s;
+				s.walking = doing == 1; s.inCar = doing == 2; s.waiting = doing == 3;
+				std::uint32_t nearCar = 0, spare = 0, own = 0;
+				auto barred = taken; for (const auto v : OthersCars(id)) barred.push_back(v);
+				if (const uptr car = look ? RefById(look) : 0) {
+					const Job* mineJob = JobOf(id);
+					const bool theirs = InVehicle(a) == car || (mineJob && mineJob->vehicle == look);
+					const bool free = !DriverOf(car, player) && !vehiclehits::Wrecked(look) && !Busy(look) && !OwnedByPerson(car) &&
+						std::find(taken.begin(), taken.end(), look) == taken.end();
+					s.lookFree = !theirs && free;
+					s.lookBad = !theirs && !free;
+				}
+				if (key == Key::Enter && !doing && !InVehicle(a) && !JobOf(id)) {
+					const uptr car = last ? RefById(last) : 0;
+					const auto at_ = car ? At<game::Vec3>(car, off::kRefPosition) : them;
+					s.lastUsable = !usedLast && LastCarUsable(player, last) && std::find(barred.begin(), barred.end(), last) == barred.end();
+					s.lastAway = car ? std::hypot(double(at_.x) - them.x, double(at_.y) - them.y) : 1e9;
+					const auto cell = At<uptr>(a, off::kRefParentCell);
+					s.canSummon = cell && At<uptr>(cell, off::kCellWorldspace);
+					spare = SpareCar(player, them.x, them.y, barred, s.spareAway);
+					s.spare = spare != 0;
+					auto notMine = barred; notMine.push_back(last);
+					nearCar = FreeCarNear(player, them.x, them.y, notMine);
+					s.nearFree = nearCar != 0;
+					for (const auto v : GarageOn() ? g_owners.Cars(id) : std::vector<std::uint32_t>{}) {  // their own: the nearest that can be used now
+						const uptr theirs = RefById(v);
+						if (std::find(taken.begin(), taken.end(), v) != taken.end() || Busy(v) || vehiclehits::Wrecked(v)) continue;
+						if (theirs ? DriverOf(theirs, player) != 0 || VehicleOf(player) == theirs : !InGarage(v)) continue;
+						const auto p = theirs ? At<game::Vec3>(theirs, off::kRefPosition) : game::Vec3{};
+						const double d = theirs ? std::hypot(double(p.x) - them.x, double(p.y) - them.y) : 1e8;
+						if (!own || d < s.ownAway) { own = v; s.ownAway = d; }
+					}
+					s.own = own != 0;
+				}
+				else if (!doing) continue;  // on foot and not in our hands: nothing to leave or change
+				const auto act = key == Key::Enter ? followerbutton::Enter(s) : followerbutton::Leave(s);
+				Job* j = JobOf(id);
+				if (act != followerbutton::Act::Nothing) std::erase_if(g_switches, [&](const Switch& x) { return x.npc == id; });  // the newest press wins
+				if (act != followerbutton::Act::Nothing && act != followerbutton::Act::Refuse && act != followerbutton::Act::NoCar && act != followerbutton::Act::CallOff) Exclude(a);
+				switch (act) {
+				case followerbutton::Act::GetInOwn:
+					if (Seat(a, own)) { taken.push_back(own); notify::Show("Getting in"); }
+					else notify::Show("Your follower cannot get in");
+					break;
+				case followerbutton::Act::FetchOwn:
+					vehicleflight::FetchCar(id, own); taken.push_back(own); notify::Show("Fetching their vehicle");
+					break;
+				case followerbutton::Act::GetInLast:
+				case followerbutton::Act::GetInNear: {
+					const std::uint32_t car = act == followerbutton::Act::GetInLast ? last : nearCar;
+					if (Seat(a, car)) { taken.push_back(car); usedLast = usedLast || car == last; }
+					else notify::Show("Your follower cannot get in");
+					break;
+				}
+				case followerbutton::Act::GetInLooked:
+				case followerbutton::Act::GetInSpare: {
+					const std::uint32_t car = act == followerbutton::Act::GetInLooked ? look : spare;
+					if (Seat(a, car)) {
+						taken.push_back(car);
+						notify::Show("Getting in");
+					}
+					else notify::Show("Your follower cannot get in");
+					break;
+				}
+				case followerbutton::Act::SummonSpare:
+					vehicleflight::FetchCar(id, spare); taken.push_back(spare); notify::Show("Fetching a spare vehicle");
+					break;
+				case followerbutton::Act::Refuse: notify::Show("That vehicle is taken or wrecked"); break;
+				case followerbutton::Act::Nothing:
+					if (key == Key::Enter && doing) notify::Show(doing == 2 ? "Already in. Hold to get out" : "Already on the way");
+					break;
+				case followerbutton::Act::Summon:
+					vehicleflight::FetchCar(id, last); usedLast = true; taken.push_back(last);
+					notify::Show("Fetching their vehicle");
+					break;
+				case followerbutton::Act::Switch:
+				case followerbutton::Act::CallOff:
+					if (act == followerbutton::Act::Switch) {
+						std::erase_if(g_switches, [&](const Switch& x) { return x.npc == id; });
+						g_switches.push_back({ id, look, GetTickCount64() });
+						taken.push_back(look);
+						if (doing == 2) goto getOut;  // seated: out first, ButtonTick boards them
+					}
+					else std::erase_if(g_switches, [&](const Switch& x) { return x.npc == id; });
+					if (doing == 3) vehicleflight::CancelFetch(id);
+					else if (j) { pilotquest::Release(j->pilot - 1); Set(*j, Phase::Idle); j->order = 0; }
+					notify::Show(act == followerbutton::Act::Switch ? "Changing vehicle" : "Called off");
+					break;
+				case followerbutton::Act::GetOut: {
+				getOut:
+					const uptr car = InVehicle(a);
+					if (InCombat(a)) Calm(a);
+					if (j && j->phase == Phase::Following && act == followerbutton::Act::Switch) {  // stop here and out, not over to you
+						const auto q = At<game::Vec3>(car, off::kRefPosition);
+						SetCrewOrder(j->vehicle, CrewOrder::Follow);
+						j->ordered = true; j->stallAt = 0; j->comeAt = 0; j->joinOnFoot = false; j->getOut = j->landing = true; j->comeX = q.x; j->comeY = q.y;
+					}
+					else if (j && j->phase == Phase::Following) {
+						SetCrewOrder(j->vehicle, CrewOrder::Follow);
+						j->ordered = true; j->comeAt = 0; j->stallAt = 0;
+						if (PlayerAboard()) {  // you are driving: they stop where they are
+							const auto q = At<game::Vec3>(car, off::kRefPosition);
+							j->joinOnFoot = false; j->getOut = j->landing = true; j->comeX = q.x; j->comeY = q.y;
+						}
+						else { j->getOut = false; j->joinOnFoot = true; Recall(15000); }  // they drive up to you and get out
+					}
+					else if (car) {
+						if (j) Set(*j, Phase::Idle);
+						const auto q = At<game::Vec3>(car, off::kRefPosition);
+						std::erase_if(g_standing, [&](const StandTask& t) { return t.npc == id; });
+						g_standing.push_back({ id, At<std::uint32_t>(car, off::kFormId), 0, GetTickCount64(), q.x, q.y, q.z });
+					}
+					notify::Show(act == followerbutton::Act::Switch ? "Changing vehicle" : "Getting out");
+					break;
+				}
+				case followerbutton::Act::NoCar: notify::Show("No vehicle for your follower"); break;
+				default: break;
+				}
+				logger::Write("OBS system=follow.button npc=%08X act=%d doing=%d last=%08X last_away=%.0f near=%08X", id, int(act), doing, last, s.lastAway, nearCar);
+			}
+		}
+
+	}
+
+	// The one follower key: tap does what its label says, double tap changes the stance, hold calls them back.
+	void FollowerOrdersTick()
+	{
+		static ULONGLONG at = 0;
+		const ULONGLONG now = GetTickCount64();
+		const uptr player = Ptr(addr::kPlayerCharacterPtr);
+		if (!player) return;
+		PostsTick(player);
+		ButtonTick();
+		const bool tap = bindings::Triggered(bindings::Action::FollowerOrder), held = bindings::Triggered(bindings::Action::FollowerCome),
+			twice = bindings::Triggered(bindings::Action::FollowerStance);
+		if (!tap && !held && !twice && now - at < 150) return;
+		at = now;
+		uptr gang[32];
+		const int n = Followers(player, gang, 32);
+		bool engaged = false;
+		for (int i = 0; i < n; ++i) engaged = engaged || (!Dead(gang[i]) && Engaged(player, gang[i]));
+		g_prompt.tap = !n ? "" : engaged ? "Hold: get out" : "Get in";
+		g_prompt.attackOnDouble = false;
+		g_prompt.picked = 0;
+		if (twice) PressButton(player, Key::Give);
+		else if (held) PressButton(player, Key::Leave);
+		else if (tap) PressButton(player, Key::Enter);
+	}
+
+	void BoardFollower(std::uint32_t npc, std::uint32_t vehicle)
+	{
+		const uptr player = Ptr(addr::kPlayerCharacterPtr), a = RefById(npc);
+		if (!player || !a) return;
+		if (!vehicle) {  // the nearest car: theirs went back to you
+			const auto at = At<game::Vec3>(a, off::kRefPosition);
+			std::vector<std::uint32_t> taken = OthersCars(npc); taken.push_back(vehicleflight::OwnRoverId());
+			vehicle = FreeCarNear(player, at.x, at.y, taken);
+		}
+		if (!Seat(a, vehicle)) notify::Show("Your follower cannot get in");
+	}
+
+	FollowerPrompt CurrentFollowerPrompt() { return g_prompt; }
+
+	namespace
+	{
+		constexpr std::uint32_t kModCrimeGold = 0x020480B0;  // Faction.ModCrimeGold native (vm, stack, faction, amount, violent)
+
+		// People (not the player or followers, alive, on foot) in the loaded cells within `range` metres of the point.
+		int PeopleNear(uptr player, double x, double y, double range, uptr* out, int max, bool team)
+		{
+			int n = 0;
+			__try {
+				const uptr tes = Ptr(addr::kTESPtr);
+				if (!player || !tes) return 0;
+				const auto entries = At<uptr*>(tes, off::kTESGridCells);
+				const auto cells = std::min<std::uint32_t>(At<std::uint32_t>(tes, off::kTESGridCount), 64u);
+				for (std::uint32_t i = 0; entries && i < cells; ++i) {
+					const uptr e = entries[i];
+					if (!e) continue;
+					const auto state = At<std::uint32_t>(e, off::kGridEntryState);
+					if ((((state & 0x70000000u) + 0xD0000000u) & 0xEFFFFFFFu) != 0) continue;
+					const uptr cell = At<uptr>(e, off::kGridEntryCell);
+					if (!cell) continue;
+					const auto loaded = At<std::uint8_t>(cell, off::kCellState);
+					if (loaded != 9 && loaded != 10) continue;
+					uptr* refs = nullptr; std::uint32_t count = 0;
+					if (!runtimecells::References(cell, refs, count)) continue;
+					for (std::uint32_t k = 0; k < count && k < 8192 && n < max; ++k) {
+						const uptr r = refs[k];
+						if (!r || r == player || !IsActorRef(r)) continue;
+						const auto p = At<game::Vec3>(r, off::kRefPosition);
+						if (std::hypot(p.x - x, p.y - y) > range || Dead(r) || InVehicle(r) || (!team && PlayerTeam(r))) continue;
+						out[n++] = r;
+					}
+				}
+			}
+			__except (EXCEPTION_EXECUTE_HANDLER) {}
+			return n;
+		}
+
+		uptr CrimeFactionOf(uptr actor)
+		{
+			__try { return EngineFn<uptr (*)(uptr)>(kCrimeFaction)(actor); }
+			__except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
+		}
+
+		bool AddBounty(uptr faction, int amount)
+		{
+			__try {
+				EngineFn<void (*)(uptr, std::uint32_t, uptr, int, char)>(kModCrimeGold)(0, 0, faction, amount, 0);
+				return true;
+			}
+			__except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+		}
+
+		bool Sees(uptr who, uptr car, std::uint32_t carId)
+		{
+			const auto a = At<game::Vec3>(who, off::kRefPosition), c = At<game::Vec3>(car, off::kRefPosition);
+			if (std::hypot(a.x - c.x, a.y - c.y) < 8.0) return true;
+			const float from[] = { a.x, a.y, a.z + 1.7f }, to[] = { c.x, c.y, c.z + 1.0f };
+			return environment::ClearShot(At<std::uint32_t>(who, off::kFormId), 0, carId, from, to);
+		}
+
+		bool InGarage(std::uint32_t id)
+		{
+			for (const auto& car : trafficpool::Garage()) if (car.vehicle == id) return true;
+			return false;
+		}
+
+		// You just got into a car that was nobody's: someone with a crime faction who sees it reports it.
+		void ReportTake(uptr player, uptr car, std::uint32_t id)
+		{
+			const int amount = int(GetPrivateProfileIntW(L"Crime", L"vehicleTheftBounty", 500, fvopaths::Settings().c_str()));
+			if (amount <= 0) return;
+			uptr people[64];
+			const auto p = At<game::Vec3>(car, off::kRefPosition);
+			const int n = PeopleNear(player, p.x, p.y, 30.0, people, 64, false);
+			for (int i = 0; i < n; ++i) {
+				const uptr faction = CrimeFactionOf(people[i]);
+				if (!faction || AreHostile(player, people[i]) || !Sees(people[i], car, id)) continue;
+				const bool done = AddBounty(faction, amount);
+				logger::Write("OBS system=crime event=vehicle_theft vehicle=%08X witness=%08X faction=%08X bounty=%d added=%d", id,
+					At<std::uint32_t>(people[i], off::kFormId), At<std::uint32_t>(faction, off::kFormId), amount, int(done));
+				if (done) notify::Show("Vehicle theft witnessed: %d bounty", amount);
+				return;
+			}
+			logger::Write("OBS system=crime event=vehicle_theft_unseen vehicle=%08X people=%d", id, n);
+		}
+
+	}
+
+	void CrimeTick()
+	{
+		static ULONGLONG at = 0, settled = 0; static std::uint32_t was = 0;
+		if (!features::On(features::Id::Garage)) { settled = 0; return; }  // Garage system off: no theft rules
+		const ULONGLONG now = GetTickCount64();
+		if (now - at < 250) return;
+		const bool gap = now - at > 5000;  // loading screens and menus stop the tick: start over, charge nothing
+		at = now;
+		const uptr player = Ptr(addr::kPlayerCharacterPtr);
+		if (!player) { settled = 0; return; }
+		const uptr car = InVehicle(player);
+		const std::uint32_t id = car ? At<std::uint32_t>(car, off::kFormId) : 0;
+		if (gap || !settled) { settled = now; was = id; return; }
+		if (id && id != was && now - settled > 30000 && passenger::RidingVehicle() != id && !g_crimeCharged.count(id) && !InGarage(id) &&
+			id != vehicleflight::OwnRoverId() && !OwnedByPerson(car) && !OwnedByPlayer(car) && !realvehicles::PlayersOrOwn(id)) {
+			g_crimeCharged.insert(id);
+			ReportTake(player, car, id);
+		}
+		was = id;
+	}
+
+	namespace
+	{
+		constexpr std::uint32_t kAddItem = 0x02067EA0, kRemoveItem = 0x0207E130, kCountItem = 0x0205F0C0;  // ObjectReference natives
+		constexpr std::uint32_t kKeyLocal = 0xE00;  // FVO_NPCPilots.esm: one item per abandon::kKeyNames
+		struct ScriptForm { uptr form; std::uint16_t type; };  // the script variable the natives take (type 0 = a form)
+
+		int ItemCount(uptr who, uptr item)
+		{
+			ScriptForm v{ item, 0 };
+			__try { return EngineFn<int (*)(uptr, ScriptForm*, char, std::uintptr_t, std::uint32_t)>(kCountItem)(who, &v, 0, 0, 0); }
+			__except (EXCEPTION_EXECUTE_HANDLER) { return -1; }
+		}
+		void GiveItem(uptr who, uptr item)
+		{
+			ScriptForm v{ item, 0 };
+			__try { EngineFn<char (*)(uptr, std::uint32_t, uptr, ScriptForm*, int, char)>(kAddItem)(0, 0, who, &v, 1, 1); }
+			__except (EXCEPTION_EXECUTE_HANDLER) {}
+		}
+		void TakeItem(uptr who, uptr item, int count)
+		{
+			ScriptForm v{ item, 0 };
+			__try { EngineFn<char (*)(uptr, std::uint32_t, uptr, ScriptForm*, int, char, uptr)>(kRemoveItem)(0, 0, who, &v, count, 1, 0); }
+			__except (EXCEPTION_EXECUTE_HANDLER) {}
+		}
+	}
+
+	void GarageKeyTick()
+	{
+		static ULONGLONG at = 0, loaded = 0; static unsigned load = 0; static std::set<int> held; static std::string saved;
+		static ULONGLONG gave[abandon::kKeyNameCount] = {};
+		if (!features::On(features::Id::Garage)) return;  // Garage system off: the keys and their record stay as they are
+		const ULONGLONG now = GetTickCount64();
+		std::vector<std::string> lines;
+		if (flightsave::Loaded("keys", load, lines)) {  // which keys this save had handed out
+			held.clear(); saved.clear(); loaded = now; for (auto& t : gave) t = 0;
+			for (const auto& line : lines) held.insert(std::atoi(line.c_str()));
+		}
+		if (now - at < 2000 || !loaded || now - loaded < 40000) return;  // after the garage list has settled
+		at = now;
+		const uptr player = Ptr(addr::kPlayerCharacterPtr);
+		if (!player || !GetPrivateProfileIntW(L"Keys", L"enabled", 1, fvopaths::Settings().c_str())) return;
+		const auto file = runtimeforms::LoadedPlugin("FVO_NPCPilots.esm");
+		if (!file) return;
+		std::uint32_t car[abandon::kKeyNameCount] = {};
+		for (const auto& g : trafficpool::Garage())
+			for (int k = 0; k < abandon::kKeyNameCount; ++k) if (g.name == abandon::kKeyNames[k]) car[k] = g.vehicle;
+		for (int k = 0; k < abandon::kKeyNameCount; ++k) {
+			const uptr item = runtimeforms::Lookup(runtimeforms::RuntimeId(file, kKeyLocal + k));
+			if (!item) return;  // an older copy of the plugin without keys
+			const int count = ItemCount(player, item);
+			if (count < 0) return;
+			if (!car[k]) {
+				if (count > 0) TakeItem(player, item, count);
+				held.erase(k);
+				continue;
+			}
+			if (count > 1) TakeItem(player, item, count - 1);
+			if (count > 0) { held.insert(k); gave[k] = 0; continue; }
+			if (gave[k] && now - gave[k] < 60000) continue;  // the game adds it a moment later; never pile them up
+			const bool used = held.count(k) != 0;  // you had it and now you don't: it was used
+			GiveItem(player, item);
+			gave[k] = now;
+			held.erase(k);  // counted again once it is really in the inventory
+			if (used) {
+				trafficpool::SelectGarage(car[k]);
+				vehicleflight::RequestSummon();
+				notify::Show("Summoning %s", abandon::kKeyNames[k]);
+			}
+			logger::Write("OBS system=keys event=%s name=%s vehicle=%08X", used ? "used" : "given", abandon::kKeyNames[k], car[k]);
+		}
+		std::string out;
+		for (const int k : held) out += "keys=" + std::to_string(k) + "\n";
+		if (out != saved) { saved = out; flightsave::Section("keys", out); }
+	}
+
+	int FollowerStatuses(FollowerStatus* out, int max)
+	{
+		const uptr player = Ptr(addr::kPlayerCharacterPtr);
+		if (!player || !out || max <= 0) return 0;
+		uptr gang[32];
+		const int n = Followers(player, gang, 32);
+		int written = 0;
+		for (int i = 0; i < n && written < max; ++i) {
+			const uptr a = gang[i];
+			if (!a) continue;
+			auto& f = out[written++] = FollowerStatus{};
+			f.id = At<std::uint32_t>(a, off::kFormId);
+			std::snprintf(f.name, sizeof(f.name), "%s", BaseName(a)[0] ? BaseName(a) : "Follower");  // never a form id on screen
+			float share = 1.0f;
+			if (Dead(a)) f.health = 0.0f;
+			else if (vehiclehits::ActorHealthShare(a, share)) f.health = share;
+			const uptr car = InVehicle(a);
+			if (car) f.vehicleHealth = vehiclehits::HealthShare(At<std::uint32_t>(car, off::kFormId));
+			int order = 0; const char* doing = vehicleflight::Fetching(f.id) ? "Fetching vehicle" : nullptr;
+			for (const auto& j : g_jobs) if (j.phase != Phase::Idle && j.npc == f.id) { order = j.order; if (j.phase == Phase::Boarding) doing = "Getting in"; else if (j.joinOnFoot || j.getOut) doing = "Getting out"; }
+			if (doing) { f.order = doing; continue; }
+			switch (CrewOrder(order)) {
+			case CrewOrder::Follow: f.order = "Following"; break;
+			case CrewOrder::Marker: f.order = "To marker"; break;
+			case CrewOrder::Hold: f.order = "Waiting"; break;
+			case CrewOrder::Recall: f.order = "Coming"; break;
+			case CrewOrder::Cover: f.order = "Covering"; break;
+			case CrewOrder::Guard: f.order = "Guarding"; break;
+			default: f.order = Dead(a) ? "Down" : InCombat(a) ? "Fighting" : "With you"; break;
+			}
+		}
+		return written;
+	}
+
+	// Continuity (2026-12-26): a follower driving your vehicle on an order is kept in the save's record and sent again after a load.
+	// Saved cars the game renumbered on load are found again (vehiclerecord Match); their records move to the new number.
+	static void MatchSavedCars(bool justLoaded)
+	{
+		static ULONGLONG since = 0, at = 0;
+		const ULONGLONG now = GetTickCount64();
+		if (justLoaded) since = now;
+		if (now - at < 250) return;
+		at = now;
+		static thread_local world::Snapshot snap;
+		if (!world::Vehicles(snap)) return;
+		const uptr player = Ptr(addr::kPlayerCharacterPtr);
+		const uptr mine = player ? InVehicle(player) : 0;
+		const std::uint32_t mineId = mine ? At<std::uint32_t>(mine, off::kFormId) : 0;
+		std::vector<vehiclerecord::Table::Seen> seen;
+		for (std::uint32_t i = 0; i < snap.count && i < world::kMaxVehicles; ++i) {
+			const auto& v = snap.v[i];
+			if (v.formId) seen.push_back({ v.formId, v.baseId, v.pos[0], v.pos[1], v.pos[2], v.formId == mineId });
+		}
+		std::lock_guard record(vehiclerecord::Lock());
+		auto& records = vehiclerecord::Records();
+		if (since && now - since < 30000) {
+			std::vector<std::uint32_t> old;
+			for (const auto& [id, c] : records.cars) if (c.loaded && (id >> 24) == 0xFF) old.push_back(id);
+			for (const auto id : old) {
+				const std::uint32_t to = records.Match(id, seen);
+				if (!to) continue;
+				records.Rename(id, to);
+				g_owners.Rename(id, to); flightsave::Section("vehicleowners", g_owners.Save());
+				logger::Write("OBS system=continuity.match vehicle=%08X was=%08X reason=renumbered_by_the_load", to, id);
+			}
+		}
+		for (const auto& s : seen) if (auto* c = records.Find(s.id); c && (!c->base || c->base == s.base)) { c->base = s.base; c->at[0] = s.x; c->at[1] = s.y; c->at[2] = s.z; c->haveAt = true; }
+	}
+
+	void Continuity()
+	{
+		using Saved = vehiclerecord::Table::Order;
+		if (!flightsave::Ready()) return;
+		static std::vector<Saved> pending; static unsigned load = 0; static ULONGLONG since = 0, at = 0;
+		const ULONGLONG now = GetTickCount64();
+		std::vector<std::string> lines;
+		const bool justLoaded = flightsave::Loaded("job", load, lines);
+		if (justLoaded) since = now;
+		MatchSavedCars(justLoaded);
+		if (justLoaded || (since && now - since < 3000 && now - at >= 1000)) {  // (read again: a car may have got its new number)
+			std::lock_guard record(vehiclerecord::Lock()); pending = vehiclerecord::Records().Orders();
+		}
+		if (now - at < 1000) return;
+		at = now;
+		for (std::size_t i = 0; i < pending.size();) {
+			const auto s = pending[i];
+			const uptr actor = RefById(s.npc), vehicle = RefById(s.vehicle);
+			const char* how = PilotFor(s.vehicle) ? "already_driven" : now - since > 30000 ? "gave_up" : nullptr;
+			if (!how && actor && vehicle) {
+				for (auto& j : g_jobs) {
+					if (!SlotFree(j, s.vehicle)) continue;
+					j.pilot = int(&j - g_jobs) + 1;
+					if (StartWalkBoard(&j, actor, vehicle)) {
+						j.order = s.order; how = "restored";
+						if (s.x != 0 || s.y != 0) { j.orderX = s.x; j.orderY = s.y; j.orderZ = std::numeric_limits<double>::quiet_NaN(); }
+						else if (s.order == int(CrewOrder::Guard)) j.order = int(CrewOrder::Follow);  // no spot on record: never send it to 0,0
+					}
+					break;
+				}
+			}
+			if (!how) { ++i; continue; }
+			logger::Write("OBS system=continuity.job vehicle=%08X driver=%08X order=%d event=%s", s.vehicle, s.npc, s.order, how);
+			pending.erase(pending.begin() + i);
+		}
+		std::vector<Saved> orders = pending;
+		for (const auto& j : g_jobs) if (j.phase != Phase::Idle && j.phase != Phase::Settling && j.phase != Phase::Leaving && j.order) {
+			const bool spot = j.order == int(CrewOrder::Guard) || j.order == int(CrewOrder::Hold);
+			const bool finite = spot && std::isfinite(j.orderX) && std::isfinite(j.orderY);
+			orders.push_back({ j.vehicle, j.npc, j.order, finite ? j.orderX : 0.0, finite ? j.orderY : 0.0 });
+		}
+		std::lock_guard record(vehiclerecord::Lock()); vehiclerecord::Records().Orders(orders);
 	}
 
 	CrewOrder CrewOrderOf(std::uint32_t vehicleId)
@@ -8497,7 +9747,6 @@ namespace npcvehicles
 
 	void SetCrewOrder(std::uint32_t vehicleId, CrewOrder order)
 	{
-		if((order==CrewOrder::Follow||order==CrewOrder::Cover||order==CrewOrder::Recall) && !targetsession::CanFollow(vehicleId,vehicleflight::OwnRoverId()))return;
 		for (auto& j : g_jobs) {
 			if (!vehicleId || j.phase == Phase::Idle || j.vehicle != vehicleId || !j.order || (j.order == int(order) && order!=CrewOrder::Hold)) continue;
 			j.order = int(order);
@@ -8508,7 +9757,7 @@ namespace npcvehicles
 					}
 				}
 			logger::Write("NPC vehicles: [%d] crew order: %s", j.pilot, OrderText(order));
-			FollowerNotice(j.npc,order == CrewOrder::Marker ? "Your follower drives to the marker" : order == CrewOrder::Hold ? "Your follower holds position" :
+			if (order == CrewOrder::Marker || PlayerAboard()) FollowerNotice(j.npc,order == CrewOrder::Marker ? "Your follower drives to the marker" : order == CrewOrder::Hold ? "Your follower holds position" :
 				order == CrewOrder::Recall ? "Your follower brings your vehicle" : order == CrewOrder::Cover ? "Your follower covers you" : "Your follower follows you");
 		}
 	}
@@ -8522,7 +9771,7 @@ namespace npcvehicles
 			j.orderX = x; j.orderY = y; j.orderZ = z;
 			j.parked = false; j.relaunchAt = 0;
 			logger::Write("NPC vehicles: [%d] crew order: guard the point (%.0f, %.0f, %.0f)", j.pilot, x, y, z);
-			FollowerNotice(j.npc, "Your follower guards the point");
+			if (PlayerAboard()) FollowerNotice(j.npc, "Your follower guards the point");
 			set = true;
 		}
 		return set;
@@ -8559,10 +9808,10 @@ namespace npcvehicles
 			const auto vehicle=RefById(g_focusVehicle);
 			const auto driver=vehicle&&!vehiclehits::Wrecked(g_focusVehicle)?CombatDriver(vehicle):0;
 			const auto driverId=driver?At<std::uint32_t>(driver,off::kFormId):0;
-			const char* why=!player?nullptr:!vehicle?"gone":vehiclehits::Wrecked(g_focusVehicle)?"wrecked":!driver?"empty (nobody drives it)":nullptr;
+			const char* why=!player?nullptr:!vehicle?"gone":vehiclehits::Wrecked(g_focusVehicle)?"wrecked":!driver?"empty":nullptr;
 			if(why||!player){
 				logger::Write("Combat focus: vehicle %08X %s; normal target selection resumes",g_focusVehicle,why?why:"(no player)");
-				if(why)notify::Show("Focus vehicle %s | automatic targeting",why);
+				if(why)notify::Show("Focus fire off: vehicle %s",why);
 				g_focusVehicle=0;g_combatFocus=0;return 0;
 			}
 			if(driverId!=g_combatFocus){
@@ -8577,7 +9826,7 @@ namespace npcvehicles
 			Dist3(player,target)>coverfight::kChaseKeep?"out of range":nullptr;
 		if(why||!player) {
 			logger::Write("Combat focus: %08X %s; normal target selection resumes",g_combatFocus,why?why:"(no player)");
-			if(why)notify::Show("Focus target %s | automatic targeting",why);
+			if(why)notify::Show("Focus fire off: target %s",why);
 			g_combatFocus=0;g_focusVehicle=0;
 		}
 		return g_combatFocus;

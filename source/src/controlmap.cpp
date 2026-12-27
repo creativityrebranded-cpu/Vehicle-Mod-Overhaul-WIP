@@ -224,6 +224,7 @@ namespace controlmap
 		}
 		return true;
 	}
+	const char* Chars(std::uintptr_t s) { return FixedChars(s); }
 
 	int KeyFor(const char* context, const char* event, int fallback)
 	{

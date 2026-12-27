@@ -67,7 +67,7 @@ inline bool LanesAtFull(const trafficroute::Line& line,int own,double u,FvoRoadL
         const double lowBand=rightIsLow?line.edgeRight:line.edgeLeft,highBand=rightIsLow?line.edgeLeft:line.edgeRight;
         double lowest=1e300,highest=-1e300;for(int k=0;k<count;++k){lowest=std::min(lowest,out.left[k]);highest=std::max(highest,out.right[k]);}
         for(int k=0;k<count;++k){if(out.left[k]<lowest+1e-6)out.left[k]=std::min(out.right[k],out.left[k]+lowBand);if(out.right[k]>highest-1e-6)out.right[k]=std::max(out.left[k],out.right[k]-highBand);}
-        out.bandLow=lowBand;out.bandHigh=highBand;}  // the planner refuses a body past the lane edge on a side that has a band (energyplan.h Score, corridor.h)
+        out.bandLow=lowBand;out.bandHigh=highBand;}  // the planner refuses a body past the lane edge on a side that has a band (driveline.h)
     if(gap>0){double lowest=1e300,highest=-1e300;for(int k=0;k<count;++k){lowest=std::min(lowest,out.left[k]);highest=std::max(highest,out.right[k]);}
         for(int k=0;k<count;++k){if(out.left[k]>lowest+1e-6)out.left[k]+=gap;if(out.right[k]<highest-1e-6)out.right[k]-=gap;out.right[k]=std::max(out.left[k],out.right[k]);}}
     return true;

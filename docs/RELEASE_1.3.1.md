@@ -7,11 +7,12 @@ installing it. 1.3.0 (tag v1.3.0) was packaged on 2026-11-21 and never published
 
 NEW: SCRIPT MODE
 - One button in the Traffic Manager (F7 / F8), next to Help and Readme. Saved in settings.ini ([traffic] scriptMode, default off).
-- In Script mode a car on its wheels on a drive lane takes the route's line as its plan (planenergy::ScriptFollow): no candidate
-  search, no avoidance arcs, no recovery routine (back up, K-turn, turn to lane). Speed = the lane speed (bend and crest caps),
-  0 under a lane hold or stop line, and one stop rule: the first point along the line ahead where its body would touch a scene
-  solid limits the speed to sqrt(2 x brake x distance left). Edge bands are not obstacles (the path is taken as perfect). Hover
-  lanes keep the normal planner with the sensors off. Trace: plan.script.
+- SD-2 (2026-11-22, replaces the first ScriptFollow plan): in Script mode a car on its wheels (or on a drive-only stretch) is not
+  planned at all. No energy plan job, no candidates, no avoidance, no recovery (back up, K-turn, turn to lane). It drives the route's
+  centre line with the normal path follower and pedals (src/scriptdrive.h). The centre line bends only round Hazard boxes (the same
+  detour the rail uses), or the car stops short of one when no detour fits. Speed = the lane speed (bend cap), 0 under a lane hold or
+  stop line; it waits behind a vehicle or a person whose known box touches the line ahead and never steers round them. Flight-only
+  lanes keep the normal planner with the sensors off. Traces: plan.script event=drive_start/drive_end/drive.
 - Every vehicle's World takes only the hazard boxes you place, the known positions of other vehicles (each one's
   own box is its avoid distance) and people. Ray hits, the coarse map's band cells and kept boxes, the clear-path sweep, the
   look-ahead probe rays, the field slice and volume beams, contact inferences and the radar are all off. Floors still come from

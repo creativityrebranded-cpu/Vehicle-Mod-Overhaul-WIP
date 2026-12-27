@@ -43,4 +43,34 @@ inline std::pair<double,double> Project(double s,double h,double depth,double tu
     const double x=s*std::cos(turn)+depth*std::sin(turn),z=-s*std::sin(turn)+depth*std::cos(turn);
     return {cx+x*scale,cy-h*scale+z*scale*.35};
 }
+// ---- 2026-12-27 design match: outlines shared by the game and the UI preview ----
+using Outline2 = std::vector<std::pair<double,double>>;
+// A four-cornered box (clockwise) with rounded corners, as points.
+inline Outline2 RoundQuad(const Outline2& q,double r,int steps=5) {
+    Outline2 o;const std::size_t n=q.size();
+    for(std::size_t i=0;i<n;++i){
+        const auto c=q[i],a=q[(i+n-1)%n],b=q[(i+1)%n];
+        const double la=std::hypot(a.first-c.first,a.second-c.second),lb=std::hypot(b.first-c.first,b.second-c.second);
+        const double ta=std::min(r,la/2)/std::max(la,1e-9),tb=std::min(r,lb/2)/std::max(lb,1e-9);
+        const std::pair<double,double> p0{c.first+(a.first-c.first)*ta,c.second+(a.second-c.second)*ta},p1{c.first+(b.first-c.first)*tb,c.second+(b.second-c.second)*tb};
+        for(int k=0;k<=steps;++k){const double t=double(k)/steps,u=1-t;o.push_back({u*u*p0.first+2*u*t*c.first+t*t*p1.first,u*u*p0.second+2*u*t*c.second+t*t*p1.second});}
+    }
+    return o;
+}
+// The Help box: the mock-up's mild tilt (the right end rises and is a little taller) with rounded corners.
+inline Outline2 HelpOutline(double x,double y,double w,double h,double s) {
+    return RoundQuad({{x,y+1*s},{x+w,y-2*s},{x+w,y+h},{x,y+h+1*s}},12*s);
+}
+// Ellipse from angle a0 to a1 (radians, y down): the soft shades behind the top tools and along the bottom edge.
+inline Outline2 Ellipse(double cx,double cy,double rx,double ry,double a0,double a1,int steps=40) {
+    Outline2 o;for(int i=0;i<=steps;++i){const double a=a0+(a1-a0)*i/steps;o.push_back({cx+rx*std::cos(a),cy+ry*std::sin(a)});}return o;
+}
+// A route's file name as words for the screen ("lc_sky_north_south" -> "Sky north south"); the id itself never changes.
+inline std::string PlainName(const std::string& id) {
+    std::string s=id;
+    if(s.size()>3&&(s[0]=='l'||s[0]=='L')&&(s[1]=='c'||s[1]=='C')&&s[2]=='_')s.erase(0,3);
+    for(char& c:s){if(c=='_')c=' ';else if(c>='A'&&c<='Z')c=char(c-'A'+'a');}
+    if(!s.empty()&&s[0]>='a'&&s[0]<='z')s[0]=char(s[0]-'a'+'A');
+    return s.empty()?id:s;
+}
 }

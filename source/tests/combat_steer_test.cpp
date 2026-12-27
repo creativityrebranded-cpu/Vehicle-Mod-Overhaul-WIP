@@ -128,15 +128,6 @@ int main()
         check(o.x > 0 && o.y > o.x, "the smoother turns gradually (no jitter)");
     }
     {
-        Agent a = At(0, 0, 0, 10);
-        const Commands c = ToCommands(a, { 20, 20, 2 });
-        check(c.yawRate > 0 && c.throttle > 0 && c.vertical > 0 && std::isnan(c.pitch), "commands: turn right, speed up, climb");
-        const V3 aim{ -50, 50, 13 };
-        const Commands c2 = ToCommands(a, { 0, 20, 0 }, &aim);
-        check(c2.yawRate < 0 && c2.pitch > 0, "an aim point turns the nose onto it (yaw and pitch)");
-        check(ToCommands(a, { 0, 50, 0 }).gear == 4 && ToCommands(a, { 0, 10, 0 }).gear == 2, "the gear follows the wanted speed");
-    }
-    {
         FakeWorld tw; tw.plateauX = 30; tw.plateauH = 20;
         Agent a = At(0, 0, 20, 0); double at = 0;
         check(!SafeAhead(a, { 20, 0, 0 }, tw, 2.5, &at) && at > 1.0, "the safety check sees terrain within 2.5 s");

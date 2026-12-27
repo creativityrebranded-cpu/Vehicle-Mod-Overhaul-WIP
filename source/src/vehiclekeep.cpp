@@ -3,7 +3,6 @@
 #include "pairlease.h"
 #include "pairpass.h"
 #include "passscene.h"
-#include "roadtrial.h"
 #include "renderwatch.h"
 #include "addresses.h"
 #include "fvopaths.h"
@@ -505,7 +504,7 @@ namespace vehiclekeep
             std::unordered_map<std::uint32_t,double> distances;
             std::vector<trafficlod::Demand> demand;
             MEMORYSTATUSEX mem{};mem.dwLength=sizeof(mem);
-            if(GlobalMemoryStatusEx(&mem))g_pressure.Sample(now,std::min(mem.ullAvailPhys>>20,mem.ullAvailPageFile>>20),0);
+            if(GlobalMemoryStatusEx(&mem))g_pressure.Sample(now,mem.ullAvailPageFile>>20,0);
             // One conservative all-direction view. Native local and foreign Full
             // LOD cost no new slot. Held traffic is protected, even over budget.
             unsigned protectedCount=0;
@@ -668,7 +667,6 @@ namespace vehiclekeep
         RefView v;const auto player=Player();
         const unsigned world=player&&ReadRef(player,v)&&v.world?FormIdOf(v.world):0;
         const bool allow=g_enabled&&GetTickCount64()>=g_pauseUntil.load()&&!lifecycle::InCover();
-        roadtrial::Frame(world,allow);
         if(renderwatch::Enabled()){
             renderwatch::Roster roster{};
             if(world&&allow){
@@ -764,7 +762,6 @@ namespace vehiclekeep
 	{
 #ifndef FVO_RELEASE
         renderwatch::Reset();
-        roadtrial::Reset();
 #endif
 		{ std::lock_guard lock(g_wantedLock); g_wanted.clear(); g_roster.clear();g_withdrawn.clear(); }
 		// The held refs belong to the save being left; the loaded save decides their state, and the journal (still listing

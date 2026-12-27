@@ -1,17 +1,16 @@
-Changelog (1.4.0):
-- Updated physics engine for close and far vehicles with increased LOD.
-- Added Lite Edition for player flight only.
-- Rebuilt FOMOD into a 3-page modular installer with control presets.
-- Improved ground route snapping, corner braking, and intersection yielding.
-- Added airborne thruster visuals to all flight modes.
-- Streamlined the F7 Traffic Manager with road snapping, smoothing, distinct route line styles, and cleaner map labels.
-- Removed Crash Witnesses.
+Changelog 1.5.0:
+- Unified ground and air AI driving under one controller with smooth near and far traffic handoff.
+- Added Garage system with a vehicle picker, custom names, paint, and theft bounty rules.
+- Added one-button follower vehicle control on Up: tap to get in, hold to get out, double tap on a vehicle to give it to them or take it back.
+- Followers now bring their far vehicles out of sight without using your summon.
+- Redesigned the F7 Traffic Manager layout with cleaner panels, route snapping, smoothing, and shared default routes.
+- Reorganized Gameplay Options into grouped feature switches and key bindings with Garage and Follower toggles.
+- Updated the FOMOD installer with Garage and Follower switches, bundled follower script, and in-game-only key rebinding.
+- Retired route lights while keeping automatic cleanup for older saves.
 
 Fixes:
-- Fixed continuous Xbox controller hover rumble bug.
-- Fixed 'G' key not opening Local Map in scanner.
-- Fixed keybind menu freeze bug.
-- Fixed vehicle dismount freeze bug.
-- Fixed low-memory streaming crash under heavy far-LOD traffic.
-- Fixed persistent stop lights staying in saves after uninstall.
-- Fixed Auto Taxi prompt not showing when no map marker is set.
+- Parked and follower vehicles no longer take off to reach someone standing next to them.
+- Fixed Garage panel mouse-wheel scrolling, Summon action, controller navigation, and null-base crash guard.
+- Fixed far traffic stalling on 16 GB systems under low free RAM when commit memory is still available.
+- Fixed follower stop state across game pauses and saved hover restore when a vehicle ID is renumbered on load.
+- Fixed theft tracking and follower state reset across save loads.

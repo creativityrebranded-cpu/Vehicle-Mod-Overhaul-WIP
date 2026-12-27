@@ -27,6 +27,7 @@ struct Shape {
     std::uint32_t owner = 0;
     double normalZ = 0; bool haveNormal = false;  // signed: + faces up, - faces down
     bool steerRound = true;                       // false: wait behind it (an occupied vehicle in traffic, D1)
+    bool queued = false;                          // a car standing for a stop, its turn or a queue: it goes again, nobody passes it
     int support = 1;                              // fix B: ray hits that agree on this spot (World counts them; 1 = this hit alone)
     int layer = -1;                               // world truth A: the game's collision layer of a ray hit (-1 unknown)
     bool tireClimb = false;                       // World: measured loose-object height is within half a tire; Speed owns its limit

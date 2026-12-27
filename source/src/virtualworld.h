@@ -52,4 +52,22 @@ namespace virtualworld
 		out.airRoute = prevAirHint;
 		return out;
 	}
+
+	// The body's tilt from the road under its front, rear and sides (nose up and left side up are positive).
+	struct Attitude { bool ok = false; double pitch = 0.0, roll = 0.0; };
+	inline Attitude QueryAttitude(double x, double y, double roadZ, double heading, double halfLength, double halfWidth)
+	{
+		const double fx = std::sin(heading), fy = std::cos(heading), rx = fy, ry = -fx;
+		const auto f = QueryFloor(x + fx * halfLength, y + fy * halfLength, roadZ);
+		const auto b = QueryFloor(x - fx * halfLength, y - fy * halfLength, roadZ);
+		const auto r = QueryFloor(x + rx * halfWidth, y + ry * halfWidth, roadZ);
+		const auto l = QueryFloor(x - rx * halfWidth, y - ry * halfWidth, roadZ);
+		Attitude out{};
+		for (const auto* s : { &f, &b, &r, &l })
+			if (!s->haveRoad || std::fabs(s->roadZ - roadZ) > 1.5) return out;
+		out.ok = true;
+		out.pitch = std::atan2(f.roadZ - b.roadZ, 2.0 * halfLength);
+		out.roll = std::atan2(l.roadZ - r.roadZ, 2.0 * halfWidth);
+		return out;
+	}
 }

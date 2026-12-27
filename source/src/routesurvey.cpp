@@ -68,12 +68,21 @@ bool ReadText(const std::filesystem::path& p, std::string& out) {
 }
 double Ms(const LARGE_INTEGER& a, const LARGE_INTEGER& b) { static LARGE_INTEGER q{}; if (!q.QuadPart) QueryPerformanceFrequency(&q); return 1000.0 * double(b.QuadPart - a.QuadPart) / double(q.QuadPart); }
 
+// Which step made a slow update (2026-12-26: 64 updates over 10 ms in one run).
+void Slow(const char* step, const LARGE_INTEGER& from) {
+    LARGE_INTEGER now{}; QueryPerformanceCounter(&now); const double ms = Ms(from, now);
+    if (ms >= 4.0) logger::Write("OBS system=world.survey event=slow step=%s ms=%.1f", step, ms);
+}
+// The survey's to-do list is made one route a frame (it was all made in one go).
+trafficdata::Data g_routeData; std::vector<Job> g_scan; std::size_t g_planRoute = 0; bool g_planning = false;
+int g_fails = 0; std::uint32_t g_passesDone = 0;
+
 // The jobs for one sweep: every lane of this world's routes, every metre, within kRadius of (px, py).
 void Plan(const std::string& world, double px, double py) {
     g_jobs.clear(); g_next = 0; g_pass = Pass{}; g_runs.clear();
-    std::vector<Job> scan;
+    g_scan.clear(); g_planRoute = 0; g_planning = false;
     // Reading every route file took 10-18 ms in one frame (02:56 run), outside the ray budget. Only read again when a file changed.
-    static trafficdata::Data d; static std::filesystem::file_time_type newest{}; static std::wstring dir; static int files = -1;
+    trafficdata::Data& d = g_routeData; static std::filesystem::file_time_type newest{}; static std::wstring dir; static int files = -1;
     try {
         const std::wstring now = trafficprofile::Routes(); std::filesystem::file_time_type latest{}; int count = 0;
         for (const auto& e : std::filesystem::directory_iterator(now)) { if (!e.is_regular_file() || e.path().extension() != ".ini") continue; ++count; latest = std::max(latest, e.last_write_time()); }
@@ -87,7 +96,16 @@ void Plan(const std::string& world, double px, double py) {
             logger::Write("OBS system=world.survey event=routes_read files=%d reason=route_files_changed", count);
         }
     } catch (const std::exception& error) { files = -1; logger::Write("OBS system=world.survey event=routes_unread reason=%s", error.what()); return; }
-    for (const auto& r : d.routes) {
+    g_planning = true;
+}
+
+// One slice of the list; the sweep's rays start once the whole list is made.
+void PlanStep(const std::string& world) {
+    const trafficdata::Data& d = g_routeData; std::vector<Job>& scan = g_scan; const double px = g_cx, py = g_cy;
+    LARGE_INTEGER from{}, t{}; QueryPerformanceCounter(&from);
+    for (bool first = true; g_planRoute < d.routes.size(); first = false) {
+        QueryPerformanceCounter(&t); if (!first && Ms(from, t) >= kFrameMs) { Slow("plan", from); return; }
+        const auto& r = d.routes[g_planRoute++];
         if (!trafficdata::SameWorld(d, r.world, world)) continue;
         const auto line = trafficroute::Build(r); if (line.error) continue;
         ++g_pass.routes;
@@ -126,6 +144,7 @@ void Plan(const std::string& world, double px, double py) {
     g_pass.samples = int(g_jobs.size());
     logger::Write("OBS system=world.survey event=start world=%s routes=%d lanes=%d rays_planned=%d centre=%.0f,%.0f radius_m=%.0f reason=after_load_or_moved",
         world.c_str(), g_pass.routes, g_pass.lanes, g_pass.samples, px, py, kRadius);
+    g_planning = false; Slow("plan", from);
 }
 
 void Work() {
@@ -180,12 +199,18 @@ void Work() {
     }
     QueryPerformanceCounter(&now);
     const double ms = Ms(a, now); g_pass.ms += ms; if (ms > g_pass.worstFrameMs) g_pass.worstFrameMs = ms;
+    // Nothing has answered at all: the area is not loaded, so the rest of the pass is not worth casting.
+    if (g_pass.rays >= 256 && g_pass.noWorld == g_pass.rays) g_next = g_jobs.size();
     if (g_next >= g_jobs.size() && (g_pass.faults || g_pass.noWorld * 2 > g_pass.rays)) {
         // A pass the rays did not answer measured nothing. It must never read as clear road: keep what we have and try again.
         logger::Write("OBS system=world.survey event=abandoned rays=%d no_world=%d faults=%d reason=rays_not_answering_kept_the_last_measurement", g_pass.rays, g_pass.noWorld, g_pass.faults);
-        g_retryAt = GetTickCount64() + 3000; g_jobs.clear(); g_next = 0;
+        static constexpr unsigned long long kWait[] = { 3000, 10000, 30000 };
+        g_retryAt = GetTickCount64() + kWait[g_fails < 3 ? g_fails : 2]; ++g_fails; g_jobs.clear(); g_next = 0;
     }
     else if (g_next >= g_jobs.size()) {
+        g_fails = 0; ++g_passesDone;
+        LARGE_INTEGER done{}; QueryPerformanceCounter(&done);
+        struct Timed { LARGE_INTEGER from; ~Timed() { Slow("done", from); } } timed{ done };
         std::size_t cells = 0; int rows = 0, withSolids = 0, noWay = 0, told = 0, solids = 0;
         { std::unique_lock lk(g_lock); cells = g_store.cells.size();
             auto& sweep = g_sweep.Write();
@@ -218,43 +243,61 @@ void NoteFloor(double x, double y, double z, double nz) {
 // Ground routes are laid on the surface and written back (trafficground.h): after the road shapes of this place are read,
 // never while the route editor is open (it rewrites the file from memory), at most every 10 s until nothing moves.
 void SnapGroundRoutes(const std::string& world) {
-    static ULONGLONG at = 0; const ULONGLONG now = GetTickCount64();
-    if (now < at) return;
-    at = now + 10000;
+    static ULONGLONG at = 0; static std::string solved; static std::vector<std::filesystem::path> todo;
+    const ULONGLONG now = GetTickCount64();
+    if (now < at && todo.empty()) return;
     if (routeedit::MapOpen(2000) || routeedit::PhotoOpen() || !roadshapes::Settled()) return;
+    LARGE_INTEGER from{}; QueryPerformanceCounter(&from);
     try {
+        if (todo.empty()) {
+            at = now + 10000;
+            // The permanent routes are copied over the working ones, so both are solved. Only when the world, a route file or
+            // the measured ground (a finished survey) changed: reading and solving every file each 10 s caused the hitches.
+            std::string mark = world + '|' + std::to_string(g_passesDone);
+            std::vector<std::filesystem::path> files;
+            for (const auto& dir : { trafficprofile::PermanentDir(), std::wstring(trafficprofile::Routes()) })
+                if (!dir.empty()) for (const auto& e : std::filesystem::directory_iterator(dir)) {
+                    if (!e.is_regular_file() || e.path().extension() != ".ini") continue;
+                    files.push_back(e.path());
+                    mark += '|' + std::to_string(e.last_write_time().time_since_epoch().count()) + ':' + std::to_string(e.file_size());
+                }
+            if (mark == solved) return;
+            solved = mark; todo = std::move(files);
+            return;
+        }
         const trafficground::Lookup surface = [](double x, double y, double zRef, double window, double& z) {
             worldroad::Road road; if (!worldroad::At(x, y, zRef, window, road)) return false; z = road.z; return true; };
-        // The permanent routes are copied over the working ones, so both are solved.
-        std::vector<std::filesystem::directory_entry> files;
-        for (const auto& dir : { trafficprofile::PermanentDir(), std::wstring(trafficprofile::Routes()) })
-            if (!dir.empty()) for (const auto& e : std::filesystem::directory_iterator(dir)) files.push_back(e);
-        for (const auto& e : files) {
-            if (!e.is_regular_file() || e.path().extension() != ".ini") continue;
-            std::string text; if (!ReadText(e.path(), text)) continue;
-            const auto r = trafficground::Rewrite(text, e.path().filename().string(), world, surface);
-            if (!r.moved) continue;
-            const auto keep = std::filesystem::path(e.path().wstring() + L".before-ground");
-            std::error_code ec; if (!std::filesystem::exists(keep, ec)) std::filesystem::copy_file(e.path(), keep, ec);
-            if (ec) { logger::Write("OBS system=world.ground event=unwritten file=%s reason=no_backup", e.path().filename().string().c_str()); continue; }
-            { std::ofstream f(e.path(), std::ios::binary | std::ios::trunc); f.write(text.data(), std::streamsize(text.size())); }
-            logger::Write("OBS system=world.ground event=snapped file=%s routes=%d points=%d without_surface=%d", e.path().filename().string().c_str(), r.routes, r.moved, r.unknown);
+        const auto path = todo.back(); todo.pop_back();
+        std::string text; if (!ReadText(path, text)) return;
+        const auto r = trafficground::Rewrite(text, path.filename().string(), world, surface);
+        if (r.moved) {
+            const auto keep = std::filesystem::path(path.wstring() + L".before-ground");
+            std::error_code ec; if (!std::filesystem::exists(keep, ec)) std::filesystem::copy_file(path, keep, ec);
+            if (ec) logger::Write("OBS system=world.ground event=unwritten file=%s reason=no_backup", path.filename().string().c_str());
+            else {
+                { std::ofstream f(path, std::ios::binary | std::ios::trunc); f.write(text.data(), std::streamsize(text.size())); }
+            logger::Write("OBS system=world.ground event=snapped file=%s routes=%d points=%d without_surface=%d", path.filename().string().c_str(), r.routes, r.moved, r.unknown);
+            }
         }
-    } catch (const std::exception& error) { logger::Write("OBS system=world.ground event=failed reason=%s", error.what()); }
+        Slow("ground_routes", from);
+    } catch (const std::exception& error) { todo.clear(); logger::Write("OBS system=world.ground event=failed reason=%s", error.what()); }
 }
 void Tick(bool loading) {
     g_mainThread.store(GetCurrentThreadId(), std::memory_order_relaxed);  // the frame task's thread: CastNow is allowed here
     g_frame.fetch_add(1, std::memory_order_relaxed);
-    if (loading) { g_wasLoading = true; g_jobs.clear(); g_next = 0; return; }
+    if (loading) { g_wasLoading = true; g_jobs.clear(); g_next = 0; g_planning = false; return; }
     char w[256]{}; if (!FVO_WorldName(w, sizeof w)) return;  // interiors / no player
     double px = 0, py = 0; if (!PlayerAt(px, py)) return;
     SnapGroundRoutes(w);
     const bool newWorld = g_world != w;
     if (newWorld) { std::unique_lock lk(g_lock); g_store.Clear(); g_sweep.Clear(); g_noWay.clear(); g_world = w; }
     const bool retry = g_retryAt && GetTickCount64() >= g_retryAt;
-    if (g_next >= g_jobs.size() && (retry || newWorld || g_wasLoading || (!g_retryAt && std::hypot(px - g_cx, py - g_cy) > kMoveAgain))) {
+    // A wait after a failed pass ends early once you have moved somewhere else.
+    if (newWorld) g_planning = false;
+    if (g_next >= g_jobs.size() && (!g_planning || newWorld) && (retry || newWorld || g_wasLoading || std::hypot(px - g_cx, py - g_cy) > kMoveAgain)) {
         g_wasLoading = false; g_retryAt = 0; g_cx = px; g_cy = py; Plan(g_world, px, py);
     }
+    if (g_planning) { PlanStep(g_world); return; }
     if (g_next < g_jobs.size()) {
         const auto physics = vehiclediag::PhysicsChangeCount();
         if (physics != g_physicsSeen) {

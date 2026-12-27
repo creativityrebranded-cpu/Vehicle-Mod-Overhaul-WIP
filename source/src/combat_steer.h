@@ -7,7 +7,7 @@
 // full"): Reynolds' steering behaviours, the whole set, combined by a prioritized truncated weighted sum (Reynolds 1999, Buckland "Programming Game AI
 // by Example" ch. 3). Every behaviour returns a steering force (m/s^2, a wanted change of velocity); Combine adds them in priority order with their
 // weights until the agent's max force is used up and drops the rest; Integrate turns the force into a desired velocity (clamped to max speed),
-// Smooth low-passes heading and speed over ~0.2 s, ToCommands makes yaw rate / throttle / strafe / vertical / pitch for vehicleflight, and
+// Smooth low-passes heading and speed over ~0.2 s, and
 // SafeAhead is the terrain check (a desired velocity that hits terrain within 2.5 s loses to the autopilot's own planner).
 // Pure logic: the world (nav map lines of sight, solids, ground) comes in through the World interface. x/y horizontal, z up; heading h faces
 // (sin h, cos h). Tests: tests/combat_steer_test.cpp.
@@ -319,33 +319,6 @@ struct Smoother
     }
 };
 // Flight commands from a desired velocity (and an optional aim: the nose on a point instead of along the velocity).
-struct Commands
-{
-    double yawRate = 0, throttle = 0, strafe = 0, vertical = 0;
-    double pitch = std::numeric_limits<double>::quiet_NaN();  // NaN: leave the attitude to the autopilot
-    int gear = 2;
-    bool brake = false;
-};
-inline Commands ToCommands(const Agent& a, V3 desired, const V3* aimPoint = nullptr)
-{
-    Commands c;
-    const double sp = Len2D(desired);
-    double wantHeading = sp > 1.0 ? HeadingOf(desired) : a.heading;
-    if (aimPoint) {
-        const V3 to = *aimPoint - a.pos;
-        wantHeading = HeadingOf(to);
-        c.pitch = std::clamp(std::atan2(to.z, std::max(5.0, Len2D(to))), -0.6, 0.6);
-    }
-    c.yawRate = std::clamp(2.5 * Wrap(wantHeading - a.heading), -a.maxTurn, a.maxTurn);
-    const V3 f = Fwd(a.heading), r = Right(a.heading);
-    const double wantF = Dot(desired, f), wantR = Dot(desired, r), haveF = Dot(a.vel, f), haveR = Dot(a.vel, r);
-    c.throttle = std::clamp((wantF - haveF) / 6.0 + wantF / std::max(1.0, a.maxSpeed) * 0.3, -1.0, 1.0);
-    c.strafe = std::clamp((wantR - haveR) / 5.0, -1.0, 1.0);
-    c.brake = wantF < haveF - 8.0 && haveF > 3.0;
-    c.vertical = std::clamp(desired.z, -8.0, 8.0);
-    c.gear = sp > 45.0 ? 4 : sp > 17.0 ? 3 : 2;
-    return c;
-}
 // The terrain safety check: false when flying `desired` for `seconds` meets a solid or the ground (the autopilot's planner then wins).
 inline bool SafeAhead(const Agent& a, V3 desired, const World& w, double seconds = 2.5, double* hitAt = nullptr)
 {

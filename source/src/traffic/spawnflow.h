@@ -74,20 +74,28 @@ inline constexpr bool Apply(PlaceState& s, PlaceEvent e) {
     }
     return false;
 }  // a release lands asynchronously: only a lasting combination counts
-inline Window WindowNow(int screen, bool reset, bool panelCover) {
+// Playing: open too, for spots the player cannot see (UnseenSpot): a road that lost a car fills again before the next loading screen.
+inline Window WindowNow(int screen, bool reset, bool panelCover, bool playing = false) {
     Window w; w.cover = screen >= 2;
     if (!screen) { w.why = "no_screen"; return w; }
+    if (screen == 1 && playing) { w.open = true; w.why = "unseen_in_play"; return w; }
     if (!spawnrule::Open(screen, reset)) { w.why = screen == 1 ? "in_play" : "map_without_x"; return w; }
     if (screen == 2 && !panelCover) { w.why = "x_panel_not_covering"; return w; }
     w.open = true; w.why = screen == 3 ? "loading_screen" : "x_panel";
     return w;
 }
 
+// In play a car is made only where nobody can see it arrive. exposure: 1 in sight, 2 out of sight, 0 not known yet (asked again).
+inline constexpr double unseenNearM = 80.0, unseenFarM = 300.0;  // nearer it would be heard and met at once; farther its cell is not loaded
+inline bool UnseenSpot(int exposure, double metres) { return exposure == 2 && metres >= unseenNearM && metres <= unseenFarM; }
+
 // ---------- 2 Census: the one state per pair ----------
 // The traffic part of the driving design's Owner Record (planowner::Table, Owner::Traffic). World = a stronger owner (player, job,
 // combat) or the world itself (dead, out on the ground); traffic does nothing to it.
 enum class Life : int { None, Born, Proving, Driving, Recovering, Broken, World, Retiring, Gone };
 inline const char* Name(Life l) { constexpr const char* n[]{ "none", "born", "proving", "driving", "recovering", "broken", "world", "retiring", "gone" }; return n[int(l)]; }
+// A real driver is asked for once the car is near enough and the ground under it is loaded (-1: the core cannot say, so ask and see).
+inline bool AskForDriver(double distance, double range, int loaded) { return distance <= range && loaded != 0; }
 // Census rejects transitions the flow never makes, so a bug shows as a refused change in the Ledger, not as a silent state.
 inline bool Allowed(Life from, Life to) {
     if (from == to) return true;
@@ -194,13 +202,17 @@ inline bool FloorAt(const fieldbox::Box& b, double x, double y, double& z) {
 }
 // Simple traffic step 1 (2026-12-19): the spot's height is the route's own. Inside its tile box: that box's floor plane; otherwise (no box,
 // or a lane point the picked tile does not hold) the lane point's height. A height source only, never a refusal: the box no longer decides.
-inline Site SimpleSite(bool haveBox, const FvoFieldBoxV1& raw, Pose lane, double originAbove) {
+// 2026-12-26: a box floor far from the lane counts only where there is ground at that height (ground(z)). One box lay 27 m below its road and a
+// car was made there; another was 7 m below a line that itself hangs above the ground, and was right.
+inline constexpr double kBoxOffLane = 4.0;
+template <class Ground> Site SimpleSite(bool haveBox, const FvoFieldBoxV1& raw, Pose lane, double originAbove, Ground&& ground) {
     Site r; r.pose = lane;
     if (!std::isfinite(lane.x) || !std::isfinite(lane.y) || !std::isfinite(lane.z) || !std::isfinite(lane.heading)) { r.why = "invalid_lane_point"; return r; }
     r.floor = lane.z; r.why = "lane_point_height";
     fieldbox::Box b; double floor = 0;
     if (haveBox && fieldboxapi::ToBox(raw, b) && FloorAt(b, lane.x, lane.y, floor) &&
-        std::fabs(fieldbox::Local(b, { lane.x, lane.y, floor }).y) <= b.halfLength + .01) {
+        std::fabs(fieldbox::Local(b, { lane.x, lane.y, floor }).y) <= b.halfLength + .01 &&
+        (std::fabs(floor - lane.z) <= kBoxOffLane || ground(floor))) {
         r.floor = floor; r.defaultBox = fieldboxapi::IsDefault(raw); r.why = r.defaultBox ? "default_box_floor" : "authored_box_floor";
     }
     r.pose.z = r.floor + originAbove + rules::dropMargin;
@@ -218,6 +230,13 @@ struct ObservedWait {
         at=now;
     }
 };
+// A seat signal may disappear in the same frame as the cell. Only a
+// continuously observed local dismount transfers a traffic car to the world.
+inline bool GroundExit(ObservedWait& wait,bool missingSeat,bool models,bool body,bool standing,
+                       bool local,bool play,unsigned long long now){
+    wait.Observe(missingSeat && models && body && standing && local,play,now);
+    return wait.elapsed>=2500;
+}
 inline bool SeatAttemptSpent(int reply,bool pending) {return !pending&&reply!=-3&&reply!=1;}
 enum class Verdict : int { Proving, Healthy, Recovering, Broken, World };
 inline bool UncontrolledDescent(double side, double drop, unsigned long long ms) {
@@ -259,6 +278,7 @@ struct Facts {
     const char* fault = nullptr;                                               // a fact seen at a step: no body, fell, floating
     bool spotFailed = false;                                                   // ST-C: failed two imperceptible spot tests (core FVO_SpotTestV1)
     bool misplaced = false;                                                    // ST-A3: off its lane or tipped at the arrival settle check
+    bool canRejoin = false; // an owned fleet chassis, not stock or a world-owned actor
     const char* badWhy = nullptr;                                              // PF-1: which self-report made a driving pair bad (null: the core record)
 };
 // SR-3 Demand: a new pair only when its route has trip room left beyond the pairs of that route still being proved. left < 0: unknown
@@ -272,6 +292,9 @@ inline Judgement Judge(const Facts& f) {
     if (f.outOnGround) return { Verdict::World, Life::World, "driver_out_on_the_ground" };
     if (f.gaveUp) return { Verdict::Broken, Life::Broken, "gave_up" };
     if (f.fault) return { Verdict::Broken, Life::Broken, f.fault };
+    if (f.canRejoin && (f.misplaced || f.spotFailed || f.bad))
+        return { Verdict::Recovering, Life::Recovering, f.misplaced ? "rejoin_misplaced" :
+            f.spotFailed ? "rejoin_spot" : f.badWhy ? f.badWhy : "rejoin_lane" };
     if (f.spotFailed) return { Verdict::Broken, Life::Broken, "failed_spot_test" };
     if (f.misplaced) return { Verdict::Broken, Life::Broken, "misplaced_at_arrival" };
     if (f.bad) return f.badWaitOver ? Judgement{ Verdict::Broken, Life::Broken, f.badWhy ? f.badWhy : "did_not_recover" } : Judgement{ Verdict::Recovering, Life::Recovering, f.badWhy ? f.badWhy : "recovering" };

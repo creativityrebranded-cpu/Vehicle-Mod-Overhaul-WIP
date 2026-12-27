@@ -258,7 +258,7 @@ void ItemsTick(const trafficdata::Route* r) {
 // ---- HV-4: the drive preview ----
 void ItemsStartPreview(const trafficdata::Route& r) {
     // Removal 2026-11-14: Test records the real cars' tracks on this route from now on (drawn thin white). The simulated drive of the old
-    // branch planner is gone with that planner; the energy plan's chosen path shows on a selected car instead.
+    // branch planner is gone with that planner; the driving's chosen path shows on a selected car instead.
     g_items.tracks.clear(); g_items.previewRoute = r.name; g_items.previewAt = GetTickCount64(); g_items.previewOn = true;
     PreviewTrace("route=%s event=start reason=test_pressed_tracks_recorded", r.name.c_str());
     Status("Test: recording the real cars' tracks on this route.");

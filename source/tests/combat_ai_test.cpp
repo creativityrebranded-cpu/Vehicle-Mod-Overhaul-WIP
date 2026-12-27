@@ -32,9 +32,8 @@ int main()
         State st; Output o;
         Situation s = Fight(0, 0, 0, 20, 0, 60, 0, 15);  // right behind it
         Tick(st, s, w, sw, o);
-        check(o.changed && std::strstr(o.log, "engage") && o.useCommands, "first tick: an engage decision, logged, flown by commands");
+        check(o.changed && std::strstr(o.log, "engage"), "first tick: an engage decision, logged");
         check(o.aim && o.fire, "behind it with a solution: aim and fire");
-        check(o.cmd.yawRate == o.cmd.yawRate && std::fabs(o.cmd.yawRate) < 0.5, "the nose stays on it");
         s.now += 50; Tick(st, s, w, sw, o);
         check(!o.changed, "the same situation: no new log line");
     }
@@ -52,14 +51,8 @@ int main()
         Situation s = Fight(0, 0, 0, 25, 0, 200, 0, 0);
         w.wallY = 30;  // terrain rising 30 m ahead
         Tick(st, s, w, sw, o);
-        check(!o.useCommands, "the steering would meet terrain within 2.5 s: the planner's carrot wins");
+        check(o.terrainBlocked, "the steering would meet terrain within 2.5 s: the planner's carrot wins");
         w.wallY = 1e9;
-    }
-    {
-        State st; Output o; Switches off = sw; off.steering = false;
-        Situation s = Fight(0, 0, 0, 20, 0, 60, 0, 15);
-        Tick(st, s, w, off, o);
-        check(!o.useCommands && std::hypot(o.carrot.x, o.carrot.y) >= 50.0, "steering switched off: only the carrot");
     }
     {
         State st; Output o;
@@ -139,7 +132,7 @@ int main()
         s.me.unit.body.pos = spot; s.me.unit.body.vel = {};
         s.me.unit.body.heading = steer::HeadingOf(s.foe.unit.body.pos-spot);
         for (int i=0;i<120;++i) { s.now+=50; Tick(st,s,w,options,o); }
-        check(o.hold && steer::Len(o.carrot-spot)<1e-6 && o.speed<0.01 && !o.useCommands,
+        check(o.hold && steer::Len(o.carrot-spot)<1e-6 && o.speed<0.01,
             "at the firing lane: no minimum cruise speed or orbit and no altitude creep");
         Situation flank=s; flank.role=brain::Role::Flanker; flank.roleSlot=1;
         State fs; Output fo; Tick(fs,flank,w,options,fo);
@@ -174,7 +167,7 @@ int main()
         for(int i=0;i<12;++i)s.others[i].pos={500.0+10*i,500,5};
         s.others[11].pos=spot+V3{1,0,0};
         s.now+=50; Tick(st,s,w,options,o);
-        check(o.avoiding&&o.useCommands,"a collision threat after the eighth snapshot entry overrides a firing hold");
+        check(o.avoiding,"a collision threat after the eighth snapshot entry overrides a firing hold");
         Situation support=Fight(0,0,0,0,0,60,0,0); support.weapon.range=30; support.role=brain::Role::Overwatch;
         State os; Tick(os,support,w,options,o);
         check(o.hold&&steer::Len(o.carrot-support.foe.unit.body.pos)<30,"overwatch against a vehicle also respects short weapon range");

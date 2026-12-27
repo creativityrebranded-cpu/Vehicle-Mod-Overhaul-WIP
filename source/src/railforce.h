@@ -37,6 +37,8 @@ inline V3 TyreAssist(V3 v, V3 target, V3 normal, double dt) {
     return Mul(dir, added);
 }
 
+// A car below the road is brought up to it: the road's own climb or fall at this speed, plus the way still missing (.5 to 10 m/s).
+inline double LiftOnto(double below, double slopeVz) { return slopeVz + std::clamp(below * 6.0, 0.5, 10.0); }
 struct Out { V3 v; bool grounded = false, tipped = false; double slip = 0, command = 0; };
 // v: the body's velocity now; target: the wanted horizontal velocity (x, y; z ignored); forward / up: the body's axes;
 // airborne: the caller knows the car is jumping (the game's vertical boost is held);

@@ -11,7 +11,7 @@
 namespace combatai {
 using steer::V3;
 
-struct Switches { bool steering = true, dogfight = true, tactics = true, squads = true, morale = true, personality = true; };
+struct Switches { bool dogfight = true, tactics = true, squads = true, morale = true, personality = true; };
 
 struct Self
 {
@@ -75,8 +75,6 @@ struct State
 inline constexpr std::uint64_t kFactsMs = 250, kHideMs = 500;
 struct Output
 {
-    steer::Commands cmd;
-    bool useCommands = false;           // false: only the carrot (the planner flies; the terrain check failed or steering is off)
     V3 carrot; double speed = 0; bool hold = false;
     bool aim = false; V3 aimPoint;
     bool fire = false;
@@ -399,11 +397,6 @@ inline void Tick(State& st, const Situation& input, const steer::World& w, const
     }
     const bool safe = steer::SafeAhead(a, desired, w);
     out.terrainBlocked=!safe; out.avoiding=safetyActive;
-    out.useCommands = sw.steering && safe && !(firingLane && !safetyActive && steer::Len2D(lane - a.pos) < 10.0);
-    if (out.useCommands) {
-        out.cmd = steer::ToCommands(a, desired, out.aim ? &out.aimPoint : nullptr);
-        if (!std::isnan(strafe)) out.cmd.strafe = strafe;
-    }
     st.unsafeTold = !safe;
 }
 }

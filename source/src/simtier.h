@@ -15,36 +15,8 @@
 
 namespace simtier {
 
-enum class Tier : std::uint8_t {
-	Unloaded = 0,
-	NearPhysical = 1,
-	FarRail = 2
-};
-
-inline const char* Name(Tier t) {
-	switch (t) {
-	case Tier::NearPhysical: return "near_phys";
-	case Tier::FarRail:      return "far_rail";
-	default:                 return "unloaded";
-	}
-}
-
+// How often things are looked at, by distance. It decides no car's side: near or far is the handoff engine's choice (handoffledger.h).
 inline constexpr double kDefaultNearRadiusM = 160.0;
-inline constexpr double kDefaultBandM = 20.0;
-
-// Pure hysteresis decision:
-// - !hasModel -> Unloaded
-// - distM < nearRadiusM - bandM -> NearPhysical
-// - distM > nearRadiusM -> FarRail
-// - inside [nearRadiusM - bandM, nearRadiusM] -> keep prev (default NearPhysical if Unloaded)
-inline Tier Decide(Tier prev, double distM, bool hasModel, double nearRadiusM = kDefaultNearRadiusM, double bandM = kDefaultBandM) {
-	if (!hasModel) return Tier::Unloaded;
-	if (!std::isfinite(distM)) return Tier::NearPhysical;
-	const double enterNear = std::max(10.0, nearRadiusM - std::max(0.0, bandM));
-	if (distM < enterNear) return Tier::NearPhysical;
-	if (distM > nearRadiusM) return Tier::FarRail;
-	return prev == Tier::FarRail ? Tier::FarRail : Tier::NearPhysical;
-}
 
 // Adaptive Havok sweep budget: full 30 Hz + side sweep for player, off-corridor, or obstacle-present NPCs;
 // clean pre-baked corridor NPCs drop to 15 Hz (<=90 m) or 10 Hz center-only (>90 m) with zero visual pop-in.
@@ -78,7 +50,6 @@ struct VehicleEntry {
 	double distM = 0.0;
 	bool has3D = false;
 	bool playerOwned = false;
-	Tier tier = Tier::Unloaded;
 };
 
 struct FrameContext {
@@ -91,7 +62,6 @@ struct FrameContext {
 	std::uint32_t count = 0;
 	std::array<VehicleEntry, kMaxEntries> entries{};
 	std::unordered_map<std::uint32_t, std::uint32_t> indexById;
-	std::unordered_map<std::uint32_t, Tier> prevTier;
 
 	// Proof-of-work counters
 	std::atomic<std::uint64_t> builds{0};
@@ -106,7 +76,6 @@ struct FrameContext {
 		havePlayer = false;
 		count = 0;
 		indexById.clear();
-		prevTier.clear();
 		tierNear.store(0, std::memory_order_relaxed);
 		tierRail.store(0, std::memory_order_relaxed);
 		tierUnloaded.store(0, std::memory_order_relaxed);
@@ -125,13 +94,8 @@ struct FrameContext {
 
 	void Add(std::uint32_t id, std::uintptr_t ref, const float pos[3], const float vel[3], bool has3D, bool playerOwned) {
 		if (!id || count >= kMaxEntries) return;
-		// 2D horizontal distance so flying above New Atlantis keeps visible city cars below on continuous NearPhysical (no mid-air Rail flips).
+		// 2D horizontal distance so flying above New Atlantis counts the cars below as near.
 		const double d = havePlayer ? std::hypot(double(pos[0]) - playerPos[0], double(pos[1]) - playerPos[1]) : 0.0;
-		const auto prevIt = prevTier.find(id);
-		const Tier prev = prevIt != prevTier.end() ? prevIt->second : Tier::Unloaded;
-		const Tier next = playerOwned ? (has3D ? Tier::NearPhysical : Tier::Unloaded)
-		                              : Decide(prev, d, has3D, colliderRadiusM, kDefaultBandM);
-		prevTier[id] = next;
 		VehicleEntry& e = entries[count];
 		e.vehicleId = id;
 		e.ref = ref;
@@ -140,7 +104,6 @@ struct FrameContext {
 		e.distM = d;
 		e.has3D = has3D;
 		e.playerOwned = playerOwned;
-		e.tier = next;
 		indexById[id] = count;
 		++count;
 	}
@@ -148,9 +111,9 @@ struct FrameContext {
 	void Finish() {
 		std::uint32_t nNear = 0, nRail = 0, nUnl = 0;
 		for (std::uint32_t i = 0; i < count; ++i) {
-			if (entries[i].tier == Tier::NearPhysical) ++nNear;
-			else if (entries[i].tier == Tier::FarRail) ++nRail;
-			else ++nUnl;
+			if (!entries[i].has3D) ++nUnl;
+			else if (entries[i].distM > colliderRadiusM) ++nRail;
+			else ++nNear;
 		}
 		tierNear.store(nNear, std::memory_order_relaxed);
 		tierRail.store(nRail, std::memory_order_relaxed);

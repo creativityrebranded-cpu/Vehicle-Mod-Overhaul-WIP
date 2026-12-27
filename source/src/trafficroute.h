@@ -767,9 +767,9 @@ inline bool RestoredLaneOffset(const Line& l, const Trip& t, Vec position, doubl
     dz=position.z-p.z;
     return std::isfinite(xy)&&std::isfinite(dz);
 }
-inline bool RejoinIfDisplaced(const Line& l, Trip& t, Vec position) {
+inline bool RejoinIfDisplaced(const Line& l, Trip& t, Vec position,double tolerance=kReach) {
     double xy=0,dz=0;
-    if(!RestoredLaneOffset(l,t,position,xy,dz)||(xy<kReach&&std::fabs(dz)<kReach))return false;
+    if(!RestoredLaneOffset(l,t,position,xy,dz)||(xy<tolerance&&std::fabs(dz)<tolerance))return false;
     t.leg=Leg::Join;
     return true;
 }

@@ -301,13 +301,8 @@ namespace world
 			const bool cachedSameRoot = c != g_cache.end() && c->second.have && c->second.root == root && !relocated;
 			bool farTraffic = false;
 			if (!playerOwned && cachedSameRoot && player) {
-				if (const auto* ctxPrev = simtier::Context().Find(id)) {
-					farTraffic = ctxPrev->tier == simtier::Tier::FarRail;
-				} else {
-					const auto rp = At<game::Vec3>(r, off::kRefPosition);
-					const double nearCut = std::max(60.0, simtier::Context().colliderRadiusM - simtier::kDefaultBandM);
-					farTraffic = std::hypot(double(rp.x) - playerPos.x, double(rp.y) - playerPos.y) > nearCut;
-				}
+				const auto rp = At<game::Vec3>(r, off::kRefPosition);
+				farTraffic = std::hypot(double(rp.x) - playerPos.x, double(rp.y) - playerPos.y) > 140.0;  // how often to look, nothing else
 			}
 			// Far (>140 m) non-player vehicles with an unchanged 3D root only need a full scene/body walk every 250 ms
 			// (position, heading and velocity are still read every frame).

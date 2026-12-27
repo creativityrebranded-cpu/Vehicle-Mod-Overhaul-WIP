@@ -9,27 +9,27 @@
 namespace roadnetwork {
 using Vec=trafficdata::Vec;
 namespace rules {
-constexpr double approachReach=60, waitAging=5, reservationGrace=3;
+constexpr double approachReach=60;
 constexpr double stopMargin=3, holdDistance=1, stopBand=2, stoppedSpeed=.3;
 constexpr double approachFresh=1, approachRefresh=.1, crossingHeight=6;
 constexpr double exitLead=12, exitRadius=8, exitHeight=4, exitBlockedSpeed=1;
 }
 struct Approach { std::string route; double u=0; Vec at; };
 struct Junction { Vec at; double radius=9; std::vector<Approach> approaches; };
-struct Request {
+// A stretch where two lanes that run against each other lie closer than two cars are wide: one direction at a time (roadbook.h).
+// from, to: in the line's own measure, from < to; a lane that runs against the line enters at `to`.
+struct Narrow { std::string route; int route_=-1, laneA=0, laneB=1; double from=0, to=0, length=0; Vec a, b; };
+inline constexpr double kMeet=2.9, kNarrowMin=3, kNarrowMax=120;  // m: two cars side by side; shorter is no stretch; longer is a road, not a narrow part
+struct Request {  // one car near a junction; who goes first: roadbook.h
     unsigned vehicle=0; int junction=-1, priority=0;
     double distance=0, stoppedFor=0, waited=0;
     bool inside=false, exitClear=true, green=true;
     routepolicy::Control control=routepolicy::Control::None;
     double stopSeconds=1;
-    bool frontOfQueue=true;
 };
 inline bool EntryReady(const Request& q) {
-    return q.frontOfQueue&&q.green&&q.exitClear&&
+    return q.green&&q.exitClear&&
         (q.control!=routepolicy::Control::Stop||q.stoppedFor>=q.stopSeconds);
-}
-inline bool MustYield(const Request& q,unsigned granted) {
-    return !q.inside&&q.distance>=0&&q.vehicle!=granted;
 }
 struct ApproachTiming {
     double since=-1,stoppedSince=-1;
@@ -38,39 +38,6 @@ struct ApproachTiming {
         if(distance>=0&&distance<=rules::stopBand&&speed<rules::stoppedSpeed){
             if(stoppedSince<0)stoppedSince=now;
         }else stoppedSince=-1;
-    }
-};
-struct Reservation { unsigned owner=0; double lastSeen=0; bool entered=false; };
-class Arbiter {
-    std::map<int,Reservation> reservations;
-public:
-    void Reset(){reservations.clear();}
-    // Whole conflict-zone reservation is intentionally conservative. It is
-    // released by observed exit, never merely by a predicted arrival time.
-    unsigned Grant(int junction,double now,const std::vector<Request>& requests) {
-        auto& r=reservations[junction];
-        const Request* owner=nullptr;
-        const Request* occupant=nullptr;
-        for(const auto& q:requests){
-            if(!q.vehicle||q.junction!=junction)continue;
-            if(q.vehicle==r.owner)owner=&q;
-            if(q.inside&&(!occupant||q.vehicle<occupant->vehicle))occupant=&q;
-        }
-        if(owner&&owner->inside){r.lastSeen=now;r.entered=true;return r.owner;}
-        if(occupant){r={occupant->vehicle,now,true};return r.owner;}
-        if(owner){
-            if(!r.entered&&owner->distance>=0&&EntryReady(*owner)){r.lastSeen=now;return r.owner;}
-            r={}; // observed outside after entry, past the approach, or lost permission
-        }else if(r.owner&&now-r.lastSeen<=rules::reservationGrace)return r.owner;
-        else r={};
-        const Request* best=nullptr;
-        for(const auto& q:requests){
-            if(!q.vehicle||q.junction!=junction||q.distance>rules::approachReach||q.distance<0||!EntryReady(q))continue;
-            const auto rank=[](const Request& a){return std::make_tuple(
-                a.priority+int(std::min(1000.0,a.waited)/rules::waitAging),a.waited,-a.distance,-std::int64_t(a.vehicle));};
-            if(!best||rank(q)>rank(*best))best=&q;
-        }
-        if(best){r={best->vehicle,now,best->inside};return best->vehicle;}return 0;
     }
 };
 inline bool Green(const routepolicy::Section& s,double seconds){
@@ -99,6 +66,19 @@ public:
         auto it=std::find_if(junctions.begin(),junctions.end(),[&](const Junction& j){return std::hypot(at.x-j.at.x,at.y-j.at.y,at.z-j.at.z)<10;});
         if(it==junctions.end()){junctions.push_back({at,9,{}});it=junctions.end()-1;}
         for(const auto& p:{a,b})if(std::none_of(it->approaches.begin(),it->approaches.end(),[&](const Approach& x){return x.route==p.route&&std::fabs(x.u-p.u)<0.1;}))it->approaches.push_back(p);
+    }
+    std::vector<Narrow> narrows; int narrowTooLong=0;
+    void FindNarrows(){
+        narrows.clear();narrowTooLong=0;
+        for(int r=0;r<int(routes.size());++r){const auto& l=lines[r];if(l.error||l.Count()<2)continue;const auto lanes=trafficroute::Lanes(l,routes[r].lanes);const double span=l.Span();
+            for(std::size_t i=0;i<lanes.size();++i)for(std::size_t j=i+1;j<lanes.size();++j){const int a=lanes[i],b=lanes[j];if(trafficroute::Direction(l,a)*trafficroute::Direction(l,b)>=0)continue;
+                Narrow n;bool open=false;Vec last;
+                auto close=[&](double u,Vec at){if(!open)return;open=false;n.to=u;n.b=at;if(n.length>kNarrowMax)++narrowTooLong;else if(n.length>=kNarrowMin)narrows.push_back(n);};
+                for(double u=0;;){const auto p=trafficroute::At(l,a,u),q=trafficroute::At(l,b,u);
+                    const bool tight=std::hypot(p.x-q.x,p.y-q.y)<kMeet&&std::fabs(p.z-q.z)<2.5&&trafficroute::Available(l,a,u)&&trafficroute::Available(l,b,u);
+                    if(tight){if(!open){open=true;n=Narrow{};n.route=routes[r].name;n.route_=r;n.laneA=a;n.laneB=b;n.from=u;n.a=p;}else n.length+=std::hypot(p.x-last.x,p.y-last.y);}else close(u,p);
+                    last=p;if(u>=span-1e-6){close(u,p);break;}u=std::min(span,u+std::clamp(2.0/trafficroute::SegmentLength(l,u),.01,1.0));}
+            }}
     }
     void Build(std::vector<trafficdata::Route> input,const std::vector<trafficdata::Link>& links){
         routes=std::move(input);lines.clear();connections.clear();junctions.clear();
@@ -131,6 +111,7 @@ public:
             if(!done.insert({a.r,a.i,b.r,b.i}).second)continue;
             Vec p;double ta=0,tb=0;if(Crossing(a.a,a.b,b.a,b.b,p,ta,tb))AddJunction(p,{routes[a.r].name,a.i+ta,p},{routes[b.r].name,b.i+tb,p});
         }}
+        FindNarrows();
     }
     // Lane-direction-aware shortest connected itinerary. Each arrival connection
     // is a separate state, so a route with multiple junctions keeps their order.

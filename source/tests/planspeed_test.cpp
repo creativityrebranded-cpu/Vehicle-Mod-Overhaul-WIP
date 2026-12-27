@@ -33,11 +33,6 @@ static double Drive(Input in, double seconds, double* finalAlong = nullptr, doub
 int main() {
     const double kL = 2.3, kB = 6.0;  // a car half length and brake for the following checks
 
-    Check(FollowingCap(2*kL,12,kL,kB)==0,"following: minimum bumper gap applies even to a moving leader");
-    Check(std::fabs(FollowingCap(2*kL+(wheelguard::reaction+8/kB)*8,8,kL,kB)-8)<1e-9,
-        "following: stable at the leader's speed and the configured headway");
-    Check(FollowingCap(25,0,kL,kB)<FollowingCap(25,10,kL,kB)&&FollowingCap(15,0,kL,kB)<FollowingCap(25,0,kL,kB),
-        "following: brake more for a nearer or stopped leader");
     {   Input in; in.want = 18; const double v = Drive(in, 8);
         Check(std::fabs(v - 18) < 1, "an open road reaches the wanted speed"); }
     {   Input in; in.speed = 18; in.want = 18; Block b; b.from = 60; b.to = 64; b.why = "wall"; in.blocks = &b; in.blockCount = 1;
@@ -67,12 +62,6 @@ int main() {
     Check(std::fabs(SlopeLimit(20, .12, .5) - 15.2) < .01, "slope: the old rule is the rule with MaxGrade .5");
     {   // Stage E: values come from the car record
         const carcap::Car car = carcap::kCar;
-        Check(FollowingCap(2*kL,0,kL,kB)==0 && FollowingCap(2*kL+1,0,kL,kB)>0, "E: standing gap is two half lengths");
-        Check(FollowingCap(30,0,3.0,kB)<FollowingCap(30,0,1.5,kB), "E: a longer car keeps a longer gap");
-        const double room=20,lead=10,h=wheelguard::reaction+lead/kB;
-        { const double bt=.5*kB*wheelguard::reaction; Check(std::fabs(FollowingCap(2*kL+room,lead,kL,kB)-(room/h<=lead?room/h:std::sqrt(bt*bt+lead*lead+kB*room)-bt))<1e-9,"E: headway = t_r + v_lead/brake, comfort brake = brake/2, one reaction before braking"); }
-        Check(FollowingCap(40,8,kL,12)>FollowingCap(40,8,kL,3),"E: better brakes follow closer");
-        { const double a=1e9; double prev=-1; bool mono=true; for(double g=2*kL;g<80;g+=.5){const double c=FollowingCap(g,10,kL,kB); if(c<prev-1e-9)mono=false; prev=c; (void)a;} Check(mono,"E: following cap grows with the gap (continuous at the steady branch)"); }
         Check(std::fabs(CornerLimit(1.0/14,car.PlanLat(1.0))-std::sqrt(car.PlanLat(1.0)*14))<1e-9,"E: corner speed uses the car's PlanLat");
         Check(CornerLimit(1.0/14,car.PlanLat(2.0))>CornerLimit(1.0/14,car.PlanLat(1.0)),"E: a grippier gear corners faster");
         Check(SlopeLimit(20,.12,car.MaxGrade(1.0))>SlopeLimit(20,.12,.5)&&SlopeLimit(20,0,car.MaxGrade(1.0))==20,"E: slope loss follows the car's MaxGrade");

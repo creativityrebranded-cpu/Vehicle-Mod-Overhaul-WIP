@@ -251,7 +251,8 @@ namespace context
 			for (std::uint32_t i = 0; i < g_snap.count && i < world::kMaxVehicles; ++i) {
 				const auto& v = g_snap.v[i];
 				if (!v.ref || v.who == world::VehicleInfo::Who::Player || v.who == world::VehicleInfo::Who::Npc) continue;
-				if (v.formId == vehicleflight::OwnRoverId() || npcvehicles::UsesVehicle(v.formId) || npcvehicles::HasDriver(v.formId) || vehicleflight::AutopilotDisabled(v.formId)) continue;
+				if (v.formId == vehicleflight::OwnRoverId() || npcvehicles::UsesVehicle(v.formId) || npcvehicles::HasDriver(v.formId) || vehicleflight::AutopilotDisabled(v.formId) ||
+					trafficpool::PlayersCar(v.formId) || trafficpool::ParkedOnPurpose(v.formId)) continue;
 				if (std::hypot(double(v.pos[0]) - pp.x, double(v.pos[1]) - pp.y) > kCivilRange) continue;
 				const auto pt = g_patrolledAt.find(v.formId);
 				if (pt != g_patrolledAt.end() && now - pt->second < kPatrolEveryMs) continue;
@@ -485,7 +486,7 @@ namespace context
 			const auto& v = g_snap.v[i];
 			if (!v.ref || v.who == world::VehicleInfo::Who::Player || v.who == world::VehicleInfo::Who::Npc) continue;
 			if (v.formId == vehicleflight::OwnRoverId() || npcvehicles::UsesVehicle(v.formId) || npcvehicles::HasDriver(v.formId) ||
-				vehicleflight::AutopilotDisabled(v.formId)) continue;
+				vehicleflight::AutopilotDisabled(v.formId) || trafficpool::PlayersCar(v.formId) || trafficpool::ParkedOnPurpose(v.formId)) continue;
 			// 2026-10-28 crashes (01:16, 01:44, both at Starfield.exe+0x1817391 in the game's AI): each time a runtime-spawned
 			// modded vehicle with no physics (a Star Wars pack balutar, base 0800080F) was nearby, and at 01:44 traffic had just sent
 			// an NPC to board it. Traffic takes any vehicle with its 3D loaded and a physics body (TrafficSafe).

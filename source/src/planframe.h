@@ -1,7 +1,7 @@
 #pragma once
-// One update's reading of a lane car for the energy plan (removal 2026-11-14): the Frame World fills, the line point, and the field
+// One update's reading of a lane car : the Frame World fills, the line point, and the field
 // tests World uses on shapes. Types and pure tests only, no decision. Moved out of the old plan runner (planrun.h, removed 2026-11-14,
-// kept outside FVO in fvo-removed-20261114/deciders); names kept so the energy plan, health and logs read the same.
+// kept outside FVO in fvo-removed-20261114/deciders); names kept so health and logs read the same.
 #include "fieldbox.h"
 #include "fieldslice.h"
 #include "planrules.h"
@@ -15,33 +15,13 @@ using planworld::Shape; using planworld::Verdict;
 
 struct LinePoint { double x = 0, y = 0, z = 0, yaw = 0; };
 
-struct Frame {
-    double now = 0, speed = 0, lateral = 0, station = 0, want = 10, sinceStart = 1e9;
-    double accel = 6, brake = 6, topSpeed = 20, lineEnd = 1e9;
+struct Frame {  // only what somebody reads
+    double now = 0, lateral = 0, want = 10, brake = 6, topSpeed = 20, lineEnd = 1e9, goalDistance = 1e9;
     planworld::Car car;
-    fieldslice::Slice slice;  // World's own record of this car's ray volume (trace and the shadow body check). The planner does not read it:
-                              // the volume reaches it as shapes (fieldvolume.h), through the one collision test.
-    bool volumeWorld = false; double volumeEnd = 0;  // the volume is this update's fixed-obstacle source, measured this far ahead
-    double volumeRange = 0;  // how far ahead the volume reaches when nothing stops its beams (its speed-scaled depth); Speed's measured-range limit
-    int travel = 1; bool hoverPossible = true, paused = false, driverSeated = true, touching = false, held = false;
-    const char* heldWhy = "";  // PD-1c: the route hold's reason (routeguidance::HeldWhy); empty: not held
-    const char* wantWhy = "";  // PD-1c: why `want` is below the car's top speed (a lane speed limit); empty: it is not
-    double aboveSurface = 0, goalDistance = 1e9, x = 0, y = 0, carBase = 0;
-    double grip = 1.0;  // GR-1: the wheels' grip multiplier (the gear's); the plan's turn speed limit (latAccel) scales with it
+    fieldslice::Slice slice;   // World's own record of this car's ray volume
+    const char* wantWhy = "";  // why `want` is below the car's top speed; empty: it is not
     planbranch::Lanes lanes;
-    double clearHeight = 0, headingError = 0; bool rearOpen = true;
-    const Branch* extra = nullptr; int extraCount = 0;  // lines from elsewhere: a navmesh path, a trail, the swept clear line
-    int sweepKnown = 0, sweepShapes = 0, sweepBand = 0; // Ledger only
-    spottest::Ask test;    // ST-A: an imperceptible spot test pulse the arbiter commits this update (inactive: none)
-    bool raysLive = true;  // source priority: with no live rays, predictions are the best evidence and may stop the car
-    // Field boxes (step 3): the chain round the car, and whether it is contained (whole car inside for fieldbox::kSettle). Faces never keep
-    // a car out; once contained, a branch that leaves the chain is out, or with no progress (D12) allowed at rules::leaveField.
-    const fieldbox::Box* field = nullptr; int fieldCount = 0; bool contained = false;
-    const char* airWhy = nullptr; const char* groundWhy = nullptr;  // G37 (travelmode.h), when this vehicle has a fresh reason
-    double facing = std::numeric_limits<double>::quiet_NaN();     // where the nose should point (combat, an arrive heading); NaN: along the line
-    bool flying = false;      // the car is in the air now (Mode starts from flight; rail only after landing)
-    bool flightLine = false;  // the plan also flies (planHover): where nothing is wanted under a point, the car's base there is the line's own z
-                              // (a 3D line), not the car's present height carried along. false: exactly as before.
+    const fieldbox::Box* field = nullptr; int fieldCount = 0; bool contained = false;  // the field boxes round the car
 };
 
 // Fix B (2026-11-07): how sure World is of a shape. Ray hits are sure when enough of them agree (Shape.support, counted by World), the

@@ -1,4 +1,5 @@
 #include "flightsave.h"
+#include "vehiclerecord.h"
 #include "trafficprofile.h"
 #include "flightsavelogic.h"
 #include "fvopaths.h"
@@ -22,12 +23,10 @@ bool g_pending = false;                 // a loaded save's record waits for the 
 flightsavelogic::Record g_request;
 std::string g_requestKey;
 unsigned long long g_firstAsk = 0;      // first PlayerTick with a world after the load
-struct Seen { double x = 0, y = 0, speed = 0; unsigned long long at = 0; };
-std::map<std::uint32_t, Seen> g_seen;          // this world's traffic, measured
-std::map<std::uint32_t, double> g_savedSpeeds; // the loaded save's, each used once
-struct Spot { double v[4]; };
-std::map<std::uint32_t, Spot> g_places;         // where empty vehicles belong
-std::unordered_set<std::uint32_t> g_loadedVehicles;  // all vehicle ids recorded in the loaded save (survives SavedSpeed erase)
+std::map<std::string, std::string> g_sections;        // this world's lines from other modules
+std::vector<std::string> g_loadedLines;               // the loaded save's lines
+unsigned g_generation = 0; bool g_ready = false;
+double g_nowX = 0, g_nowY = 0, g_requestX = 0, g_requestY = 0; bool g_requestAt = false;
 
 // The name pointers come from the game's own save and load routines; copy them under SEH so a bad pointer only costs
 // the record. No C++ objects in this function (SEH).
@@ -45,8 +44,30 @@ std::wstring Folder() { return fvopaths::Dir() + L"\\FlightStates"; }
 std::wstring FileFor(const std::string& key) { return Folder() + L"\\" + std::wstring(key.begin(), key.end()) + L".txt"; }
 }
 
-void Publish(std::uint32_t vehicle, float z, int gear) {
+void Section(const char* tag, const std::string& lines) {
     std::lock_guard lk(g_lock);
+    if (lines.empty()) g_sections.erase(tag); else g_sections[tag] = lines;
+}
+bool Loaded(const char* tag, unsigned& generation, std::vector<std::string>& values) {
+    std::lock_guard lk(g_lock);
+    if (!g_ready || generation == g_generation) return false;
+    generation = g_generation; values.clear();
+    const std::string head = std::string(tag) + "=";
+    for (const auto& line : g_loadedLines) if (line.rfind(head, 0) == 0) values.push_back(line.substr(head.size()));
+    return true;
+}
+bool Ready() { std::lock_guard lk(g_lock); return g_ready; }
+void OnLoaded() { std::lock_guard lk(g_lock); g_ready = true; }
+void Forget() {
+    std::lock_guard lk(g_lock);
+    g_now = {};
+    g_pending = false; g_firstAsk = 0; g_requestKey.clear();
+    { std::lock_guard record(vehiclerecord::Lock()); vehiclerecord::Records().cars.clear(); }
+    g_sections.clear(); g_loadedLines.clear(); ++g_generation; g_ready = true; g_requestAt = false;
+}
+void Publish(std::uint32_t vehicle, float x, float y, float z, int gear) {
+    std::lock_guard lk(g_lock);
+    g_nowX = x; g_nowY = y;
     g_now = vehicle ? flightsavelogic::Record{ vehicle, z, gear } : flightsavelogic::Record{};
 }
 
@@ -59,12 +80,9 @@ void OnSave(const char* saveName) {
     std::string speeds;
     {
         std::lock_guard lk(g_lock);
-        const auto ms = GetTickCount64();
-        for (const auto& [id, s] : g_seen)
-            if (ms - s.at < 5000 && s.speed >= 0.5) { char line[48]; std::snprintf(line, sizeof line, "speed=%08X,%.2f\n", unsigned(id), s.speed); speeds += line; }
-        for (const auto& [id, p] : g_places) {
-            char line[128]; std::snprintf(line, sizeof line, "place=%08X,%.2f,%.2f,%.2f,%.3f\n", unsigned(id), p.v[0], p.v[1], p.v[2], p.v[3]); speeds += line;
-        }
+        { std::lock_guard record(vehiclerecord::Lock()); speeds += vehiclerecord::Records().Save(GetTickCount64()); }  // every vehicle, one line each
+        for (const auto& [tag, lines] : g_sections) speeds += lines;
+        if (now.vehicle) { char line[64]; std::snprintf(line, sizeof line, "at=%.2f,%.2f\n", g_nowX, g_nowY); speeds += line; }
     }
     if (key.empty()) { logger::Write("Saved hover: save name unreadable; no record (hover %s)", now.vehicle ? "on" : "off"); return; }
     if (fvopaths::Dir().empty()) return;
@@ -78,7 +96,7 @@ void OnSave(const char* saveName) {
     CreateDirectoryW(Folder().c_str(), nullptr);
     std::ofstream out(file, std::ios::binary | std::ios::trunc);
     out << flightsavelogic::Format(now) << speeds;  // older builds read the first lines only
-    logger::Write("OBS system=traffic.speeds event=saved cars=%zu", std::size_t(std::count(speeds.begin(), speeds.end(), '\n')));
+    logger::Write("OBS system=record event=saved lines=%zu bytes=%zu", std::size_t(std::count(speeds.begin(), speeds.end(), '\n')), speeds.size());
     out.close();
     logger::Write("Saved hover: save '%s' (key %s): vehicle %08X at z %.1f, gear %d %s", raw, key.c_str(), now.vehicle, double(now.z), now.gear,
         out ? "recorded" : "NOT recorded (file write failed)");
@@ -93,20 +111,24 @@ void OnLoad(const char* saveName) {
     std::lock_guard lk(g_lock);
     g_now = {};
     g_pending = false; g_firstAsk = 0; g_requestKey = key;
-    g_seen.clear(); g_savedSpeeds.clear(); g_places.clear(); g_loadedVehicles.clear();
+    { std::lock_guard record(vehiclerecord::Lock()); vehiclerecord::Records().cars.clear(); }
+    g_sections.clear(); g_loadedLines.clear(); ++g_generation; g_ready = false; g_requestAt = false;
     if (key.empty()) { logger::Write("Saved hover: load name unreadable; the vehicle loads as before"); return; }
     std::ifstream in(FileFor(key), std::ios::binary);
     if (!in) { logger::Write("Saved hover: load '%s' (key %s): no record", raw, key.c_str()); return; }
     std::stringstream text; text << in.rdbuf();
     std::istringstream lines(text.str());
     for (std::string line; std::getline(lines, line);) {
-        unsigned id = 0; double v = 0;
-        if (std::sscanf(line.c_str(), "speed=%X,%lf", &id, &v) == 2 && id && std::isfinite(v) && v > 0 && v <= 150) { g_savedSpeeds[id] = v; g_loadedVehicles.insert(id); }
-        Spot p{};
-        if (std::sscanf(line.c_str(), "place=%X,%lf,%lf,%lf,%lf", &id, &p.v[0], &p.v[1], &p.v[2], &p.v[3]) == 5 && id &&
-            std::isfinite(p.v[0]) && std::isfinite(p.v[1]) && std::isfinite(p.v[2]) && std::isfinite(p.v[3])) { g_places[id] = p; g_loadedVehicles.insert(id); }
+        g_loadedLines.push_back(line);
+        if (std::sscanf(line.c_str(), "at=%lf,%lf", &g_requestX, &g_requestY) == 2) g_requestAt = true;
     }
-    logger::Write("OBS system=traffic.speeds event=loaded cars=%zu", g_savedSpeeds.size());
+    {
+        std::lock_guard record(vehiclerecord::Lock());
+        auto& records = vehiclerecord::Records();
+        const int cars = records.Load(g_loadedLines, GetTickCount64());
+        logger::Write("OBS system=record event=loaded vehicles=%d taken=%zu garage=%zu left=%zu traffic=%zu", cars, records.With(vehiclerecord::Took).size(),
+            records.With(vehiclerecord::Garage).size(), records.With(vehiclerecord::Empty).size(), records.With(vehiclerecord::Traffic).size());
+    }
     flightsavelogic::Record r;
     if (!flightsavelogic::Parse(text.str(), r)) { logger::Write("Saved hover: load '%s' (key %s): record unreadable; ignored", raw, key.c_str()); return; }
     g_request = r; g_pending = true;
@@ -115,38 +137,39 @@ void OnLoad(const char* saveName) {
 }
 
 void Track(std::uint32_t vehicle, double x, double y) {
-    std::lock_guard lk(g_lock);
-    auto& s = g_seen[vehicle];
+    std::lock_guard record(vehiclerecord::Lock());
+    auto& car = vehiclerecord::Records().At(vehicle);
     const auto ms = GetTickCount64();
-    if (s.at && ms - s.at < 500) return;
-    const double v = s.at && ms - s.at < 2000 ? std::hypot(x - s.x, y - s.y) * 1000.0 / double(ms - s.at) : 0.0;
-    s = { x, y, v <= 150.0 ? v : 0.0, ms };
+    if (car.seenAt && ms - car.seenAt < 500) return;
+    const double v = car.seenAt && ms - car.seenAt < 2000 ? std::hypot(x - car.seenX, y - car.seenY) * 1000.0 / double(ms - car.seenAt) : car.resume ? car.speed : 0.0;
+    car.seenX = x; car.seenY = y; car.seenAt = ms; car.speed = v <= 150.0 ? v : 0.0;
 }
 
 bool SavedSpeed(std::uint32_t vehicle, double& speed) {
-    std::lock_guard lk(g_lock);
-    const auto it = g_savedSpeeds.find(vehicle);
-    if (it == g_savedSpeeds.end()) return false;
-    speed = it->second; g_savedSpeeds.erase(it);
+    std::lock_guard record(vehiclerecord::Lock());
+    auto* car = vehiclerecord::Records().Find(vehicle);
+    if (!car || !car->resume) return false;
+    speed = car->speed; car->resume = false;
     return true;
 }
 
 void SetPlace(std::uint32_t vehicle, double x, double y, double z, double heading) {
-    std::lock_guard lk(g_lock);
-    g_places[vehicle] = { { x, y, z, heading } };
-    if (vehicle) g_loadedVehicles.insert(vehicle);
+    if (!vehicle) return;
+    std::lock_guard record(vehiclerecord::Lock());
+    auto& car = vehiclerecord::Records().At(vehicle);
+    car.place[0] = x; car.place[1] = y; car.place[2] = z; car.place[3] = heading; car.marks |= vehiclerecord::Placed;
 }
 bool Place(std::uint32_t vehicle, double (&out)[4]) {
-    std::lock_guard lk(g_lock);
-    const auto it = g_places.find(vehicle);
-    if (it == g_places.end()) return false;
-    for (int i = 0; i < 4; ++i) out[i] = it->second.v[i];
+    std::lock_guard record(vehiclerecord::Lock());
+    const auto* car = vehiclerecord::Records().Find(vehicle);
+    if (!car || !car->Is(vehiclerecord::Placed)) return false;
+    for (int i = 0; i < 4; ++i) out[i] = car->place[i];
     return true;
 }
 bool KnownVehicle(std::uint32_t vehicle) {
-    if (!vehicle) return false;
-    std::lock_guard lk(g_lock);
-    return g_loadedVehicles.count(vehicle) != 0;
+    std::lock_guard record(vehiclerecord::Lock());
+    const auto* car = vehiclerecord::Records().Find(vehicle);
+    return car && (car->loaded || car->Is(vehiclerecord::Placed));
 }
 
 bool TakeRestore(std::uint32_t driven, double z, int& gear) {
@@ -154,6 +177,9 @@ bool TakeRestore(std::uint32_t driven, double z, int& gear) {
     if (!g_pending) return false;
     const unsigned long long now = GetTickCount64();
     if (!g_firstAsk) g_firstAsk = now;
+    // The game can bring the car back under a new id (2026-12-26 04:31: FF01961E -> FF019A16, same height): same spot = same car.
+    if (driven && driven != g_request.vehicle && g_requestAt && std::hypot(g_nowX - g_requestX, g_nowY - g_requestY) < 5.0 &&
+        std::fabs(z - g_request.z) <= flightsavelogic::kMaxMove) g_request.vehicle = driven;
     const auto verdict = flightsavelogic::Decide(g_request, driven, z, now - g_firstAsk);
     if (verdict == flightsavelogic::Verdict::Wait) return false;
     g_pending = false;

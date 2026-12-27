@@ -1,4 +1,3 @@
-#include "simtier.h"
 #include "fleetrail_policy.h"
 
 #include <cmath>
@@ -31,6 +30,13 @@ int main()
         Check(gap*VisualStep(gap,22,1.6)<=2.000001,"observed jumps cannot become one visual step");
     Check(VisualStep(0.7,14,.05)==1 && VisualStep(10,0,1)==0 && VisualStep(10,12,0)==0 &&
           VisualStep(std::numeric_limits<double>::quiet_NaN(),12,1)==0,"ordinary step, stop, pause and missing pose");
+	{	int worst = 0; unsigned long long latest = 0; unsigned long long at[10]; for (auto& a : at) a = 1000;
+		for (unsigned long long now = 1067; now < 6000; now += 17) { int ran = 0;
+			for (auto& a : at) { if (now - a < 67) continue; const auto late = now - a - 67;
+				if (fleetrail::NearPilotMayWait(ran, late)) continue; if (late > latest) latest = late; a = now; ++ran; }
+			if (ran > worst && now > 1200) worst = ran; }
+		std::printf("near plans in one frame after settling %d, latest %llu ms\n", worst, latest);
+		Check(worst <= 5 && latest <= 36, "near cars that came due together spread out and none waits long"); }
     Check(!fleetrail::PilotBudgetMayYield(10,0)&&fleetrail::PilotBudgetMayYield(11,1)&&
           !fleetrail::PilotBudgetMayYield(1,1),"near work cannot starve every overflow pilot");
     using fleetrail::WaitingForPlacement;
@@ -43,16 +49,6 @@ int main()
     Check(!MayCarryVirtual(true,true,false,false,false) &&
           !MayCarryVirtual(true,false,true,false,false) &&
           !MayCarryVirtual(false,false,false,false,false), "holds, proof and player ownership take priority");
-    using simtier::Tier;
-    const auto nearTier = Tier::NearPhysical, farTier = Tier::FarRail, absent = Tier::Unloaded;
-    for (auto prior : {nearTier, farTier, absent}) {
-        Check(simtier::Decide(prior, 161, true, 160, 20)==farTier, "beyond radius goes to rail");
-        Check(simtier::Decide(prior, 139, true, 160, 20)==nearTier, "inside band returns to physics");
-        Check(simtier::Decide(prior, 150, false, 160, 20)==absent, "missing model unloads");
-        for (double d : {140., 150., 160.})
-            Check(simtier::Decide(prior, d, true, 160, 20)==(prior==farTier?farTier:nearTier), "band preserves owner at both boundaries");
-    }
-
     // Exit ahead distance.
     Check(Near(fleetrail::ExitAhead(0), fleetrail::rules::kExitAheadMin), "exit look-ahead has a minimum");
     Check(Near(fleetrail::ExitAhead(20), 50), "exit look-ahead grows with speed");
@@ -100,14 +96,9 @@ int main()
     double worst = 0;
     for (double t = 0; t < total; t += 0.01) worst = std::max(worst, 10 * (fleetrail::BlendWeight(t, total) - fleetrail::BlendWeight(t + 0.01, total)) / 0.01);
     Check(worst <= fleetrail::kEaseRate + 1e-6, "entry blend of a large gap never exceeds the ease rate");
-    // one actuator: the physics share by distance
-    Check(Near(fleetrail::PhysicsShare(0), 1) && Near(fleetrail::PhysicsShare(fleetrail::kShareNear), 1), "near is pure physics");
-    Check(Near(fleetrail::PhysicsShare(150), 0.5) && Near(fleetrail::PhysicsShare(fleetrail::kShareFar), 0) && Near(fleetrail::PhysicsShare(900), 0), "share fades to nothing");
-    Check(Near(fleetrail::ShareToward(1, 0, 0.25), 0.75) && Near(fleetrail::ShareToward(0, 1, 5), 1), "share never jumps faster than its rate");
     // output hysteresis
     Check(!fleetrail::Correcting(false, 0.4, fleetrail::kMissOn, fleetrail::kMissOff) && fleetrail::Correcting(false, 0.6, fleetrail::kMissOn, fleetrail::kMissOff), "a correction starts only past the on band");
     Check(fleetrail::Correcting(true, 0.3, fleetrail::kMissOn, fleetrail::kMissOff) && !fleetrail::Correcting(true, 0.1, fleetrail::kMissOn, fleetrail::kMissOff), "it runs until inside the off band");
-    Check(Near(fleetrail::Slacked(-1, 150), 150) && Near(fleetrail::Slacked(150, 152), 150) && Near(fleetrail::Slacked(150, 155), 152.5), "the share distance ignores jitter inside its slack");
     // the near search gives the whole-line answer, and recovers when the car is elsewhere
     {
         fleetrail::Path longLine; std::vector<FvoFleetRailPoint> pts;

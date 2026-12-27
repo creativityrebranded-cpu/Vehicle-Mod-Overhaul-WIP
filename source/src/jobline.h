@@ -1,7 +1,9 @@
 #pragma once
 // Job lines (card GD-1, 2026-11-07; user: "Jobs now, combat next"). Owner: Route (design section 4: "summon or job (PlanRoute)" reduces
 // to a line). A job goal admitted at the goal door (PilotFly) becomes one line from the car toward the goal, packaged as the same lane
-// frame the plan already follows, so World, Avoid, Speed, the arbiter and the locked controller drive it. Nothing else changes:
+// frame the plan already follows, so World, Avoid, Speed, the arbiter and the locked controller drive it.
+// 2026-12-27 (user: coming to you must go direct): a job line is a road only for a car that has no body and is carried out of sight,
+// and for combat. A car that physically drives to a job goal drives to the point (drivedesk.h, its own line). Else unchanged:
 //   - the final approach (within rules::handBack of the goal), landing, holding and parking stay with the old autopilot;
 //   - combat, scripted commands, hover jobs and pilots whose slot still carries an addon lane frame keep the old path;
 //   - settings.ini [traffic] planJobs (1 in test builds, 0 in FVO_RELEASE) switches it; off = exactly the old behaviour.
@@ -27,6 +29,7 @@ namespace jobline
         bool on = false;           // the switch
         bool jobGoal = false;      // the goal door holds a Job goal for this pilot
         bool onWheels = false;     // driving (hover jobs keep the old path)
+        bool carried = false;      // no body, moved out of sight this update: it needs a line to be carried along
         bool combat = false, scripted = false;
         bool combatOnPlan = false; // CB-7: settings.ini [traffic] planCombat on and combat said this frame it may go on the plan (not stunned)
         bool laneFrame = false;    // the slot has (or recently had) an addon lane frame, policy or rules
@@ -40,6 +43,7 @@ namespace jobline
         if (a.scripted) return "scripted_command";
         if (a.laneFrame) return "slot_has_an_addon_lane_frame";
         if (!a.onWheels && !a.combat) return "hover_job_keeps_old_path";  // combat lines fly as well
+        if (!a.combat && !a.carried) return "drives_to_the_point";
         if (!(a.distance > (a.combat ? rules::combatHandBack : rules::handBack))) return a.combat ? "combat_firing_spot_old_autopilot" : "final_approach_old_autopilot";
         return nullptr;
     }

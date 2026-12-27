@@ -7,6 +7,9 @@
 // then chains the vehicle: the player's own vehicle is summoned / follows, and when the player gets in its Auto flies to the marker by itself.
 namespace scantarget
 {
+	// The point the player is looking at (the scanner's own aim ray); false = nothing to aim at.
+	bool AimedPoint(double& x, double& y, double& z);
+
 	void Tick();   // main thread, every frame
 	void EndRide(); // the driver exited: discard route and selected-target context
 	void Reset();  // a save load

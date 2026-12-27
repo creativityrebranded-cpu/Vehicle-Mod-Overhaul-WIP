@@ -144,6 +144,9 @@ inline double NoticeFar(double sizeMetres,double loadedEdge){const double d=size
 // A driver not in reach of a seat is written to the vehicle. One sitting (sit state 3) too: a vehicle moved by the game's build leaves a sitting driver behind (11:57 run: 35 of 74
 // "knocked out" were sitting, up to 28.7 m away; a snap refuses them, and five refusals landed the vehicle).
 inline bool NeedsBringing(int sit,double distance){return std::isfinite(distance)&&distance>(Sitting(sit)?8.0:kSnapReach);}
+// May a driver be put in the seat from here? Still listed in the car: from anywhere, they are brought first. Not listed: only when at the seat;
+// one who got out is a person in the world.
+inline bool MaySeat(bool linked,double distance){return linked||(std::isfinite(distance)&&distance<=kSnapReach);}
 // Where a driver belongs relative to its vehicle. hold: the seat learned for a driver the game is not carrying; otherwise brought to the vehicle's centre.
 struct SeatPose{float lx=0,ly=0,lz=0,yaw=0;bool hold=false;};
 inline void SeatPoint(float x,float y,float z,float heading,const SeatPose& pose,float out[3]){

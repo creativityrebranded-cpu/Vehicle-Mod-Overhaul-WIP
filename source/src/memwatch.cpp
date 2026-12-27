@@ -42,7 +42,9 @@ namespace memwatch
 			if (e->ExceptionRecord->ExceptionCode != EXCEPTION_SINGLE_STEP || !g_ever.load()) return EXCEPTION_CONTINUE_SEARCH;
 			CONTEXT& c = *e->ContextRecord;
 			const DWORD64 which = c.Dr6 & 0xF;
-			if (!which) return EXCEPTION_CONTINUE_SEARCH;
+			// 2026-12-25 23:30 crash (0x80000004 at game+30816A9, a watched write): a trap can arrive with its DR6 bits already
+			// cleared (Apply() sets Dr6 = 0 on a thread whose trap is still on its way). Passed on, nothing handles it and the game dies.
+			// Once a watch has been armed every single step here is ours: a data trap is reported after the write, so it just goes on.
 			for (int i = 0; i < kSlots; ++i) if (which & (1ull << i)) Record(i, c);
 			c.Dr6 = 0;
 			return EXCEPTION_CONTINUE_EXECUTION;

@@ -34,6 +34,8 @@ struct FvoBirthRefusalV1 {
     char reason[48];
 };
 using FvoBirthRefusalFnV1 = int (*)(std::uint64_t grant, int slot, FvoBirthRefusalV1* out);
+// Is the ground at (x, y) loaded in your world now: 1 yes, 0 no, -1 not known. A driver can only be made where it is. Optional export "FVO_SpotLoadedV1".
+using FvoSpotLoadedFnV1 = int (*)(float x, float y);
 using FvoTrafficBirthFnV1 = unsigned (*)(const FvoTrafficBirthV1*, FvoBirthState*);
 
 struct FvoRoadSiteV1 { double x, y, z, heading, radius, halfHeight; };

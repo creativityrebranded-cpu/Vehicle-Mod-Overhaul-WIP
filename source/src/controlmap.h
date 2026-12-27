@@ -8,6 +8,7 @@
 // key or 0xFF). Keyboard codes are Windows virtual-key codes. Used to pick keys for our functions only where the game binds nothing.
 namespace controlmap
 {
+	const char* Chars(std::uintptr_t fixedString);  // the characters of a game BSFixedString value; call under SEH
 	// True when no gameplay context (any context whose name does not contain "Menu") binds this virtual key on the
 	// keyboard. False also when the map cannot be read (then nothing is assumed free).
 	bool KeyFree(int vk);

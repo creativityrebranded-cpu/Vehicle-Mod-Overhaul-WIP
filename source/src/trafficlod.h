@@ -50,8 +50,10 @@ inline bool FinalSite(double booked,double actual,double edge){
 }
 struct Pressure {
     std::uint64_t until=0;
-    void Sample(std::uint64_t now,std::uint64_t freeMb,std::uint64_t workMs){
-        if(freeMb<1536||workMs>=16)until=now+2000;
+    // commitMb: what an allocation can still get. The 2026-12-25 16:11 crash had 1197 MB of it; free RAM is normally below 1.5 GB
+    // on a 16 GB PC and refused every far car in all runs since (48 of 49 spots filled with 728 MB free RAM on 2026-12-23).
+    void Sample(std::uint64_t now,std::uint64_t commitMb,std::uint64_t workMs){
+        if(commitMb<fvolimits::kLowCommitPauseMb||workMs>=16)until=now+2000;
     }
     bool Allow(std::uint64_t now,double distance)const{
         return now>=until||distance<=trafficsight::rules::rangeM;

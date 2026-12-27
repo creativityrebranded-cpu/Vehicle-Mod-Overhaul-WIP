@@ -1,3 +1,4 @@
+#include <vector>
 #include "pilotquest.h"
 #include "runtimeforms.h"
 #include "pilotlayout.h"
@@ -235,8 +236,10 @@ namespace pilotquest
 	}
 
 	static void RetryReleases() { const auto slots = g_unreleased; for (const int slot : slots) Release(slot); }
+	static void FollowerTick();
 	void Tick()
 	{
+		FollowerTick();
 		if (!g_unreleased.empty()) RetryReleases();
 		if (!g_diag.at || GetTickCount64() < g_diag.at) return;
 		g_diag.at = 0;
@@ -286,6 +289,88 @@ namespace pilotquest
 		ClearIn(g_actQuest, VehicleAlias(slot));
 		logger::Write("Pilot quest: slot %d released", slot);
 	}
+    struct FollowCommand { int op; std::uint32_t who, spot; };
+    static std::vector<FollowCommand> g_commands;
+    static FollowCommand g_asked{};  // an attack sent and not yet answered
+    static void FollowerAnswer(uptr global) {
+        if(!g_asked.who||At<float>(global,0x48)!=0)return;
+        const uptr answer=runtimeforms::LookupChecked(runtimeforms::Resolve({"FVO_NPCPilots.esm",0xD03}));
+        if(answer&&TypeOf(answer)==10){
+            float& a=At<float>(answer,0x48);
+            logger::Write("OBS system=follow.command event=answer op=%d npc=%08X target=%08X game=%s",g_asked.op,g_asked.who,g_asked.spot,
+                a==1?"started_the_fight":a==2?"refused_the_fight":"no_answer");
+            a=0;
+        }
+        g_asked={};
+    }
+    void Follower(Command op, std::uint32_t who, std::uint32_t spot) {
+        if(!who||g_commands.size()>=32)return;
+        g_commands.push_back({int(op),who,spot});
+        logger::Write("OBS system=follow.command event=queued op=%d npc=%08X spot=%08X",int(op),who,spot);
+    }
+    static void FollowerTick() {
+        static ULONGLONG at=0, waitedSince=0;
+        const ULONGLONG now=GetTickCount64();
+        if((g_commands.empty()&&!g_asked.who)||now-at<200)return;
+        at=now;
+        __try {
+            const uptr global=runtimeforms::LookupChecked(runtimeforms::Resolve({"FVO_NPCPilots.esm",0xD02}));
+            const uptr quest=runtimeforms::LookupChecked(runtimeforms::Resolve({"FVO_NPCPilots.esm",0xD90}));
+            if(!global||TypeOf(global)!=10||!quest){logger::Write("OBS system=follow.command event=no_plugin_records");g_commands.clear();return;}
+            float& value=At<float>(global,0x48);
+            FollowerAnswer(global);
+            if(g_commands.empty())return;
+            if(value!=0){  // the script has not finished the last one
+                if(!waitedSince)waitedSince=now;
+                if(now-waitedSince>15000){logger::Write("OBS system=follow.command event=script_not_answering value=%.0f",double(value));value=0;waitedSince=0;g_commands.clear();}
+                return;
+            }
+            waitedSince=0;
+            const FollowCommand c=g_commands.front(); g_commands.erase(g_commands.begin());
+            const uptr who=runtimeforms::LookupChecked(c.who), spot=c.spot?runtimeforms::LookupChecked(c.spot):0;
+            if(!who)return;
+            ClearIn(quest,0);ClearIn(quest,1);
+            if(!ForceIn(quest,0,who)||(spot&&!ForceIn(quest,1,spot))){logger::Write("OBS system=follow.command event=fill_failed op=%d npc=%08X",c.op,c.who);return;}
+            value=float(c.op);
+            if(c.op==int(Command::Attack))g_asked=c;
+            logger::Write("OBS system=follow.command event=sent op=%d npc=%08X spot=%08X",c.op,c.who,c.spot);
+        } __except(EXCEPTION_EXECUTE_HANDLER){logger::Write("OBS system=follow.command event=faulted");}
+    }
+    static uptr HoldQuest() {
+        const auto quest=runtimeforms::LookupChecked(runtimeforms::Resolve({"FVO_NPCPilots.esm",0xDA0}));
+        return quest&&TypeOf(quest)==TypeOf(Lookup(kVanillaQuest))?quest:0;
+    }
+    void CombatHold(int slot,uptr npc,uptr spot) {
+        const auto quest=HoldQuest();
+        if(slot<0||slot>=kPosts||!npc||!spot||!quest){logger::Write("OBS system=follow.hold event=refused slot=%d quest=%d",slot,quest?1:0);return;}
+        ClearIn(quest,slot);ClearIn(quest,kPosts+slot);
+        const bool ok=ForceIn(quest,kPosts+slot,spot)&&ForceIn(quest,slot,npc);
+        logger::Write("OBS system=follow.hold event=%s slot=%d",ok?"set":"failed",slot);
+    }
+    void CombatRelease(int slot,uptr npc) {
+        const auto quest=HoldQuest();
+        if(slot<0||slot>=kPosts||!quest)return;
+        ClearIn(quest,slot);ClearIn(quest,kPosts+slot);
+        if(npc) __try {Evaluate(npc);} __except(EXCEPTION_EXECUTE_HANDLER){}
+    }
+    static uptr PostQuest() {
+        const auto quest=runtimeforms::LookupChecked(runtimeforms::Resolve({"FVO_NPCPilots.esm",0xD80}));
+        return quest&&TypeOf(quest)==TypeOf(Lookup(kVanillaQuest))?quest:0;
+    }
+    bool HoldAt(int slot,uptr npc,uptr spot) {
+        const auto quest=PostQuest();
+        if(slot<0||slot>=kPosts||!npc||!spot||!quest){logger::Write("Follower post: refused slot=%d quest=%d",slot,quest?1:0);return false;}
+        ClearIn(quest,slot);ClearIn(quest,kPosts+slot);
+        if(!ForceIn(quest,kPosts+slot,spot)||!ForceIn(quest,slot,npc)){ClearIn(quest,slot);ClearIn(quest,kPosts+slot);return false;}
+        __try {Evaluate(npc);} __except(EXCEPTION_EXECUTE_HANDLER){return false;}
+        return true;
+    }
+    void Unhold(int slot,uptr npc) {
+        const auto quest=PostQuest();
+        if(slot<0||slot>=kPosts||!quest)return;
+        ClearIn(quest,slot);ClearIn(quest,kPosts+slot);
+        if(npc) __try {Evaluate(npc);} __except(EXCEPTION_EXECUTE_HANDLER){}
+    }
     bool RouteTraffic(int slot,uptr npc,uptr marker) {
         if(slot<0||slot>=18||!npc||!marker)return false;
         const auto quest=runtimeforms::LookupChecked(runtimeforms::Resolve({"FVO_ScheduledTraffic.esm",0x800}));

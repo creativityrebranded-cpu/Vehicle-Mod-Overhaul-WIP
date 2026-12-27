@@ -25,8 +25,6 @@ namespace continuousrail
 	constexpr double kAirBoostOffM = 1.5;         // AGL below which hover thruster burn turns off (hysteresis)
 	constexpr double kAirForwardBoostOnMps = 22.0;  // airborne rail speed to also ignite rear forward boosters
 	constexpr double kAirForwardBoostOffMps = 18.0; // hysteresis off speed for rear forward boosters
-	constexpr double kWellWrongWayOnRad = 1.134464; // 65 deg: forward-only well hands off to energy plan to reverse/3-point turn
-	constexpr double kWellWrongWayOffRad = 0.785398; // 45 deg: aligned enough for forward well to resume safely
 	constexpr double kSameWindowMaxShiftM = 1.5;   // max distance from car to new sliding-window path to keep blend active
 	constexpr double kSingularWellMaxPeak = 12.0;  // reject centrewell numerical blow-ups above this grip peak
 	constexpr double kSingularWellMaxLen = 200.0;  // reject centrewell numerical blow-ups above this path length (m)
@@ -79,11 +77,6 @@ namespace continuousrail
 		return std::min(baseSpeed, baseSpeed * ((fwd - kPlayerStopM) / (kPlayerSlowM - kPlayerStopM)));
 	}
 
-	// True when the continuous rail controller should own this routed traffic vehicle (0 m to horizon).
-	inline bool KeepOnRail(bool playerDriving, bool disrupted, bool chassisReady, bool hasPath)
-	{
-		return !playerDriving && !disrupted && chassisReady && hasPath;
-	}
 
 	// True when a player vehicle is physically colliding with / ramming a traffic car, triggering Havok handoff.
 	inline bool ContactDisrupt(double distXY, double dz, double playerSpeed)
@@ -125,28 +118,57 @@ namespace continuousrail
 		return RailBoost::None;
 	}
 
-	// True when a lane car is turned too far sideways/backwards for the forward-only centre-line well to drive safely
-	// (prevents driving straight forward into bridge guardrails instead of reversing / 3-point turning via energyplan).
-	inline bool WellHeadingBad(bool recovering, double absHeadingErrRad)
-	{
-		if (!std::isfinite(absHeadingErrRad)) return false;
-		return recovering ? (absHeadingErrRad > kWellWrongWayOffRad) : (absHeadingErrRad > kWellWrongWayOnRad);
-	}
 
 	// True when a refreshed FleetRail path is just a shifted sliding window of the same route (keep blend active, no 0.75 s flicker).
+    // Ground and the streamed chassis must agree with the committed deck.
+    // A detached body on a different level cannot seed an entry blend.
+    inline bool DetachedPose(double apart, double vertical, double share) {
+        return !std::isfinite(apart) || apart>50.0 ||
+            (share<=0.0 && (std::fabs(vertical)>kRoadSearchNearM || apart>12.0));
+    }
+    // Only confirmed reference motion may guide a waking body. No nearest-road
+    // search or straight-line shortcut through a bend. Keep the history bounded.
+    template<class P> struct WakeTrail {
+        P points[256]{};
+        unsigned head=0,count=0;
+        bool syncing=false;
+        void Reset(){head=count=0;syncing=false;}
+        static double Gap(const P& a,const P& b){return std::hypot(a.x-b.x,a.y-b.y,a.z-b.z);}
+        void Land(const P& p){
+            if(count && Gap(points[(head+count-1)%256],p)<0.25)return;
+            if(count==256){head=(head+1)%256;--count;}
+            points[(head+count++)%256]=p;
+        }
+        bool Next(const P& body,const P& confirmed,double dt,P& target){
+            if(!count || !(dt>0))return false;
+            if(Gap(body,confirmed)<1.0){Reset();return false;}
+            if(!syncing){
+                unsigned at=0;
+                for(unsigned i=1;i<count;++i)
+                    if(Gap(body,points[(head+i)%256])<Gap(body,points[(head+at)%256]))at=i;
+                if(Gap(body,points[(head+at)%256])>6.0){Reset();return false;}
+                head=(head+at)%256;count-=at;syncing=true;
+            }
+            while(count>1 && Gap(body,points[head])<0.25){head=(head+1)%256;--count;}
+            const auto& next=points[head];
+            const double gap=Gap(body,next);
+            if(!(gap>0 && gap<=20)){Reset();return false;}
+            const double t=std::min(1.0,std::min(1.0,30.0*dt)/gap);
+            target={body.x+t*(next.x-body.x),body.y+t*(next.y-body.y),body.z+t*(next.z-body.z)};
+            return true;
+        }
+    };
+
+    inline bool SameDeck(double pathZ, double roadZ) {
+        return std::isfinite(pathZ-roadZ) && std::fabs(pathZ-roadZ)<=kRoadSearchNearM;
+    }
+
 	inline bool SameRouteWindow(bool hadOld, double shiftDistM, double currentOffsetM)
 	{
 		return hadOld && std::isfinite(shiftDistM) && std::isfinite(currentOffsetM) &&
 		       shiftDistM <= kSameWindowMaxShiftM && currentOffsetM <= kSameWindowMaxShiftM;
 	}
 
-	// Rejects singular / blown-up centrewell rollouts before they can command a hard swerve over a curb or parapet.
-	inline bool SingularWell(double gripPeak, double pathLength, double maxOffset, double laneHalfWidth)
-	{
-		if (!std::isfinite(gripPeak) || !std::isfinite(pathLength) || !std::isfinite(maxOffset)) return true;
-		const double maxAllowedOffset = std::max(3.5, (std::isfinite(laneHalfWidth) ? laneHalfWidth : 3.5) + 0.5);
-		return gripPeak > kSingularWellMaxPeak || pathLength > kSingularWellMaxLen || maxOffset > maxAllowedOffset;
-	}
 
 	// Lateral pass half-limit on narrow decks/ramps so cars queue behind stopped traffic instead of swerving over curbs.
 	// Returns <= 0 on wide roads where normal passing is unrestricted.
@@ -163,36 +185,6 @@ namespace continuousrail
 		       (deckZ - carZ) > kFallenBelowDeckM && belowMs >= kFallenDeckHoldMs;
 	}
 
-	// Clamps a rail position update (target - cur) per axis to the vehicle's physical max 3D velocity * dt,
-	// guaranteeing no single-frame teleport or flicker beyond what the vehicle can physically handle.
-	inline void ClampRailStep3D(double curX, double curY, double curZ,
-	                            double& targetX, double& targetY, double& targetZ,
-	                            double& velX, double& velY, double& velZ,
-	                            double maxHorizMps, double maxVertMps, double dt)
-	{
-		if (!(dt > 0.0) || !std::isfinite(dt)) return;
-		const double clampedDt = std::min(dt, 0.1);
-		const double hCap = std::max(4.0, std::isfinite(maxHorizMps) ? maxHorizMps : 30.0);
-		const double vCap = std::max(4.0, std::isfinite(maxVertMps) ? maxVertMps : 16.0);
-		const double maxDX = hCap * clampedDt;
-		const double maxDY = hCap * clampedDt;
-		const double maxDZ = vCap * clampedDt;
-		if (std::isfinite(curX) && std::isfinite(targetX)) {
-			const double dx = std::clamp(targetX - curX, -maxDX, maxDX);
-			targetX = curX + dx;
-			velX = std::clamp(dx / clampedDt, -hCap, hCap);
-		}
-		if (std::isfinite(curY) && std::isfinite(targetY)) {
-			const double dy = std::clamp(targetY - curY, -maxDY, maxDY);
-			targetY = curY + dy;
-			velY = std::clamp(dy / clampedDt, -hCap, hCap);
-		}
-		if (std::isfinite(curZ) && std::isfinite(targetZ)) {
-			const double dz = std::clamp(targetZ - curZ, -maxDZ, maxDZ);
-			targetZ = curZ + dz;
-			velZ = std::clamp(dz / clampedDt, -vCap, vCap);
-		}
-	}
 
 	// Deadband helper: returns 0 inside [-band, +band], smoothly ramps outside so micro-bumps never jitter.
 	inline double Deadband(double err, double band)

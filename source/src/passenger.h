@@ -15,6 +15,9 @@ namespace passenger
 	void Reset();  // a save load
 	// The vehicle the player rides as a passenger (form id), or 0.
 	std::uint32_t RidingVehicle();
+	bool ExitPending();  // you asked to get out of a moving car: nothing takes it until you are out
+	// A saved ride in this car is still being put back after a load (the player sits at the wheel for a moment).
+	bool RidePending(std::uint32_t vehicle);
 	// You drive the vehicle you ride in (G in the passenger seat; the NPC stays at the wheel).
 	bool Controlling();
 	// Requests native boarding in the companion seat; true when accepted, completion is asynchronous.

@@ -18,21 +18,6 @@ constexpr int kMaxLimits = 64, kMaxBlocks = 16;
 // The toy model's brake (m/s^2): the same 6 as bicycle::Spec. Used where the car's own brake is not known (the traffic add-on); callers
 // that know it pass it.
 constexpr double kToyBrake = 6.0;
-// Stage E (2026-11-22, GENERATED_COSTS_DESIGN): following values come from the car, not from hand numbers (were 3.0 m, 1.4 s, 3.0 m/s^2).
-//   standing gap = 2 x the car's half length (a body length of room);
-//   headway h    = t_r + v_lead / brake (the controller's reaction, then the time the leader's speed takes to brake away);
-//   comfort brake = brake / 2 (half the hard brake).
-// Keep the bumper gap plus headway. Closing on the leader also uses the distance needed to brake down to its speed.
-inline double FollowingCap(double bumperGap, double leaderSpeed, double halfLength, double brake) {
-    const double b = std::max(.1, brake), comfort = .5 * b;
-    const double room = std::max(0.0, bumperGap - 2 * halfLength);
-    const double lead = std::max(0.0, leaderSpeed);
-    const double headway = wheelguard::reaction + lead / b;
-    const double steady = room / headway;
-    if (steady <= lead) return steady;
-    const double bt = comfort * wheelguard::reaction;  // closing: the follower brakes at the comfort rate after one reaction (the leader's own braking is already in `lead`)
-    return std::sqrt(bt * bt + lead * lead + 2 * comfort * room) - bt;
-}
 // A speed limit from `from` metres ahead onward to `to`.
 struct Limit { double from = 0, to = 1e9, speed = 1e9; const char* why = ""; };
 // A part of the branch the car's nose must not be in during a time window. Fixed things: tFrom 0, tTo 1e9.

@@ -24,8 +24,8 @@ namespace features
 			{ Id::CombatAi, "Full vehicle combat AI", "Dogfights, tactics, squads, morale and personalities. Off: simpler attack runs.", L"combat", L"ai", true },
 			{ Id::HoverOrDrive, "Hover or drive", "Vehicles choose to fly or drive on the ground from the terrain, the trip and the fight. Off: they hover, and drive only to get out of tight spots.", L"nav", L"travel", true },
 			{ Id::VehicleDamage, "Vehicle damage and wrecks", "Vehicles take damage from shots and crashes, hurt their driver, and wreck at 0 health.", L"hits", L"enabled", true },
-			{ Id::HealthBars, "Vehicle health bars", "A vehicle health bar under the enemy's bar, and health lines in the status card.", L"hud", L"healthBars", true },
-			{ Id::StatusCard, "Vehicle status card", "The card that shows what your vehicle is doing.", L"hud", L"card", true },
+			{ Id::HealthBars, "Vehicle health bars", "A vehicle health bar under the enemy's bar, and your vehicle's health beside your own.", L"hud", L"healthBars", true },
+			{ Id::StatusCard, "Vehicle status card", "Shows your route and escorts while the scanner is held.", L"hud", L"card", true },
 			{ Id::Witnesses, "Removed crash witnesses", "Compatibility key only; bystander crash reactions have been removed.", L"witness", L"enabled", false },
 			{ Id::Placement, "Removed vehicle randomizer", "Compatibility key only; vehicle types remain as supplied by their plugins.", L"placement", L"enabled", false },
 			{ Id::FreeRoll, "Free roll", "Your hover can roll all the way round and turns about its own axes. Off: the roll stops at 46 degrees and levels by itself.", L"flight", L"freeRoll", false },
@@ -36,10 +36,12 @@ namespace features
 			{ Id::NativeGround, "Ground planner and native driving (experimental)", "Vehicles plan their routes on the ground first: around water, cliffs, steep slopes and buildings, on roads where there are any, flying only where driving cannot go. Vehicles with a driver use the game's own ground driving. Off: the old hover-or-drive rules.", L"nav", L"groundPlanner", false },
 			{ Id::DebugLog, "Detailed log", "Writes much more to the mod's log, for bug reports.", L"log", L"verbose", false },
 			{ Id::Traffic, "Everyday traffic", "Calm NPCs take parked vehicles near you on trips. With city traffic installed they fly the routes in Data/SFSE/Plugins/FVO_Traffic: onto a route, off at the exit nearest a landing place, or a lap and home. No vehicles are created.", L"context", L"traffic", true },
-			{ Id::RouteMarkers, "Show traffic routes", "Show lights along routes and at stops. Before uninstalling, switch off, visit each affected world and save in a new slot with FVO still installed.", L"traffic", L"markers", false },
+			{ Id::RouteMarkers, "Removed route lights", "Compatibility key only; route lights have been removed.", L"traffic", L"markers", false },
 			{ Id::WallPass, "FVO vehicles pass the loaded-area wall", "The game keeps an invisible box round the loaded cells: moving bodies that touch its sides bounce back, and characters are moved back inside (this pulled traffic drivers out of their seats). On: vehicles FVO is flying and their drivers pass the side walls and are not moved back; everything else, and the floor, stay as the game made them.", L"physics", L"fvoWallPass", true },
-			{ Id::Radar, "Vehicle radar", "Test builds: each vehicle sweeps around and ahead of itself; every object a sweep hits is looked up in the game's own collision rules and given its real size, and the energy planner sees those boxes. Off: no radar.", L"traffic", L"radar", true },  // radar.h
+			{ Id::Radar, "Vehicle radar", "Test builds: each vehicle sweeps around and ahead of itself; every object a sweep hits is looked up in the game's own collision rules and given its real size, and the driving sees those boxes. Off: no radar.", L"traffic", L"radar", true },  // radar.h
 			{ Id::ScriptMode, "Script mode", "Vehicles follow their route paths with no object detection: only hazard boxes you place, the known positions of other vehicles and people are obstacles. For roads the normal autopilot does not handle well.", L"traffic", L"scriptMode", false },  // features.h ScriptMode
+			{ Id::Garage, "Garage system", "Cars you take are kept in your garage, with names, paint and keys; taking a car that was nobody's can earn a bounty. Off: hidden, your list is kept.", L"garage", L"enabled", true },
+			{ Id::Followers, "Follower system", "Followers take vehicle orders, ride, drive and defend, with life bars. Needs NPCs use vehicles.", L"followers", L"enabled", true },
 		};
 
 		std::atomic<bool> g_on[kCount];

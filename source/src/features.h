@@ -26,25 +26,27 @@ namespace features
 		NativeGround,   // [nav] groundPlanner: the ground-first route planner (groundnav) and the game's own driving for occupied vehicles
 		DebugLog,      // [log] verbose
 		Traffic,        // [context] traffic: everyday traffic from parked vehicles (trafficpick.h); after DebugLog so earlier ids keep their numbers
-		RouteMarkers,   // [traffic] markers: probes along the traffic files' routes, exits and places (routeprobes.h)
+		RouteMarkers,   // retired route lights (deleted 2026-12-27); numeric ID/key kept for old settings and installer profiles
 		WallPass,       // [physics] fvoWallPass: FVO-flown vehicles and their drivers pass the loaded-area wall (loadedarea.h); settings.ini only
 		Radar,          // [traffic] radar: each vehicle's rotating + forward sweep, every hit looked up (game collision test, body's own box) into World (radar.h); test builds; settings.ini only
 		ScriptMode,     // [traffic] scriptMode (2026-11-22): World takes only hazard boxes, known vehicle positions and people; no object detection. Toggled in the Traffic Manager
+		Garage,         // [garage] enabled: taken cars kept in a list, the panel, names, paint, keys, theft bounty. Off hides; saved data stays
+		Followers,      // [followers] enabled: follower orders, life bars, followers boarding / driving / defending, recall
 		Count
 	};
 	// Placement (the old randomizer) and PlacementMode (the spot recorder, removed 2026-10-28: the user's own build tool) keep
 	// their ids and keys so settings.ini numbering is unchanged; neither is offered or can be switched on.
-	inline constexpr bool Available(Id id) { return id != Id::Placement && id != Id::PlacementMode && id != Id::Witnesses; }
+	inline constexpr bool Available(Id id) { return id != Id::Placement && id != Id::PlacementMode && id != Id::Witnesses && id != Id::RouteMarkers; }
 	// Core movement logic stays always on (keys kept so old settings files still line up).
 	inline constexpr bool AlwaysOn(Id id)
 	{
 		return id == Id::HoverOrDrive || id == Id::NativeGround;
 	}
 	// Shown in the settings menu: mirrors FOMOD Page 2 modular switches cleanly (Flight, NPCs, Vehicle Combat, HUD).
-	// Everyday traffic (stripped in 0.4.x), Witnesses (removed), and RouteMarkers stay off-menu.
+	// Everyday traffic (stripped in 0.4.x), Witnesses and route lights (removed) stay off-menu.
 	inline constexpr bool InMenu(Id id)
 	{
-		return Available(id) && !AlwaysOn(id) && id != Id::PhysicalAi && id != Id::DebugLog && id != Id::WallPass && id != Id::Radar && id != Id::ScriptMode && id != Id::RouteMarkers && id != Id::Traffic;
+		return Available(id) && !AlwaysOn(id) && id != Id::PhysicalAi && id != Id::DebugLog && id != Id::WallPass && id != Id::Radar && id != Id::ScriptMode && id != Id::Traffic;
 	}
 
 	struct Info

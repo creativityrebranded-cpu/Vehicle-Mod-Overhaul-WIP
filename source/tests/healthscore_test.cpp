@@ -13,6 +13,16 @@ template <class F> static State Run(Account& a, unsigned long long& t, int n, F&
 
 int main()
 {
+    {
+        Account a;unsigned long long now=1000;
+        auto v=Driving();v.misplaced=true;Step(a,v,now);
+        TrackRejoin(a);
+        Check(a.decisive==Kind::None && a.brokenByScore,"lane fault needs driving proof");
+        Run(a,now,10,[](int){return Driving();});
+        Check(a.state==State::Healthy,"moving chassis completes recovery");
+        v=Driving();v.noBody=true;Step(a,v,now+1000);TrackRejoin(a);
+        Check(a.decisive==Kind::NoBody,"no-body fact preserved");
+    }
     {   Account a; unsigned long long t=1000;
         Run(a,t,1,[](int){return Driving();});
         Run(a,t,3,[](int i){auto in=Driving();in.lateral=10;in.fieldShare=0;in.sample=i!=1;return in;});

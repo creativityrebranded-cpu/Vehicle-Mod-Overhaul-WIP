@@ -217,7 +217,8 @@ namespace profiles
 			if (!c.player || !c.vehicle || c.pilot < 1 || c.pilot >= kTracks) return false;
 			g.nav.travel = travelmode::Default::CopyPlayer;  // you drive, it drives; you hover, it hovers
 			// Other allied vehicles defend in combat, then hold their original position.
-			if(!targetsession::CanFollow(c.vehicleId,vehicleflight::OwnRoverId())) {
+			// A car one of your followers was ordered to drive follows you too, whoever it belongs to (2026-12-26 test: it sat at home).
+			if(!targetsession::CanFollow(c.vehicleId,vehicleflight::OwnRoverId())&&npcvehicles::CrewOrderOf(c.vehicleId)==npcvehicles::CrewOrder::None) {
 				g.x=c.homeX;g.y=c.homeY;g.hold=true;g.stop=3.0;return true;
 			}
 			Track& t = g_track[c.pilot];
@@ -352,7 +353,7 @@ namespace profiles
 		{
 			const std::uint32_t own = vehicleflight::OwnRoverId();
 			if (!own) {
-				notify::Show("You own no vehicle");
+				notify::Show("You have no vehicle");
 				return;
 			}
 			const uptr driven = EngineFn<uptr (*)(uptr)>(addr::kPlayerVehicle)(player);
@@ -371,7 +372,7 @@ namespace profiles
 				else {
 					vehicleflight::SetAutoMode(AutoMode::Stop);
 					vcontract::Assign(own, &kCruise, 0, 0);
-					notify::Show("Autopilot: cruise (where you look)");
+					notify::Show("Autopilot: follow where you look");
 				}
 				return;
 			}

@@ -117,6 +117,7 @@ namespace
         logger::Important("Save load: the game's load routine started; FVO world actions paused and held objects dropped");
         const auto r = g_loadGameOriginal(a, b, c, d);
         lifecycle::Open();
+        flightsave::OnLoaded();
         g_loadDone = GetTickCount64();
         crash::Crumb("save load: routine returned");
         logger::Important("Save load: the game's load routine returned after %.1f s", (g_loadDone.load() - g_loadBegan.load()) / 1000.0);
@@ -310,7 +311,7 @@ namespace
 
     struct FrameCost {
         double sum[8]{},max[8]{};unsigned count=0;ULONGLONG began=0;
-        // PF-1 (2026-11-21): updates over 8 / 12 / 20 ms, the flight and traffic pool parts, and the energy plan's gathering per update.
+        // PF-1 (2026-11-21): updates over 8 / 12 / 20 ms, the flight and traffic pool parts, and the driving's gathering per update.
         unsigned over8=0,over12=0,over20=0;double partSum[costparts::kParts]{},partMax[costparts::kParts]{},gatherSum=0,gatherMax=0,poolSum=0,poolMax=0;
         void Finish(const double sample[8]) {
             const auto now=GetTickCount64();if(!began)began=now;++count;
@@ -382,12 +383,16 @@ namespace
         part(0,"flight field",[]{navfield::Service();});
         part(0,"surface checks",[]{environment::Tick();});part(0,"nav map",[]{navmap::Tick();});mark(2);
         profiles::Tick();context::Tick();mark(3);
-        npcvehicles::Tick();passenger::Tick();mark(4);
+        npcvehicles::Tick();npcvehicles::Continuity();passenger::Tick();mark(4);
         // (The native movement-controller probe did its job, 2026-10-27: every vehicle has a controller. Off: it took an engine lock every 5 s.)
         vehicleflight::Tick();vehiclediag::Tick();loadedarea::Tick();mark(5);
         gov.NoteGameplayMs(cost[4] + cost[5]);
         part(1,"ship vehicle",[]{shipvehicle::Tick();});part(1,"vehicle registry",[]{realvehicles::Tick();});part(1,"ring road",[]{ringroad::Tick();});part(1,"route markers",[]{routeprobes::Tick();});part(1,"traffic pool",[]{trafficpool::Tick();});
         part(1,"scanner target",[]{scantarget::Tick();});
+        part(1,"follower orders",[]{npcvehicles::FollowerOrdersTick();});
+        part(1,"car crime",[]{npcvehicles::CrimeTick();});
+        part(1,"garage keys",[]{npcvehicles::GarageKeyTick();});
+        part(1,"car names",[]{trafficpool::NameRoadCars();});
         part(1,"traffic destinations",[]{traffic::Tick();});part(1,"view distance",[]{viewdist::Tick();});part(1,"keep in sight",[]{vehiclekeep::Tick();});
         part(1,"log writer",[]{logger::Service();});mark(6);
         #endif
@@ -444,6 +449,22 @@ namespace
             Reset();
             g_worldReady = false;
             logger::Important("Save load: FVO dropped every vehicle, pilot and pointer it held from the previous world");
+        }
+        // A new game never calls the load routine, so the per-save records are dropped when the main menu comes up.
+        {
+            static ULONGLONG menuAt=0; static bool atMain=false;
+            const ULONGLONG nowMs=GetTickCount64();
+            if(g_standalone&&nowMs-menuAt>=500&&g_loadDone.load()>=g_loadBegan.load()) {
+                menuAt=nowMs;
+                char open[512]; secretunpause::Describe(open,int(sizeof open));
+                const bool main=std::strstr(open,"=MainMenu:")||std::strstr(open,",MainMenu:");
+                if(main&&!atMain) {
+                    flightsave::Forget();
+                    trafficpool::ForgetPlayerCars();
+                    logger::Write("OBS system=continuity event=main_menu_forgot");
+                }
+                atMain=main;
+            }
         }
         static const double ticksPerMs=[] {LARGE_INTEGER f{};QueryPerformanceFrequency(&f);return double(f.QuadPart)/1000.0;}();
         LARGE_INTEGER start{},end{};QueryPerformanceCounter(&start);const double now=double(start.QuadPart)/ticksPerMs;
@@ -573,6 +594,7 @@ namespace
         routeedit::Install();mapguard::Install();disableguard::Install();
 #endif
         if(!inputgate::Install())logger::Important("Vehicle input gate unavailable. Game controls may also respond to FVO bindings.");
+        trafficpool::InstallCarPaint();
 #ifndef FVO_LITE
         mappoints::Install();loadedarea::Install();
         npcvehicles::Install();profiles::Install();vehicleaim::Install();
@@ -660,7 +682,7 @@ namespace
 
 extern "C" {
 __declspec(dllexport) SFSEPluginVersionData SFSEPlugin_Version = {
-	SFSEPluginVersionData::kVersion, 140, "FlyingVehicleOverhaul", "seemless",
+	SFSEPluginVersionData::kVersion, 150, "FlyingVehicleOverhaul", "seemless",
 	SFSEPluginVersionData::kAddressIndependence_Signatures,
 	SFSEPluginVersionData::kStructureIndependence_1_14_70_Layout,
 	{ addr::kRuntimeVersion, 0 }, 0, 0, 0,
@@ -692,7 +714,7 @@ __declspec(dllexport) bool SFSEPlugin_Load(const SFSEInterface* sfse)
 	// Before the game reads its plugins: FVO_CityTraffic.esm rebuilt from the recordings when they changed (citystartup.h).
 	// citystartup::Run() rebuilt FVO_CityTraffic.esm at every launch; the user removed City Traffic for its hitches (2026-10-27), so
 	// core no longer writes it back.
-	logger::Important("Flying Vehicle Overhaul (FVO) 1.4.0 loaded; core optional");
+	logger::Important("Flying Vehicle Overhaul (FVO) 1.5.0 loaded; core optional");
 	logger::Write("Autopilot revision: live-heading-air-recovery-20261028 (shared chassis heading; hover escapes use airspace)");
 	logger::Write("Boarding revision: pre-entry-actor-scope-20261028 (no late player seat teardown)");
 	return true;

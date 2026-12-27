@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 import re
 import zipfile
-from package_fomod import build, write_zip, DLL, PILOTS, PATCH, CITY, CITY_DLL, ROUTE_GUIDE, ROUTE_FILES, TRAFFIC_DIR, TRAFFIC_ADDON_VERSION
+from package_fomod import build, write_zip, DLL, PILOTS, FOLLOWER_PEX, PATCH, CITY, CITY_DLL, ROUTE_GUIDE, ROUTE_FILES, TRAFFIC_DIR, TRAFFIC_ADDON_VERSION
 
 
 def version_folder(release_root,version):
@@ -65,7 +65,7 @@ vehicle to toggle hover flight, Space/C (Y/X) to climb/descend, Shift (RB) to bo
 Do not install both the Full main ZIP and the Lite ZIP at the same time.
 '''.encode()
     with zipfile.ZipFile(fomod) as z:
-        main_entries={DLL:z.read('00 Core/'+DLL),PILOTS:z.read('00 Core/'+PILOTS),
+        main_entries={DLL:z.read('00 Core/'+DLL),PILOTS:z.read('00 Core/'+PILOTS),FOLLOWER_PEX:z.read('00 Core/'+FOLLOWER_PEX),
                       'Docs/FlyingVehicleOverhaul-INSTALL.txt':main_guide}
         lite_entries={DLL:z.read('01 Lite/'+DLL),
                       'Docs/FlyingVehicleOverhaul-Lite-INSTALL.txt':lite_guide}
@@ -104,8 +104,8 @@ SFSE/Plugins/FVO_Traffic.dll and SFSE/Plugins/FVO_Traffic/:
 
 These route files start with traffic already flying (start_on_route = N: vehicles with
 seated drivers, made once per save). Set start_on_route = 0 in a file for traffic that
-comes only from parked vehicles. Route beacons: "Show traffic routes" in the game's
-settings menu. The FOMOD installer offers all of this as choices.
+comes only from parked vehicles.
+The FOMOD installer offers all of this as choices.
 
 Remove the old FVO_CityTraffic.esm if present, and SFSE/Plugins/FVO_CityPlacements.dll
 (FVO_Traffic.dll replaces it; never both).

@@ -96,6 +96,8 @@ int main(){int checks=0,failed=0;auto check=[&](bool ok,const char* why){++check
      check(NoticeFar(1.8,300)==300,"a bigger loaded area pushes it out");
      check(NeedsBringing(0,5)&&!NeedsBringing(0,3)&&NeedsBringing(3,28.7)&&!NeedsBringing(3,7.9),"not sitting: past a snap's reach; sitting: past any seat");
      check(!NeedsBringing(3,std::numeric_limits<double>::quiet_NaN()),"no reading: left");
+     check(MaySeat(true,17.0)&&MaySeat(true,70.8),"a driver left behind by their moving car is brought and seated");
+     check(MaySeat(false,3.0)&&!MaySeat(false,5.0)&&!MaySeat(false,std::numeric_limits<double>::quiet_NaN()),"one who got out is a person in the world");
      {   // A learned seat follows the vehicle wherever it is when the pose is worked out; the learning is HoldInSeat's.
          const float h=0.7f,c=std::cos(h),sn=std::sin(h),dx=1.2f,dy=-0.4f,dz=0.6f;float out[3];
          const SeatPose seat{dx*c-dy*sn,dx*sn+dy*c,dz,0.1f,true};

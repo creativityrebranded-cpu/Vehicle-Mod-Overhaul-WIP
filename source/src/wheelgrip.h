@@ -137,7 +137,9 @@ inline double Traction(double factor, double slip, double target, double dt) {
 // Engine fields (Havok's default engine, instance +0x50; layout from the SDK: +0x10 min rpm, +0x14 opt rpm, +0x18 max rpm, +0x1C max
 // torque). GK-2 (18:11 run): the game's engines read min 0, opt 0, max 1000 rpm, torque 5500 (rejected by the old rising-rpm check, so
 // traction control never ran). Touched when torque is 1..1e6 and the rpms are in order (0 allowed) under 30000.
-constexpr std::ptrdiff_t kEngine = 0x50, kMinRpm = 0x10, kOptRpm = 0x14, kMaxRpm = 0x18, kMaxTorque = 0x1C;
+// 2026-12-26: corrected from the game's engine step FUN_1430A24A0. The old offsets (+0x10..+0x1C) read the two header words, then the
+// min rpm (1000) as max rpm and the OPTIMUM RPM (5500) as max torque, so traction control scaled the wrong field.
+constexpr std::ptrdiff_t kEngine = 0x50, kMinRpm = 0x18, kOptRpm = 0x1C, kMaxRpm = 0x20, kMaxTorque = 0x24;
 inline bool EnginePlausible(float minRpm, float optRpm, float maxRpm, float torque) {
     (void)minRpm; (void)optRpm; (void)maxRpm;  // GK-3 (18:21 run): the rpms read ~0 / ~0 / 1000 and still failed an order test; torque decides
     return std::isfinite(torque) && torque >= 1 && torque <= 1e6;

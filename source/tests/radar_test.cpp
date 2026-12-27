@@ -1,7 +1,6 @@
 // World radar (radar.h): the sweep schedule, the box from a body's shape and transform, the list rules, and what reaches the Plan.
 #include "radar.h"
-#include "planinput.h"
-#include "energyplan.h"
+#include "drivedesk.h"
 #include <cstdio>
 #include <cmath>
 static int failed = 0;
@@ -108,11 +107,9 @@ int main() {
         planworld::Shape out[8]; const int n = ToShapes(st, 1, out, 8);
         Check(n == 1 && out[0].source == planworld::Source::Ray && std::fabs(out[0].centre.x - 2.5) < 1e-9 && out[0].expires > 1,
               "radar air: an airy body reaches the Plan as its hit points (kept while listed), not its box");
-        // The Plan's scene: the box blocked the road; the airy body leaves the far side open.
-        planrun::Frame f; f.now = 1; f.carBase = 0; planscene::Scene sc; sc.floor = [](double, double, double& z) { z = 0; return true; };
-        planinput::AddShapes(sc, f, out, n); sc.Index();
-        bicycle::Spec k; k.car = carmodel::Fallback(2.3); k.halfWidth = 1.0; k.halfLength = 2.3;
-        Check(sc.Clearance(-1.5, 10, 0, 0, k) > .5, "radar air: the open half of the tree's box is free road in the Plan's scene");
+        // The driver's solids: the box blocked the road; the airy body leaves it open.
+        std::vector<driveline::Box> solids; drivedesk::Boxes(std::vector<planworld::Shape>(out, out + n), 1, [](const planworld::Shape&) { return false; }, solids);
+        Check(solids.empty() || (std::fabs(solids[0].x - 2.5) < 1e-9 && solids[0].halfWidth < .5), "radar air: the driver gets no tree-sized box");
         State r; Box rock = tree; rock.body = 3; Note(r, rock, 0); NotePoint(r, 3, 0, 1, 0, 7.4, 1, false, 0, 0);
         planworld::Shape ro[4]; Check(ToShapes(r, 1, ro, 4) == 1 && ro[0].source == planworld::Source::Radar, "radar air: a solid body's points are not given while its box speaks for it");
     }
@@ -123,12 +120,9 @@ int main() {
         planworld::Shape out[8]; const int n = ToShapes(st, 1, out, 8);
         Check(n == 2 && out[0].source == planworld::Source::Radar && !planworld::Predicted(out[0]) && std::fabs(out[0].halfLength - 3) < 1e-9
               && out[1].source == planworld::Source::Ray && std::fabs(out[1].centre.x - 1) < 1e-9, "radar shapes: collides -> real box (measured, not predicted); passes / ground -> none; big -> hit point");
-        // End to end: the box is a solid in the Plan's scene and blocks a straight rollout through it.
-        planrun::Frame f; f.now = 1; f.carBase = 0;
-        planscene::Scene sc; sc.floor = [](double, double, double& z) { z = 0; return true; };
-        planinput::AddShapes(sc, f, out, 1); sc.Index();
-        bicycle::Spec k; k.car = carmodel::Fallback(2.3); k.halfWidth = 1.0; k.halfLength = 2.3;
-        Check(!sc.solids.empty() && sc.Clearance(0, 10, 0, 0, k) < 0 && sc.Clearance(6, 10, 0, 0, k) > .5, "radar shapes: the box is a solid in the Plan's scene where the body is, free beside it");
+        // End to end: the box is a solid the driver is given, where the body is and with its size.
+        std::vector<driveline::Box> solids; drivedesk::Boxes(std::vector<planworld::Shape>(out, out + 1), 1, [](const planworld::Shape&) { return false; }, solids);
+        Check(solids.size() == 1 && std::fabs(solids[0].y - 10) < 1e-9 && std::fabs(solids[0].halfLength - 3) < 1e-9 && solids[0].top >= 1.4, "radar shapes: the box is a solid for the driver");
     }
     {   // MP-2 (19:44 run: the store full on the ramp, rail points beside the car dropped by age): a full store drops the farthest point.
         radar::State st;

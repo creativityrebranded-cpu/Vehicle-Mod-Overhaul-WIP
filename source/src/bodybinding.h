@@ -16,4 +16,10 @@ inline int Owner(std::uint32_t body,std::span<const Binding> bindings){
  }
  return found;
 }
+// A pilot that lets go keeps a claim for some seconds to hold an empty car still. A claim beside a new pilot's makes two owners, so Owner
+// answers nobody and the new pilot drives blind: no claim when another pilot already has the car, and taking a car ends every older claim.
+inline bool KeepsClaim(std::uintptr_t car,std::size_t me,std::span<const std::uintptr_t> has){
+ if(!car)return false;for(std::size_t i=0;i<has.size();++i)if(i!=me&&has[i]==car)return false;return true;
+}
+inline bool LosesClaim(std::size_t me,std::size_t taker,std::uintptr_t mine,std::uintptr_t taken,bool flying){return me!=taker&&taken&&mine==taken&&!flying;}
 }

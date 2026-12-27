@@ -97,6 +97,12 @@ struct RailParams { double x0 = 0, y0 = 0, dirX = 0, dirY = 1, speed = kRailSpee
 struct RailState { double s = 0, z = 0; std::uint64_t steps = 0, holds = 0; };
 struct RailOut { double x = 0, y = 0, z = 0, vx = 0, vy = 0, vz = 0, target = 0; bool terrainKnown = false, capped = false; };
 
+// The gradual handoff: physics' share of the car, eased from one value to another. The rail has the rest; one writer mixes them.
+inline double BlendShare(double from, double to, double elapsed, double seconds) {
+    const double u = seconds > 0 ? std::clamp(elapsed / seconds, 0.0, 1.0) : 1.0;
+    return from + (to - from) * u * u * (3.0 - 2.0 * u);
+}
+
 // One physics step of dt seconds: advance along the path at the set speed (never past the cap), take the height from the terrain plus the ride
 // (rate-limited, and held where the terrain is not known), and give the velocity that matches the move so the integrator adds nothing of its own.
 inline RailOut Step(RailState& st, const RailParams& p, double dt, bool terrainKnown, double terrainZ) {

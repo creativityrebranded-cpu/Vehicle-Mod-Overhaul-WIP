@@ -8,9 +8,6 @@ bool InService();
 bool InCover(); // running from the loading-screen step (lifecycle_cover.h): the engine's own flushes do not run here
 void InstallCover();
 bool CoverOpen();
-#ifndef FVO_RELEASE
-void PrepareApproach(unsigned world,unsigned vehicle,float x,float y);
-#endif
 enum class CellGate { Check, Deferred, Refuse };
 CellGate ScheduleCell(unsigned world,float x,float y,bool evicted=false);
 

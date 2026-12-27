@@ -70,11 +70,8 @@ namespace loadedarea
     std::uintptr_t CellAt(float x,float y,std::uintptr_t ws,CellAtHow* how=nullptr);
 	// Predictive pre-cull: synchronously culls a traffic driver's body-part nodes BEFORE birth/DispatchFar/FleetRail
 	// moves the vehicle so it can never flash for even a single frame. Main thread only.
-	void PreCullDriver(std::uint32_t driverId);
 	// The same node cull for any reference's model (a traffic car whose new model is not yet on the ground or its line). Main thread only.
-	void ShowModel(std::uint32_t id, bool show);
 	// Gives back every node the shield culled on this driver (the player took its vehicle). Main thread only.
-	void ReleaseCulledDriver(std::uint32_t driverId);
 	// Post-dismount Havok cell re-sync (2026-11-23): if a far-dispatched actor is genuinely unseated (VehicleOf == 0)
 	// and stands outside its listed grid cell, refile it inside lifecycle::InService() so it has real Havok collision.
 	bool RefileUnseatedActor(std::uint32_t actorId);

@@ -25,6 +25,13 @@ inline double Shaped(double x,double slopePoint=.8,double initialSlope=.7){
     else y=initialSlope*slopePoint+(a-slopePoint)*(1-initialSlope*slopePoint)/(1-slopePoint);
     return x<0?-y:y;
 }
+// The input whose shaped answer is this share of the lock (Shaped, the other way round). Sent as it was, the wheels turned 70 % of what was
+// asked up to .8 and caught up steeply after it (three models, 22:40 run of 2026-12-26).
+inline double Unshaped(double share,double slopePoint=.8,double initialSlope=.7){
+    const double y=std::min(1.0,std::fabs(share)),knee=initialSlope*slopePoint;if(!(initialSlope>.05)||!(slopePoint>.05))return share<0?-y:y;
+    const double a=y<=knee||slopePoint>=1?std::min(1.0,y/initialSlope):slopePoint+(y-knee)*(1-slopePoint)/std::max(1e-6,1-knee);
+    return share<0?-a:a;
+}
 // Wheel angle for an input, with the (unobserved) high-speed reduction (Havok default: (full/speed)^2).
 inline double WheelAngle(const Car& c,double input,double speed){
     double angle=Shaped(input,c.slopePoint,c.initialSlope)*c.lock;

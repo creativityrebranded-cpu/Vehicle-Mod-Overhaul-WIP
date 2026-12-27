@@ -63,7 +63,7 @@ inline View Build(const Inputs& inputs,const Context& c){
             if(c.route)add(A::ClearRoute,Element::Target,"Clear route");
         }
     }
-    if(c.own&&!c.driving){add(A::RecallEscorts,Element::Summon,"Recall escorts");if(c.escorts)add(A::CrewDrive,Element::Follow,"Follower drives");}
+    if(c.own&&!c.driving){add(A::RecallEscorts,Element::Summon,"Recall escorts");}
     if(c.scanner&&!c.placement){
         if(c.actor&&c.hostile&&(c.own||c.driving))add(A::GuardPoint,Element::Target,"Focus fire");
         if(c.hostile&&(c.own||c.driving||c.escorts))add(A::FocusTarget,Element::Target,"Focus fire");

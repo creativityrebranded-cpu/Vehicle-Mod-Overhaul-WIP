@@ -1,0 +1,42 @@
+{
+  "version": "1.5.0",
+  "dll_sha256": "6ab20e28b03e67220c175291362f695342cd148f51ca541a2cd9c34d4e4cd0bb",
+  "lite_dll_sha256": "a31c695ab566f74430c54cf468376bea94ac8b7d2bdb4ad8408e5e9ccc996aa3",
+  "artifacts": {
+    "main": {
+      "file": "FlyingVehicleOverhaul-1.5.0.zip",
+      "sha256": "45f9e0af6df4cfe4baf0113be0e90176594314def389c659660f2ebb79534c17",
+      "size": 2820657
+    },
+    "lite": {
+      "file": "FlyingVehicleOverhaul-1.5.0-Lite.zip",
+      "sha256": "409c11e85679fbad1bf29d9ac4941465990e17af0d1113fb9f682f88cb2f43d1",
+      "size": 1139918
+    },
+    "traffic": {
+      "file": "FlyingVehicleOverhaul-TrafficAddon-1.0.0.zip",
+      "sha256": "47a9bcf11d506740078608f3795cbc7cd1105066fc73419d36d559f183de31ca",
+      "size": 957006
+    },
+    "extra": {
+      "file": "FlyingVehicleOverhaul-1.5.0-ExtraVehicles.zip",
+      "sha256": "160fba175374288c400a5ea87a016ab3325770057f4f2fbaed36d018006df476",
+      "size": 8104398
+    },
+    "patch": {
+      "file": "FlyingVehicleOverhaul-1.5.0-ParkedVehiclesPatch.zip",
+      "sha256": "0f450bdac1874d0e7cb100bb84a13299359fcd20390562a65360879afa0f7f72",
+      "size": 4093
+    },
+    "fomod": {
+      "file": "FlyingVehicleOverhaul-1.5.0-FOMOD.zip",
+      "sha256": "6afdcdb971326452126175fbc902aa577dbbd5f17dc30412a5d3e1e4f455e5b9",
+      "size": 13249978
+    },
+    "source": {
+      "file": "FlyingVehicleOverhaul-1.5.0-source.zip",
+      "sha256": "f5d2d19c43a913d8fdab4be15f90d06f65c8a38cb599c14df5827561f0243b35",
+      "size": 2895002
+    }
+  }
+}

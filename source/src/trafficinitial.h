@@ -138,7 +138,7 @@ inline bool RoadLaneAvailable(const trafficroute::Line& line,int lane,double u) 
 }
 // Autopilot-informed siting check (2026-11-23): verifies that a wheeled vehicle spawned on the lane centerline
 // has a clean forward run-out (low cumulative curvature, no steep grade kinks, no squeezed chords, and clear of
-// route hazard boxes) so the energy planner can immediately drive forward without triggering recover_handoff.
+// route hazard boxes) so the driving can immediately drive forward without triggering recover_handoff.
 inline bool AutopilotDrivableSpan(const trafficdata::Route& r,const trafficroute::Line& line,int lane,double u,
     double padXY=2.5,double padZ=2.0,const char** whyOut=nullptr) {
     auto fail=[&](const char* w){if(whyOut)*whyOut=w;return false;};

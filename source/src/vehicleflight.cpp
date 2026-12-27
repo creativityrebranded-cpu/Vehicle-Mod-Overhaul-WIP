@@ -1,13 +1,12 @@
+#include "healthlogic.h"
 #include "cartrack.h"
 #include "trafficrank.h"
 #include "trafficpair.h"
-#include "roadtrial.h"
 #include "vehicleflight.h"
 #include "extralock.h"
 #include "handoff.h"
 #include "trafficpool.h"
 #include "laneline.h"
-#include "railturn.h"
 #include "planframe.h"
 #include "fieldvolume.h"
 #include "fieldboxapi.h"
@@ -20,7 +19,10 @@
 #include "trafficcensusapi.h"
 #include "runtimeforms.h"
 #include "loadedarea.h"
+#include "handoffstage.h"
+#include "handoffledger.h"
 #include "routesurvey_run.h"
+#include "movecheck.h"
 #include "movecmd.h"
 #include "worldroad.h"
 #include "continuousrail.h"
@@ -33,7 +35,6 @@
 #include <filesystem>
 #include <fstream>
 #include "surface.h"
-#include "tracking.h"
 #include "cornerforce.h"
 #include "planprobe.h"
 #include "vehicle_probe.h"
@@ -44,6 +45,8 @@
 #include "hoverthrust.h"
 #include "goaldoor.h"
 #include "jobline.h"
+#include "longpath.h"
+#include "followerbutton.h"
 #include "cameraahead.h"
 #include "contactevent.h"
 #include <unordered_map>
@@ -62,13 +65,12 @@
 #include "bindings.h"
 #include "passenger.h"
 #include "features.h"
-#include "scriptdrive.h"
 #include "centrewell.h"
+#include "drivehost.h"
 #include "overrides.h"
 #include "profileclass.h"
 #include "railtyres.h"
 #include "pathfollow.h"
-#include "planenergy.h"
 #include "planspeed.h"
 #include "coverfight.h"
 #include "keygesture.h"
@@ -90,6 +92,10 @@
 #include "navfield.h"
 #include "environment.h"
 #include "bodybinding.h"
+#include "carpilot.h"
+#include "carpush.h"
+#include "carroad.h"
+#include "carspeed.h"
 #include "hoverlogic.h"
 #include "bodyattitude.h"
 #include "freeroll.h"
@@ -167,6 +173,7 @@
 #include "trafficinspect.h"
 #include "routeedit.h"
 #include "playclock.h"
+#include "holdrules.h"
 #include "traffichealthapi.h"
 #include "costparts.h"
 #include "pairlease.h"
@@ -176,6 +183,16 @@
 
 namespace vehicleflight
 {
+	static bool g_summonAsked = false;
+	static int (*g_tripOf)(unsigned vehicle, FvoTripClaim* out) = nullptr;  // the add-on: the trip a traffic car is on (carroad.h)
+	void SetTripOf(int (*tripOf)(unsigned, FvoTripClaim*)) { g_tripOf = tripOf; }
+	void RequestSummon() { g_summonAsked = true; }
+	// A follower's car is brought by its own small path: your summon keys, slot and vehicle are never touched by it.
+	struct Fetch { std::uint32_t npc = 0, car = 0; ULONGLONG at = 0; int spot = 0; };
+	static std::vector<Fetch> g_fetch;
+	void FetchCar(std::uint32_t npc, std::uint32_t car) { CancelFetch(npc); g_fetch.push_back({ npc, car, GetTickCount64(), 0 }); }
+	bool Fetching(std::uint32_t npc) { for (const auto& f : g_fetch) if (f.npc == npc) return true; return false; }
+	void CancelFetch(std::uint32_t npc) { std::erase_if(g_fetch, [&](const Fetch& f) { return f.npc == npc; }); }
 	std::atomic<std::uint32_t> g_emptyHeld[64]{};  // empty vehicles held far from the player (read by physics threads)
 	bool EmptyHeld(std::uint32_t id) { if (id) for (const auto& h : g_emptyHeld) if (h.load(std::memory_order_relaxed) == id) return true; return false; }
 	// Internal: the navigation settings of the profile driving this pilot (pilot 0 = the player's vehicle), stored with each goal and read by the navigation service.
@@ -403,38 +420,16 @@ namespace vehicleflight
 		constexpr ULONGLONG kViewKeepMs = 3000, kBumpRecentMs = 5000, kDangerHoldMs = 2000, kOutMidMs = 250, kOutFarMs = 500, kNearOutMs = 100;
 		bool g_straight[1 + prefetch::kSlotPilotCount] = {};
         // What World keeps per lane car (removal 2026-11-14; the old lane driver's state is gone): the road's lanes at the car (asked every
-        // gather, for the energy plan's frame and the corridor rays) and the hover follower's wanted height (the height hold reads it).
+        // gather, for the driving and its rays) and the hover follower's wanted height (the height hold reads it).
         struct LaneCar { FvoRoadLanesV1 roadLanes{}; bool roadLanesOk = false; double height = 0; };
         LaneCar g_laneDriver[1 + prefetch::kSlotPilotCount];
         const char* g_autoOffWhy = "";  // who ended Auto (and so Cruise) last: your key, or the mod's reason (2026-11-05 source tags)  // rail drive: always (2026-11-05 settings strip)
         ULONGLONG g_railLaneAt[1 + prefetch::kSlotPilotCount] = {};
-        double g_railBearing[1 + prefetch::kSlotPilotCount] = {};  // the rail's look-ahead bearing (railturn::Pursue), smoothed
-        double g_railBearingAt[1 + prefetch::kSlotPilotCount] = {};  // when it was last set (smoothing)
-        double g_railAimJump[1 + prefetch::kSlotPilotCount] = {};    // how far the raw aim moved since the last frame (probe)
         double g_railYawCmd[1 + prefetch::kSlotPilotCount] = {};     // the damped turn command
-        // AF-1 (2026-11-12, user: "Yes, unlock it"): the committed plan's path as world points in the order the car reaches them, written
-        // where the plan is handed to the actuator and read by the rail stage, which follows it (pathfollow.h) instead of one look-ahead point
-        // forward and a straight back-up in reverse.
-        struct FollowPath { pathfollow::Path path; bool reverse = false, laneCentre = false; ULONGLONG at = 0; ULONGLONG logAt = 0; };
-        FollowPath g_planPath[1 + prefetch::kSlotPilotCount];
-        // CW-1 step 3 (centre-line well, notes/centreline-well-20261122/PLAN.md): each lane car's lateral plan, made at its World gather and
-        // driven every update. Kept sides live here; `recovering` hands the car to the energy plan's backing-up families while no forward fit
-        // exists (decision D3 default, design section 8). Never in Script mode.
-        struct WellState {
-            std::uint32_t vehicle = 0; centrewell::Memory mem; pathfollow::Path path; bool centre = true;
-            double speed = 0, at = -1, maxOffset = 0; int blockAt = -1; const char* why = "";
-            double blockedStandSince = -1, offRoadSince = -1, clearSince = -1; bool recovering = false; double recoverSince = -1;
-            double wedgeX = 0, wedgeY = 0;  // SR-2: where a Script-mode car wedged
-            double logAt = -1; const char* loggedWhy = ""; int loggedBlock = -2; bool loggedRecover = false;
-        };
-        WellState g_well[1 + prefetch::kSlotPilotCount];
+        // The driver's last command and what its mover can do: the wheel and rail step reads it at 60 Hz (drivedesk.h -> HandOver -> Fly).
+        struct LiveCommand { driver::Command cmd; driver::Can can; ULONGLONG at = 0; };
+        LiveCommand g_live[1 + prefetch::kSlotPilotCount];
         std::mutex g_followLock;
-        // ED-1: the energy plan's stretch to follow (world points already).
-        void NoteFollowPath(int idx, const pathfollow::Path& path, bool reverse, bool laneCentre) {
-            if (idx < 0 || idx >= int(sizeof g_planPath / sizeof g_planPath[0])) return;
-            std::lock_guard lk(g_followLock); FollowPath f; f.path = path; f.reverse = reverse; f.laneCentre = laneCentre; f.at = GetTickCount64(); f.logAt = g_planPath[idx].logAt; g_planPath[idx] = f;
-        }
-        struct EnergyLog { ULONGLONG at = 0; bool used = false; const char* why = ""; } g_energyLog;
         // Path rays (2026-11-05 avoidance pass): horizontal rays cast along the lane path array the car will drive, at the car's edges
         // and centre and the lane's edges, low (kerb height) and mid (body height); filled in by the lane branch, cast in AskCorridors.
         double g_railHalfW[1 + prefetch::kSlotPilotCount] = {}, g_railLaneHalf[1 + prefetch::kSlotPilotCount] = {};
@@ -442,31 +437,20 @@ namespace vehicleflight
         ULONGLONG g_railRoadNAt[1 + prefetch::kSlotPilotCount] = {};
         double g_railFloorZ[1 + prefetch::kSlotPilotCount] = {};
         ULONGLONG g_railFloorZAt[1 + prefetch::kSlotPilotCount] = {};
+        double g_railFloorXY[1 + prefetch::kSlotPilotCount][2] = {};  // where it was measured
         corridorwall::Barrier g_railWall[1 + prefetch::kSlotPilotCount] = {};
         ULONGLONG g_railWallAt[1 + prefetch::kSlotPilotCount] = {};
         unsigned g_pathPhase[1 + prefetch::kSlotPilotCount] = {}, g_pathRaysAsked[1 + prefetch::kSlotPilotCount] = {}, g_pathRayHits[1 + prefetch::kSlotPilotCount] = {},
             g_pathRayFaces[1 + prefetch::kSlotPilotCount] = {};
         bool g_pathRayMode[1 + prefetch::kSlotPilotCount] = {};
-        double g_bodyAt[1 + prefetch::kSlotPilotCount] = {};  // world truth A: last body check per pilot
         // World truth B1: a body-check touch stands as a stopping shape for bodyHold s; the nearest eased hit ahead triggers the check.
         struct BodyTouch{double x=0,y=0,z=0,until=0;std::uint32_t owner=0;int layer=-1;};BodyTouch g_bodyTouch[1 + prefetch::kSlotPilotCount];
         double g_easedNear[1 + prefetch::kSlotPilotCount] = {};
         unsigned g_truthStat[1 + prefetch::kSlotPilotCount][4] = {};  // B1 since the last plan.context: dropped explained, eased, kept, touch shapes
         unsigned g_aimHow[1 + prefetch::kSlotPilotCount][3] = {};  // A1: ray ends aimed by 0 authored, 1 survey floor, 2 car offset
-        ULONGLONG g_aimLogAt[1 + prefetch::kSlotPilotCount] = {};
-        ULONGLONG g_railHighLog[1 + prefetch::kSlotPilotCount] = {};
         unsigned g_pathLayers[1 + prefetch::kSlotPilotCount][64] = {}, g_hullHits[1 + prefetch::kSlotPilotCount] = {}, g_hullAnswers[1 + prefetch::kSlotPilotCount] = {};
         // Smoothed aim (2026-11-05 jitter pass): the look-ahead bearing may swing at most 2 rad/s, so a corner or a segment change does
         // not jump the steering target.
-        void RailAim(int idx, double raw, double now)
-        {
-            const double dt = std::clamp(now - g_railBearingAt[idx], 0.0, 0.1);
-            const double gap = std::remainder(raw - g_railBearing[idx], 6.283185307179586);
-            g_railAimJump[idx] = std::fabs(gap);
-            if (g_railBearingAt[idx] <= 0 || now - g_railBearingAt[idx] > 0.5) g_railBearing[idx] = raw;
-            else g_railBearing[idx] += std::clamp(gap, -2.0 * dt, 2.0 * dt);
-            g_railBearingAt[idx] = now;
-        }
         // Far rail (2026-11-05, the user: "vehicles also not moving till we're close"): a traffic car whose model is not loaded has no
         // physics body, so nothing moves it. It is moved along its lane by writing its position and heading directly, the way the
         // mod already keeps an unloaded driver on its vehicle (the game's position setter would take a seated driver out). Lane
@@ -490,12 +474,9 @@ namespace vehicleflight
         }
         // Cruise boost: the rail's target speed may rise when only the car's top speed holds it back (corners still win).
         int g_scriptLogged[1 + prefetch::kSlotPilotCount] = {};  // Script mode: last state logged per pilot (0 off, 1 on)
-        double g_railCorner[1 + prefetch::kSlotPilotCount] = {};   // this frame's corner speed limit (1e9 none)  // when this pilot last drove a Drive lane on lane waypoints
         ULONGLONG g_navWantAt[1 + prefetch::kSlotPilotCount] = {};
         planrun::Odometer g_planOdo[1 + prefetch::kSlotPilotCount];  // real distance along the road (the lane window's station stays near 6 m)
-        const char* g_travelWhy[1 + prefetch::kSlotPilotCount] = {}; bool g_travelAir[1 + prefetch::kSlotPilotCount] = {}, g_travelBlock[1 + prefetch::kSlotPilotCount] = {}; double g_travelAt[1 + prefetch::kSlotPilotCount] = {};  // G37: the last travelmode reason
         planrays::Budget g_rayBudget;  // step 6: path sweeps shared across plan cars, nearest first
-        ULONGLONG g_rayBudgetLogAt = 0;
         contactevent::Bus<64> g_contacts;  // step 6, G6: one event per contact; World (a shape that expires) and Progress listen, health counts
         struct JobLineState { FvoLaneGuidanceV1 lane{}; double at = -1, gx = 0, gy = 0; bool ok = false; };  // GD-1: each pilot's job line
 JobLineState g_jobLine[1 + prefetch::kSlotPilotCount];
@@ -504,21 +485,6 @@ const char* g_jobLineWhy[1 + prefetch::kSlotPilotCount] = {};
 const char* g_driverOwner[1 + prefetch::kSlotPilotCount] = {};
 double g_driverOwnerAt[1 + prefetch::kSlotPilotCount] = {};
 double g_ownerSummaryAt = -1;
-// GD-1 switch: settings.ini [traffic] planJobs (default 1 in test builds, 0 in FVO_RELEASE). Re-read when the file changes; traced.
-bool JobLinesOn()
-{
-#ifdef FVO_RELEASE
-	constexpr int kDefault = 0;
-#else
-	constexpr int kDefault = 1;
-#endif
-	static fvopaths::Watch watch; static std::atomic<bool> on{ kDefault != 0 };
-	if (watch.Changed(fvopaths::Settings())) {
-		const bool now = GetPrivateProfileIntW(L"traffic", L"planJobs", kDefault, fvopaths::Settings().c_str()) != 0;
-		on.store(now); logger::Write("OBS system=plan.door vehicle=00000000 event=job_lines_switch on=%d reason=settings_traffic_planJobs default=%d", int(now), kDefault);
-	}
-	return on.load();
-}
 // CB-2 (combat on the plan): combat's aim point and whether it may go on the plan this frame (PilotCombatAim; stale after 300 ms).
 struct CombatAim { double x = 0, y = 0, z = 0; ULONGLONG at = 0; bool onPlan = false, aim = false; };
 CombatAim g_combatAim[1 + prefetch::kSlotPilotCount];
@@ -537,21 +503,6 @@ bool VolumeEverywhereOn()
 	if (watch.Changed(fvopaths::Settings())) {
 		const bool now = GetPrivateProfileIntW(L"traffic", L"planVolumeEverywhere", kDefault, fvopaths::Settings().c_str()) != 0;
 		on.store(now); logger::Write("OBS system=world.volume vehicle=00000000 event=volume_everywhere_switch on=%d reason=settings_traffic_planVolumeEverywhere default=%d", int(now), kDefault);
-	}
-	return on.load();
-}
-// CB-7 switch: settings.ini [traffic] planCombat (default 1 in test builds, 0 in FVO_RELEASE). Off: today's stick path. Traced.
-bool CombatLinesOn()
-{
-#ifdef FVO_RELEASE
-	constexpr int kDefault = 0;
-#else
-	constexpr int kDefault = 1;
-#endif
-	static fvopaths::Watch watch; static std::atomic<bool> on{ kDefault != 0 };
-	if (watch.Changed(fvopaths::Settings())) {
-		const bool now = GetPrivateProfileIntW(L"traffic", L"planCombat", kDefault, fvopaths::Settings().c_str()) != 0;
-		on.store(now); logger::Write("OBS system=plan.combat vehicle=00000000 event=combat_lines_switch on=%d reason=settings_traffic_planCombat default=%d", int(now), kDefault);
 	}
 	return on.load();
 }
@@ -593,20 +544,12 @@ bool CombatLineNow(int idx, ULONGLONG now) { return idx >= 0 && idx < int(sizeof
 // bearing and speed, read by the hover's thrust and strafe channels in the same frame (stale after 300 ms).
 struct PlanSplit { ULONGLONG at = 0; double travel = 0, speed = 0; };
 PlanSplit g_planSplit[1 + prefetch::kSlotPilotCount];
-// One-authority step 7 (notes/redesign-20261112/ONE_AUTHORITY_DESIGN.md section 16): with [traffic] planEnergy on (test builds), the energy
-// Plan is the one decision for every car; the legacy pipeline stays in the source behind planEnergy=0 for one release.
-bool g_testActive[1 + prefetch::kSlotPilotCount] = {};          // a spot test owns this car now (it keeps its own pulse; D12 exception, below)
-ULONGLONG g_energyOwnsAt[1 + prefetch::kSlotPilotCount] = {};   // when the energy plan last decided this car (GetTickCount64)
-double g_energyAuthLogAt[1 + prefetch::kSlotPilotCount] = {};
 goaldoor::Door<1 + prefetch::kSlotPilotCount> g_door;  // step 4: one way in for every goal; Route reads ending and facing here
         // planHover (step 4): the plan's Mode decides; the old selector's answer is kept to log disagreements, and the plan's last mode is
         // what the lane driver is given on the next update (the plan is committed with its own latch, so it cannot flicker).
         bool g_planFlies[1 + prefetch::kSlotPilotCount] = {};
         bool g_driveOnlyLane[1 + prefetch::kSlotPilotCount] = {};  // NH-1 / 2026-11-23: drive-only lane never hovers or climbs
         double g_planStepAt[1 + prefetch::kSlotPilotCount] = {};  // when planrun::Step last ran for this pilot (a plan older than 1 s is not fresh)
-        double g_hoverLogAt[1 + prefetch::kSlotPilotCount] = {};
-        ULONGLONG g_planHudAt = 0;
-        double g_planHitsAt[1 + prefetch::kSlotPilotCount] = {};  // plan.hits trace clock per pilot
         double g_surfaceLogAt[1 + prefetch::kSlotPilotCount] = {}; double g_wholeBoxLogAt[1 + prefetch::kSlotPilotCount] = {};  // WB-1  // plan.surface trace clock per pilot
         // Look-ahead doubt probe: spots each car probed lately, its counters for the 1 s trace, and the shared per-frame ray budget (main thread).
         planprobe::Recent g_probeRecent[1 + prefetch::kSlotPilotCount];
@@ -642,7 +585,6 @@ goaldoor::Door<1 + prefetch::kSlotPilotCount> g_door;  // step 4: one way in for
         int g_fieldWas[1 + prefetch::kSlotPilotCount] = {}; double g_fieldLogAt[1 + prefetch::kSlotPilotCount] = {};
         std::unordered_map<std::uint32_t, int> g_planPilot;
         std::uint32_t g_planLogged[1 + prefetch::kSlotPilotCount] = {};
-        double g_planReportAt[1 + prefetch::kSlotPilotCount] = {}, g_planSignsAt = 0;
         // PC-1 (2026-11-08): per-car planning cost aggregator, logged every 5 s as OBS system=plan.cost.
         struct PlanCostAgg {
             std::mutex lock;
@@ -823,6 +765,7 @@ goaldoor::Door<1 + prefetch::kSlotPilotCount> g_door;  // step 4: one way in for
 		};
 		// Per-pilot functions bind local `g` / `g_sh` to their pilot's state, hiding pilot 0's on purpose.
 #pragma warning(disable : 4459)
+		unsigned long long g_pilotFrames = 0;  // one per frame the pilots run; routesurvey::Frame ticks about 3 times a second, so costs "a frame" read too high
 		// Pilots: 0 is the player's rover (escort: summon / follow / the player's own hover); 1..3 fly NPC-driven
 		// vehicles with the same model, terrain assist and avoidance.
 		constexpr int kPilots = 1 + prefetch::kSlotPilotCount;
@@ -930,6 +873,22 @@ goaldoor::Door<1 + prefetch::kSlotPilotCount> g_door;  // step 4: one way in for
 		} g_camRest;
 
 		struct { bool active=false; float min=0, max=0; } g_firstPersonLimits;
+		// 2026-12-26 (the user: "an addition 5 or 10 deg to see the other person"): 8 degrees more to each side at the wheel.
+		// 2026-12-27 (the user: "increase the angle more, I want to be able to see other NPC face"): 45 degrees as a passenger.
+		void FirstPersonTurnLimits(float extra)  // 0 = the game's own limits; 180 = all the way round (passenger)
+		{
+			static float applied = 0; static float was[2] = {}; static bool told = false;
+			float* set[2] = { &At<float>(game::Base(), addr::kVehicleFirstPersonMaxAbsYaw), &At<float>(game::Base(), addr::kVehicleFirstPersonAimMaxAbsYaw) };
+			// 2026-12-27: the widening never ran (no log line in any run), so the game's own values are written out whatever they are.
+			if (extra != 0 && !told) { told = true; logger::Write("Vehicle camera: the game's first-person side limits are %.2f, aiming %.2f degrees", double(*set[0]), double(*set[1])); }
+			if (extra == applied) return;
+			if (applied != 0) { for (int i = 0; i < 2; ++i) *set[i] = was[i]; applied = 0; }
+			if (extra == 0) return;
+			for (int i = 0; i < 2; ++i) if (!std::isfinite(*set[i])) return;
+			for (int i = 0; i < 2; ++i) { was[i] = *set[i]; *set[i] = extra >= 180 ? 180.0f : std::min(180.0f, std::max(0.0f, was[i]) + extra); }
+			applied = extra;
+			logger::Write("Vehicle camera: first-person side look %.0f -> %.0f degrees, aiming %.0f -> %.0f", was[0], *set[0], was[1], *set[1]);
+		}
 		void FirstPersonLookLimits(bool driving)
 		{
 			// 140153F20/F50 register these degree settings; 140FB4D80 clamps
@@ -1234,25 +1193,6 @@ goaldoor::Door<1 + prefetch::kSlotPilotCount> g_door;  // step 4: one way in for
 			}
 			__except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 		}
-		#ifndef FVO_RELEASE
-        // Called only inside the existing native action step. Never sample a removed body.
-        void ObserveRoadStep(std::uintptr_t inst,unsigned body,std::uint64_t result,float dt){
-            const bool gone=physicsstep::ActionRemoved(result);
-            if(!gone&&!(physicsstep::ModelSeconds(dt)>0))return;
-            WheelRead w{};bool dynamic=false;
-            __try{
-                if(!gone&&body){
-                    const auto b=FindBody(inst,0,0,0,true);
-                    if(b.body&&b.motion&&b.id==body&&At<unsigned>(b.body,0x50)==body&&
-                       At<unsigned>(b.motion,0x48)==body&&(At<unsigned>(b.body,0x54)&7)==2){
-                        dynamic=true;
-                        if(!ReadWheels(inst,w))w={};
-                    }
-                }
-            }__except(EXCEPTION_EXECUTE_HANDLER){dynamic=false;w={};}
-            roadtrial::NativeStep(inst,body,gone,dynamic,w.count,w.touching,w.up);
-        }
-#endif
         double ProbeSpeed(std::uintptr_t motion)
 		{
 			__try { const float* v = reinterpret_cast<const float*>(motion + 0x60); return std::sqrt(double(v[0]) * v[0] + double(v[1]) * v[1]); }
@@ -1574,6 +1514,56 @@ goaldoor::Door<1 + prefetch::kSlotPilotCount> g_door;  // step 4: one way in for
 				return std::isfinite(m.maxAngle)&&std::isfinite(m.main);
 			} __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 		}
+		// The one car record's source: the running vehicle's own game data, kept by vehicle and by model, so a car read once (or another of
+		// its model) keeps its values while unloaded or driven virtually.
+		void KeepOwnTorque(std::uintptr_t vehicle, carcap::Drive& d);  // defined with the traction control
+		std::mutex g_driveLock; std::unordered_map<std::uint32_t, carcap::Drive> g_driveByRef, g_driveByBase;
+		bool ReadDrive(std::uintptr_t inst, carcap::Drive& d) {
+			__try {
+				const auto data = *reinterpret_cast<std::uintptr_t*>(inst + wheelgrip::kData), engine = *reinterpret_cast<std::uintptr_t*>(inst + wheelgrip::kEngine),
+					box = *reinterpret_cast<std::uintptr_t*>(inst + 0x58), brake = *reinterpret_cast<std::uintptr_t*>(inst + 0x60);
+				if (!data || !engine || !box || !brake) return false;
+				const auto b = FindBody(inst, 0, 0, 0, true); if (!b.body || !b.motion) return false;
+				const double inverse = vtol::Expand(std::uint16_t(At<std::uint64_t>(b.motion, 0x40) >> 48));
+				if (!(inverse > 1e-9 && inverse < 1000)) return false;
+				d.mass = 1.0 / inverse;
+				const int wheels = *reinterpret_cast<std::int8_t*>(data + wheelgrip::kCount);
+				const auto wheel = *reinterpret_cast<std::uintptr_t*>(data + wheelgrip::kWheels), shares = *reinterpret_cast<std::uintptr_t*>(box + 0x40),
+					brakes = *reinterpret_cast<std::uintptr_t*>(brake + 0x18), gears = *reinterpret_cast<std::uintptr_t*>(box + 0x30);
+				const int shareCount = *reinterpret_cast<int*>(box + 0x48); d.gears = *reinterpret_cast<int*>(box + 0x38);
+				if (wheels <= 0 || wheels > wheelgrip::kMaxWheelCount || !wheel || !shares || !brakes || !gears || d.gears <= 0 || d.gears > carcap::Drive::kGears) return false;
+				double radius = 0, driven = 0, friction = 0;
+				for (int i = 0; i < wheels; ++i) {
+					const double r = *reinterpret_cast<float*>(wheel + i * wheelgrip::kStride), w = i < shareCount ? *reinterpret_cast<float*>(shares + i * 4) : 0.0;
+					radius += r * w; driven += w; friction += *reinterpret_cast<float*>(wheel + i * wheelgrip::kStride + wheelgrip::kFriction);
+					d.brakeTorque += *reinterpret_cast<float*>(brakes + i * 0xC);
+				}
+				if (!(driven > 0)) return false;
+				d.radius = radius / driven; d.share = driven; d.friction = friction / wheels;
+				for (int i = 0; i < d.gears; ++i) d.gear[i] = *reinterpret_cast<float*>(gears + i * 4);
+				auto E = [engine](std::ptrdiff_t at) { return double(*reinterpret_cast<float*>(engine + at)); };
+				d.minRpm = E(wheelgrip::kMinRpm); d.optRpm = E(wheelgrip::kOptRpm); d.maxRpm = E(wheelgrip::kMaxRpm); d.maxTorque = E(wheelgrip::kMaxTorque);
+				d.torqueAtMin = E(0x28); d.torqueAtMax = E(0x2C); d.dragAtMin = E(0x30); d.dragAtOpt = E(0x34); d.dragAtMax = E(0x38);
+				d.shiftDown = *reinterpret_cast<float*>(box + 0x18); d.shiftUp = *reinterpret_cast<float*>(box + 0x1C); d.shiftDelay = *reinterpret_cast<float*>(box + 0x24);
+				d.primary = *reinterpret_cast<float*>(box + 0x20); d.reverse = *reinterpret_cast<float*>(box + 0x28);
+				return d.Valid();
+			} __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+		}
+		void ObserveDrive(Shared& s, std::uintptr_t inst) {
+			static ULONGLONG at[kPilots]{}; const int idx = int(&s - g_shs); const auto now = GetTickCount64();
+			const auto ref = s.vehicle.load(); if (!ref || now - at[idx] < 1000) return; at[idx] = now;
+			const auto base = At<std::uintptr_t>(ref, 0x98);
+			const std::uint32_t id = At<std::uint32_t>(ref, off::kFormId), baseId = base ? At<std::uint32_t>(base, off::kFormId) : 0;
+			carcap::Drive d; const bool read = ReadDrive(inst, d);
+			if (read) KeepOwnTorque(inst, d);
+			std::lock_guard lk(g_driveLock);
+			const bool fresh = !g_driveByRef.count(id);
+			if (read) { g_driveByRef[id] = d; if (baseId) g_driveByBase[baseId] = d; }
+			static std::unordered_set<std::uint32_t> told;
+			if ((read && fresh) || (!read && told.insert(baseId).second))
+				logger::Write("OBS system=vehicle.record base=%08X vehicle=%08X read=%d mass=%.0f wheel_radius=%.2f friction=%.2f rpm=%.0f,%.0f,%.0f torque=%.0f gears=%d primary=%.2f brake_torque=%.0f accel=%.1f brake=%.1f top=%.1f",
+					baseId, id, int(read), d.mass, d.radius, d.friction, d.minRpm, d.optRpm, d.maxRpm, d.maxTorque, d.gears, d.primary, d.brakeTorque, d.Accel(0), d.Brake(), d.Top());
+		}
 		void ObserveCarModel(Shared& s,std::uintptr_t inst)
 		{
 			static std::mutex lock;static std::unordered_set<std::uint32_t> logged;static ULONGLONG liveAt[kPilots]{};
@@ -1636,6 +1626,12 @@ goaldoor::Door<1 + prefetch::kSlotPilotCount> g_door;  // step 4: one way in for
 		struct Traction { float original = 0; double factor = 1.0; bool ok = false, checked = false; double logAt = -1e9; };
 		std::mutex g_tcLock; std::unordered_map<std::uintptr_t, Traction> g_tc;
 		std::atomic<float> g_wheelSlipAny[1 + prefetch::kSlotPilotCount];
+		// The traction control writes the engine's torque: the car record keeps the car's own, untouched value.
+		void KeepOwnTorque(std::uintptr_t vehicle, carcap::Drive& d) {
+			std::uintptr_t engine = 0; float e[4] = {}; if (!EngineRead(vehicle, engine, e)) return;
+			std::lock_guard<std::mutex> lk(g_tcLock); const auto t = g_tc.find(engine);
+			if (t != g_tc.end() && t->second.ok) d.maxTorque = t->second.original;
+		}
 		void ApplyTraction(std::uintptr_t vehicle, int slot, int gear, double dt, double nowS) {
 			std::uintptr_t engine = 0; float e[4] = {}; if (!EngineRead(vehicle, engine, e)) return;
 			std::lock_guard<std::mutex> lk(g_tcLock); auto& t = g_tc[engine];
@@ -1660,9 +1656,6 @@ goaldoor::Door<1 + prefetch::kSlotPilotCount> g_door;  // step 4: one way in for
 		std::atomic<std::uintptr_t> g_yawInstance[1 + prefetch::kSlotPilotCount]{};
         std::atomic<std::uint64_t> g_yawAt[1 + prefetch::kSlotPilotCount]{};
         std::atomic<float> g_yawMeasured[1 + prefetch::kSlotPilotCount];  // TK-1: the body's turn rate about up (rad/s), each physics step
-		// TK-1 (tracking.h): the tracking cap per car, set by the Drive stage, read by the Speed stage next tick (+inf: tracking fine).
-		std::atomic<double> g_trackCap[1 + prefetch::kSlotPilotCount]; std::atomic<const char*> g_trackWhy[1 + prefetch::kSlotPilotCount];
-		tracking::State g_track[1 + prefetch::kSlotPilotCount];
 		struct RearLog { double logAt = -1e9, worst = 0, lastYaw = 0; int flips = 0, steps = 0; };
 		std::mutex g_rearLock; RearLog g_rearLog[1 + prefetch::kSlotPilotCount];
 		void MeasureRear(std::uintptr_t vehicle, int slot, int gear, double nowS) {
@@ -1824,7 +1817,7 @@ goaldoor::Door<1 + prefetch::kSlotPilotCount> g_door;  // step 4: one way in for
         // POD frame: SEH protects the body handles, which can disappear when cells change.
         const char* WriteRailPose(std::uintptr_t vehicle, std::uint32_t bodyId,
                                   const FvoFleetRailPoint& position, const FvoFleetRailPoint& velocity,
-                                  double tangentX = 0.0, double tangentY = 0.0, double feedYawRate = 0.0)
+                                  double tangentX = 0.0, double tangentY = 0.0, double feedYawRate = 0.0, const float* upNormal = nullptr)
         {
             __try {
                 const Body body = FindBody(vehicle, 0, 0, 0, true);
@@ -1859,17 +1852,14 @@ goaldoor::Door<1 + prefetch::kSlotPilotCount> g_door;  // step 4: one way in for
                             spin[0] = 2.5f;
                         }
                     } else {
-                        spin[0] = std::clamp(U[1] * 4.0f, -2.0f, 2.0f);
-                        spin[1] = std::clamp(-U[0] * 4.0f, -2.0f, 2.0f);
+                        // Toward the road's own up (flat when none is known): the turn is up x wanted.
+                        const float nx = upNormal ? upNormal[0] : 0.0f, ny = upNormal ? upNormal[1] : 0.0f, nz = upNormal ? upNormal[2] : 1.0f;
+                        spin[0] = std::clamp((U[1] * nz - U[2] * ny) * 4.0f, -2.0f, 2.0f);
+                        spin[1] = std::clamp((U[2] * nx - U[0] * nz) * 4.0f, -2.0f, 2.0f);
                     }
                 }
-                const double tLen = std::hypot(tangentX, tangentY);
-                if (tLen > 0.05 && std::isfinite(F[0]) && std::isfinite(F[1])) {
-                    const double tx = tangentX / tLen, ty = tangentY / tLen;
-                    const double yawErr = std::atan2(double(F[0]) * ty - double(F[1]) * tx,
-                                                     double(F[0]) * tx + double(F[1]) * ty);
-                    if (std::isfinite(yawErr)) spin[2] = float(std::clamp(yawErr * 5.0 + feedYawRate, -3.5, 3.5));
-                }
+                if (std::hypot(tangentX, tangentY) > 0.05 && std::isfinite(F[0]) && std::isfinite(F[1]))
+                    spin[2] = float(virtualphysics::YawRate(F[0], F[1], tangentX, tangentY, feedYawRate));
                 RailSetSpin(body, spin);
                 return nullptr;
             }
@@ -1878,15 +1868,14 @@ goaldoor::Door<1 + prefetch::kSlotPilotCount> g_door;  // step 4: one way in for
 
         struct RailShared { double share = 1.0; FvoFleetRailPoint velocity{}; };  // share < 1: physics runs and is faded to it
         struct FleetRail {
+            continuousrail::WakeTrail<FvoFleetRailPoint> wakeTrail;
             unsigned driver = 0, body = 0;
             std::uintptr_t instance = 0;
             movecmd::Command cmd;
             fleetrail::Mode mode = fleetrail::Mode::Awaiting;
             bool railOwner = false, seeded = false, nearVeto = false;
             double loadShare = 1.0;  // below 1 just after a loading screen: the rail may hold a car near you
-            double share = 0.0;       // physics part of the one actuator: 0 pure rail, between: both (fleetrail::PhysicsShare)
-            ULONGLONG shareAt = 0;
-            double shareMetres = -1.0;  // the distance the share is read from, with slack
+            double share = 0.0;       // physics part of the one actuator: 0 pure rail, between: both (handoffledger::Engine::Decide)
             bool fixingPlace = false, fixingSpeed = false;
             double station = 0.0;
             FvoFleetRailPoint position{};
@@ -1895,6 +1884,7 @@ goaldoor::Door<1 + prefetch::kSlotPilotCount> g_door;  // step 4: one way in for
             // Soft switching (fleetrail::rules): the rail's own speed, the entry blend and when the mode last changed.
             double railSpeed = 0.0, blendT = 0.0;
             bool blendReady = false;
+            fleetrail::Carried carried{};  // does the game carry this body on after it was placed?
             FvoFleetRailPoint offset{};
             FvoFleetRailPoint ease{}, stepEase{};  // far (virtual) rail: the car's remaining gap to its line
             double blendSeconds = fleetrail::rules::kBlendSeconds;
@@ -1931,7 +1921,14 @@ goaldoor::Door<1 + prefetch::kSlotPilotCount> g_door;  // step 4: one way in for
             const auto r = loadedarea::StepReceipt(id, car.stepSerial, &lost);
             if (r == stepreceipt::Receipt::Pending) return 1;
             const bool landed = r == stepreceipt::Receipt::Landed;
-            if (landed) { car.station = car.stepStation; car.railSpeed = car.stepSpeed; car.position = car.stepTarget; car.ease = car.stepEase; car.refStepAt = car.stepAt; }
+            if (landed) {
+                if (car.mode==fleetrail::Mode::Reference) {
+                    car.wakeTrail.Land(car.position);
+                    car.wakeTrail.Land(car.stepTarget);
+                    car.vphys.lastFloorZ=car.stepTarget.z;
+                    car.vphys.hasLastFloorZ=true;
+                }
+                car.station = car.stepStation; car.railSpeed = car.stepSpeed; car.position = car.stepTarget; car.ease = car.stepEase; car.refStepAt = car.stepAt; }
             else logger::Observe("traffic.fleet_rail", id, lost ? 2u : 3u, "event=%s mode=%s serial=%u station_kept=%.1f", lost ? "step_lost" : "step_dropped", mode, car.stepSerial, car.station);
             car.stepSerial = 0;
             if (!landed) car.stepYawDue = false;
@@ -1977,7 +1974,7 @@ goaldoor::Door<1 + prefetch::kSlotPilotCount> g_door;  // step 4: one way in for
         // Distance-gated FleetRail (2026-11-23): beyond the player's loaded Havok physics radius (~220 m, where road colliders
         // are unloaded), FleetRailStep glides live Full-LOD bodies kinematically along their authored lane spline inside StepDetour
         // (with corner speed, leader headway, smooth entry blend, and 1.5 s exit ramp), freeing PilotsTick CPU for near cars.
-        // Inside (farRadius - 20 m), cars ALWAYS run full dynamic energyplan driving (never gliding beside the player as in AC-1).
+        // Inside (farRadius - 20 m), cars ALWAYS run full physical driving (never gliding beside the player as in AC-1).
         // The game's physics radius (havok cell extents x 50 m, game::ReadLimits), read every 5 s; 0 = unknown.
         double PhysicsRadius() {
             static double radius = 0; static ULONGLONG at = 0; const auto now = GetTickCount64();
@@ -2060,6 +2057,10 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
             return it != g_fleetRails.end() && it->second.railOwner && it->second.share <= 0.0;  // in the shared zone the pilot drives
         }
 
+        // A resting car's origin above its road (run of 2026-12-26: z - floor mostly 0.0-0.1). Road guards aimed 0.45-0.55 and
+        // left cars near you hovering over the road.
+        constexpr double kRoadRest = 0.10;
+
         // One validated body lookup, then reads and writes through it within the same call.
         bool RailBodyAt(std::uintptr_t vehicle, std::uint32_t bodyId, Body& body)
         {
@@ -2094,12 +2095,11 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
         // A body this far from where the rail has the car is not the car's place (2026-12-24, run-after: a body thrown 2 km
         // was pushed along, taken as the car's position and copied onto the car). The rail keeps the car; its pose write
         // brings the body back.
-        constexpr double kBodyFarM = 50.0;
         bool BodyElsewhere(unsigned id, const FleetRail& car, const FvoFleetRailPoint& pose)
         {
             if (!car.seeded) return false;
             const double apart = std::hypot(pose.x - car.position.x, pose.y - car.position.y, pose.z - car.position.z);
-            if (!(apart > kBodyFarM)) return false;
+            if (!continuousrail::DetachedPose(apart,pose.z-car.position.z,car.share)) return false;
             logger::Observe("traffic.fleet_rail", id, 0xB0D1u, "event=body_elsewhere apart=%.0f body=%.1f,%.1f,%.1f car=%.1f,%.1f,%.1f",
                 apart, pose.x, pose.y, pose.z, car.position.x, car.position.y, car.position.z);
             return true;
@@ -2159,6 +2159,26 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
                 if (car.nearVeto||g_manualDriverId.load(std::memory_order_relaxed) == id) return false;
                 const double dt = physicsstep::ModelSeconds(seconds);
                 if (dt <= 0.0) return car.share <= 0.0;
+                // The body may still be at the first reference receipt after streaming.
+                // Catch up inside the existing actuator. Freeze station until read-back.
+                if(car.wakeTrail.count && car.share<=0.0){
+                    if(car.stepSerial || !car.seeded)return true;
+                    FvoFleetRailPoint actual{},velocity{},next{};
+                    if(!ReadRailBody(vehicle,body,actual,velocity))return true;
+                    if(car.wakeTrail.Next(actual,car.position,dt,next)){
+                        if(!g_railView.Outside(actual.x,actual.y,car.position.x,car.position.y,GetTickCount64()) ||
+                           !g_railView.Outside(actual.x,actual.y,next.x,next.y,GetTickCount64())){
+                            car.nearVeto=true;return false;
+                        }
+                        if(const char* fault=WriteRailPose(vehicle,body,next,{})){
+                            car.fault=fault;car.wakeTrail.Reset();
+                        }else{
+                            car.lastStep=GetTickCount64();car.blendReady=false;car.fault="";
+                            logger::Observe("traffic.fleet_rail",id,0xCAC1,"event=wake_sync remaining=%.1f",std::hypot(actual.x-car.position.x,actual.y-car.position.y,actual.z-car.position.z));
+                        }
+                        return true;
+                    }
+                }else if(car.wakeTrail.count)car.wakeTrail.Reset();
                 if (car.share > 0.0) {  // physics runs after the rail's part
                     FvoFleetRailPoint after{};
                     if (AssistRailStep(id, vehicle, body, car, dt, after) && shared) *shared = {car.share, after};
@@ -2282,7 +2302,7 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
                 const auto vfloor = virtualworld::QueryFloor(target.x, target.y, herePt.z, car.vphys.airborne);
                 FvoFleetRailPoint measured{},movingNow{};
                 if(!ReadRailBody(vehicle,body,measured,movingNow)||(car.loadShare>=1.0&&
-                   g_railView.Distance(measured.x,measured.y,GetTickCount64())<=fleetrail::kShareNear-fleetrail::kShareSlack)){
+                   handoffledger::TooNearForFar(g_railView.Distance(measured.x,measured.y,GetTickCount64())))){
                     // No kinematic write near the player: native Havok physics owns the car up close.
                     car.nearVeto=true;
                     return false;
@@ -2301,21 +2321,33 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
                 vpCmd.gravityMps2 = std::clamp(double(g_shs[0].gEst), 1.6, 20.0);
                 vpCmd.dt = dt;
                 vpCmd.floor = {vfloor.haveRoad, vfloor.roadZ, vfloor.haveGround, vfloor.groundZ, vfloor.airRoute};
+                bicycle::Spec vpCar{};
+                vehicleflight::CarSpecOf(id, vpCar);
+                vpCar.maxSpeed = vpCmd.maxHorizMps;
+                vpCmd.car = &vpCar;
+                vpCmd.facing = std::atan2(aheadPt.x - herePt.x, aheadPt.y - herePt.y);
+                float upNormal[3] = { 0.0f, 0.0f, 1.0f };
+                if (car.vphys.haveCar && vfloor.haveRoad && !vfloor.airRoute) {
+                    const double h = car.vphys.car.heading;
+                    const auto tilt = virtualworld::QueryAttitude(measured.x, measured.y, vfloor.roadZ, h, vpCar.halfLength, vpCar.halfWidth);
+                    if (tilt.ok) {
+                        vpCmd.grade = std::tan(tilt.pitch);
+                        const double cp = std::cos(tilt.pitch), sp = std::sin(tilt.pitch), cr = std::cos(tilt.roll), sr = std::sin(tilt.roll);
+                        const double sh = std::sin(h), ch = std::cos(h);
+                        upNormal[0] = float(-sh * sp * cr + ch * sr);
+                        upNormal[1] = float(-ch * sp * cr - sh * sr);
+                        upNormal[2] = float(cp * cr);
+                    }
+                }
+                const bool carriedWas = car.carried.on, carriedKnown = car.carried.known; car.carried.See(measured);
+                if (car.carried.known && (!carriedKnown || carriedWas != car.carried.on)) logger::Observe("traffic.fleet_rail", id, 0xCA20ull + car.carried.on, "event=carried by_the_game=%d speed=%.1f", int(car.carried.on), railSpeed);
                 const auto vpOut = virtualphysics::Step(car.vphys, vpCmd);
                 target = {vpOut.posX, vpOut.posY, vpOut.posZ};
                 velocity = {vpOut.velX, vpOut.velY, vpOut.velZ};
                 // Energy-optimal alignment: match velocity direction (including rejoin blend) + curvature feedforward yaw rate.
                 double alignX = aheadPt.x - herePt.x, alignY = aheadPt.y - herePt.y;
-                const double vHoriz = std::hypot(velocity.x, velocity.y);
-                if (vHoriz > 1.5) {
-                    const double aLen = std::hypot(alignX, alignY);
-                    if (aLen > 0.1) {
-                        alignX = 0.65 * (velocity.x / vHoriz) + 0.35 * (alignX / aLen);
-                        alignY = 0.65 * (velocity.y / vHoriz) + 0.35 * (alignY / aLen);
-                    } else {
-                        alignX = velocity.x; alignY = velocity.y;
-                    }
-                }
+                if (vpOut.byCar) { alignX = std::sin(vpOut.heading); alignY = std::cos(vpOut.heading); }  // the car model's own nose
+                else virtualphysics::Align(velocity.x, velocity.y, alignX, alignY);
                 double feedYawRate = 0.0;
                 {
                     const double d1 = std::hypot(aheadPt.x - herePt.x, aheadPt.y - herePt.y);
@@ -2327,7 +2359,7 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
                         feedYawRate = std::clamp(railSpeed * (dAng / 4.0), -1.8, 1.8);
                     }
                 }
-                if (const char* fault = WriteRailPose(vehicle, body, target, velocity, alignX, alignY, feedYawRate)) {
+                if (const char* fault = WriteRailPose(vehicle, body, car.carried.Place(target, velocity, dt), velocity, alignX, alignY, vpOut.byCar ? 0.0 : feedYawRate, upNormal)) {
                     if (std::strcmp(fault, "step_over_25m") == 0) {
                         // Auto-reseed station from the body's actual position only if the nearest path point is within
                         // 24 m (prevents an infinite re-seed loop if the car genuinely fell > 25 m off the road).
@@ -2371,8 +2403,9 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
 		// +0x10/+0x18, Z at +0x20: the integrator's own store site) and to the body position (+0x30), so the step integrates from the new pose
 		// and the engine's own publisher carries it to the body, bounds and listeners. Nothing here decides; it only writes once and records facts.
 		namespace reloc {
-			bool RailOnStep(std::uintptr_t vehicle, float seconds);
+			bool RailOnStep(std::uintptr_t vehicle, float seconds, RailShared* shared);
             bool RailOwns(std::uint32_t vehicle);
+            bool RailAlone(std::uint32_t vehicle);
 			struct State {
 				std::mutex lock;
 				std::atomic<bool> armed{ false }, ready{ false };
@@ -2472,16 +2505,27 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
 				farrail::RailState st;
 				farrail::Profile profile;
 				vehicleflight::relocate::RailFacts facts;
+				double from = 0, to = 0, elapsed = 0, seconds = 0;  // the blend: physics' share from -> to
 			};
 			Rail g_rail;
-			bool RailWrite(Rail& r, std::uintptr_t vehicle, double dt)
+			bool RailWrite(Rail& r, std::uintptr_t vehicle, double dt, RailShared* shared)
             {
                 auto& facts = r.facts;
                 double ground = 0;
                 const bool known = r.profile.Get(r.st.s + r.p.speed * dt, ground);
                 const auto step = farrail::Step(r.st, r.p, dt, known, ground);
-                if (const char* fault = WriteRailPose(vehicle, r.bodyId, {step.x, step.y, step.z},
-                                                     {step.vx, step.vy, step.vz})) {
+                r.elapsed += dt;
+                const double share = farrail::BlendShare(r.from, r.to, r.elapsed, r.seconds), rail = 1.0 - share;
+                FvoFleetRailPoint at{step.x, step.y, step.z}, velocity{step.vx, step.vy, step.vz};
+                if (share > 0.0) {  // shared: from where physics has the car, by the rail's part; physics keeps only its own part
+                    FvoFleetRailPoint pose{}, moving{};
+                    Body found;
+                    if (!RailBodyAt(vehicle, r.bodyId, found) || !ReadBodyAt(found, pose, moving)) { facts.fault = "body_unreadable"; ++facts.faults; return false; }
+                    at = {pose.x + (step.x - pose.x) * rail, pose.y + (step.y - pose.y) * rail, pose.z + (step.z - pose.z) * rail};
+                    velocity = {moving.x + (step.vx - moving.x) * rail, moving.y + (step.vy - moving.y) * rail, moving.z + (step.vz - moving.z) * rail};
+                }
+                if (r.to > r.from) { velocity.x = step.vx; velocity.y = step.vy; }  // handing to physics: the rail's speed is carried over, not traded for a driver still starting up
+                if (const char* fault = WriteRailPose(vehicle, r.bodyId, at, velocity)) {
                     facts.fault = fault;
                     ++facts.faults;
                     if (fault != std::string_view{"body_changed"}) r.active.store(false, std::memory_order_release);
@@ -2490,6 +2534,8 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
                 facts.steps = r.st.steps; facts.holds = r.st.holds; facts.s = r.st.s;
                 facts.x = step.x; facts.y = step.y; facts.z = step.z;
                 facts.target = step.target; facts.terrainKnown = step.terrainKnown;
+                facts.share = share;
+                if (shared) { shared->share = share; shared->velocity = velocity; }
                 return true;
             }
             bool RailOwns(std::uint32_t vehicle)
@@ -2498,15 +2544,21 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
                 std::lock_guard lk(r.lock);
                 return r.active.load(std::memory_order_acquire) && vehicle == r.vehicleId;
             }
-            bool RailOnStep(std::uintptr_t vehicle, float seconds)
+            bool RailAlone(std::uint32_t vehicle)
+            {
+                auto& r = g_rail;
+                std::lock_guard lk(r.lock);
+                return r.active.load(std::memory_order_acquire) && vehicle == r.vehicleId && farrail::BlendShare(r.from, r.to, r.elapsed, r.seconds) <= 0.0;
+            }
+            bool RailOnStep(std::uintptr_t vehicle, float seconds, RailShared* shared)
             {
                 auto& r = g_rail;
                 if (!r.active.load(std::memory_order_acquire)) return false;
                 std::lock_guard lk(r.lock);
                 if (!r.active.load(std::memory_order_acquire) || vehicle != r.instance) return false;
                 const double dt = physicsstep::ModelSeconds(seconds);
-                if (dt > 0.0) RailWrite(r, vehicle, dt);
-                return true;
+                if (dt > 0.0) RailWrite(r, vehicle, dt, shared);
+                return farrail::BlendShare(r.from, r.to, r.elapsed, r.seconds) <= 0.0;  // shared: physics runs its step too
             }
 		}
 #endif
@@ -2532,7 +2584,31 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
 			}
 			g_actionRemovals.fetch_add(1, std::memory_order_relaxed);
 		}
+#ifndef FVO_RELEASE
+		carpush::Watch g_push; thread_local carpush::V t_gameIn, t_gameOut;
+		carpush::V SpeedOf(std::uintptr_t vehicle)
+		{
+			carpush::V v; __try { if (const Body b = FindBody(vehicle, 0, 0, 0, true); b.motion) { const float* s = reinterpret_cast<const float*>(b.motion + 0x60); v = { s[0], s[1], s[2] }; } } __except (EXCEPTION_EXECUTE_HANDLER) { v = {}; }
+			return v;
+		}
+		std::uint64_t GameStep(std::uintptr_t vehicle, std::uintptr_t world, float seconds)
+		{
+			t_gameIn = SpeedOf(vehicle); const auto result = g_original(vehicle, world, seconds);
+			t_gameOut = physicsstep::ActionRemoved(result) ? t_gameIn : SpeedOf(vehicle); return result;
+		}
+		std::uint64_t StepCar(std::uintptr_t vehicle, std::uintptr_t world, float seconds);
 		std::uint64_t StepDetour(std::uintptr_t vehicle, std::uintptr_t world, float seconds)
+		{
+			const auto body = PhysicsBodyId(vehicle); const bool watched = SlotOfBody(body) >= 0 && physicsstep::ModelSeconds(seconds) != 0.0;
+			const auto start = watched ? SpeedOf(vehicle) : carpush::V{}; const auto result = StepCar(vehicle, world, seconds);
+			if (watched && !physicsstep::ActionRemoved(result)) g_push.Step(body, start, t_gameIn, t_gameOut, SpeedOf(vehicle), GetTickCount64());
+			return result;
+		}
+		std::uint64_t StepCar(std::uintptr_t vehicle, std::uintptr_t world, float seconds)
+#else
+		std::uint64_t GameStep(std::uintptr_t vehicle, std::uintptr_t world, float seconds) { return g_original(vehicle, world, seconds); }
+		std::uint64_t StepDetour(std::uintptr_t vehicle, std::uintptr_t world, float seconds)
+#endif
 		{
 			StepTiming timing;const auto massEpoch=bodymass::observations.Epoch();
 			g_nativeStepSamples.fetch_add(1, std::memory_order_relaxed);
@@ -2548,20 +2624,17 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
             const bool railOwnsStep = FleetRailStep(vehicle, body, seconds, &shared);
 #else
             RailShared shared;
-            const bool railOwnsStep = reloc::RailOnStep(vehicle, seconds) ||
-                (!reloc::HopOwns(vehicle) && FleetRailStep(vehicle, body, seconds, &shared));
+            const bool railOwnsStep = reloc::RailOnStep(vehicle, seconds, &shared) ||
+                (!(shared.share < 1.0) && !reloc::HopOwns(vehicle) && FleetRailStep(vehicle, body, seconds, &shared));
 #endif
             if (railOwnsStep) {
                 // The native step publishes the body. Stale FVO force/wheel controllers do not run in rail mode.
                 for (auto& binding : g_shs)
                     if (binding.physInstance.load() == vehicle) PhysicalRelease(binding);
                 timing.BeginNative();
-                const auto result = g_original(vehicle, world, seconds);
+                const auto result = GameStep(vehicle, world, seconds);
                 timing.EndNative();
                 if (physicsstep::ActionRemoved(result)) ForgetInstance(vehicle, body);  // step result fix; the result goes back unchanged
-#ifndef FVO_RELEASE
-                ObserveRoadStep(vehicle,body,result,seconds);
-#endif
                 return result;
             }
             const PhysicsFade fade{vehicle, body, shared};
@@ -2606,11 +2679,8 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
 			reloc::OnStep(vehicle);   // the armed relocation, if this is its chassis: one substitution before the world integrates
 #endif
 			timing.BeginNative();
-			const auto result = g_original(vehicle, world, seconds);
+			const auto result = GameStep(vehicle, world, seconds);
 			timing.EndNative();
-#ifndef FVO_RELEASE
-            ObserveRoadStep(vehicle,body,result,seconds);
-#endif
 #ifndef FVO_RELEASE
 			reloc::AfterStep(vehicle);
 #endif
@@ -2634,6 +2704,7 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
                 }
                 return result;
             }
+			ObserveDrive(*s,vehicle);
 			ObserveCarModel(*s,vehicle);  // logs only in diagnostic builds (the logger is compiled out in release)
 			const auto ref=s->vehicle.load();
 			if (ref && ref == g_lastDrivenVehicle.load(std::memory_order_relaxed)) {
@@ -2727,8 +2798,9 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
 					const bool isNpcSlot = (&g_sh != &g_shs[0]);
 					const bool floorKnown = g_sh.move.roadZAt != 0 && std::isfinite(g_sh.move.roadZ);
 					const float* curPosPre = reinterpret_cast<const float*>(gb.body + 0x30);
+					const double roadHere = floorKnown ? g_sh.move.RoadUnder(curPosPre[0], curPosPre[1], roadFresh) : 0.0;
 					const bool belowDeck = isNpcSlot && !(g_sh.move.mode == movecmd::Mode::Air) && floorKnown && std::isfinite(curPosPre[2]) &&
-						double(curPosPre[2]) < g_sh.move.roadZ + 0.10 && double(curPosPre[2]) >= g_sh.move.roadZ - 20.0;
+						double(curPosPre[2]) < roadHere - 0.10 && double(curPosPre[2]) >= roadHere - 20.0;
 					const bool unloadedRoadHold = g_sh.probeWheels >= 0 && g_sh.probeWheelsTouching == 0 && !(g_sh.move.mode == movecmd::Mode::Air) && floorKnown;
 					const bool unloadedVoidArrest = g_sh.probeWheels >= 0 && g_sh.probeWheelsTouching == 0 && !(g_sh.move.mode == movecmd::Mode::Air) &&
 						!unloadedRoadHold && (gv[2] < (isNpcSlot ? -1.5f : -10.0f) || (g_sh.pz < -220.0 && gv[2] < -4.0f));
@@ -2767,8 +2839,8 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
 						// Hard floor-penetration guard for NPC tyre-mode cars (catches bridge/ramp seams where a wheel
 						// touches a lower slab while the hull dips below the authored road deck).
 						if (belowDeck) {
-							const double targetZ = g_sh.move.roadZ + 0.45;
-							const float liftVz = float(std::clamp((targetZ - double(tp[2])) * 6.0, 0.5, 10.0));
+							const double climbs = roadFresh && road.z > 0.5 ? -(road.x * double(gv[0]) + road.y * double(gv[1])) / road.z : 0.0;
+							const float liftVz = float(railforce::LiftOnto(roadHere + kRoadRest - double(tp[2]), climbs));
 							if (gv[2] < liftVz) gv[2] = liftVz;
 							spin[0] = 0.0f; spin[1] = 0.0f;
 							needSpinWrite = true;
@@ -2788,7 +2860,7 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
 							if (std::isfinite(liveF[0]) && std::isfinite(liveF[1]) && std::hypot(double(liveF[0]), double(liveF[1])) > 0.1) {
 								const double liveH = std::atan2(double(liveF[0]), double(liveF[1]));
 								const float* at = reinterpret_cast<const float*>(gb.body + 0x30);
-						const double eLive = Wrap(double(g_sh.move.AimAt(at[0], at[1])) - liveH);
+						const double eLive = Wrap(double(g_sh.move.aim) - liveH);
 								double dampedZ = double(spin[2]);
 								if (corridorwall::DampTyreYaw60Hz(eLive, double(spin[2]), double(g_sh.move.maxYaw), dampedZ)) {
 									spin[2] = float(dampedZ);
@@ -2814,7 +2886,7 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
 					// road plane while tracking ramp slope velocity so gravity does not drop it through the unloaded cell.
 					if (unloadedRoadHold) {
 						const float* curPos = reinterpret_cast<const float*>(gb.body + 0x30);
-						const double targetZ = g_sh.move.roadZ + 0.55;
+						const double targetZ = roadHere + kRoadRest;
 						const double outSlopeVz = (roadFresh && road.z > 0.5)
 							? -(road.x * double(gv[0]) + road.y * double(gv[1])) / road.z
 							: 0.0;
@@ -2847,7 +2919,7 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
 					if (std::isfinite(liveF[0]) && std::isfinite(liveF[1]) && std::hypot(double(liveF[0]), double(liveF[1])) > 0.1) {
 						const double liveH = std::atan2(double(liveF[0]), double(liveF[1]));
 						const float* at = reinterpret_cast<const float*>(gb.body + 0x30);
-						const double eLive = Wrap(double(g_sh.move.AimAt(at[0], at[1])) - liveH);  // + = aim is right of nose; spin[2] + = turn left
+						const double eLive = Wrap(double(g_sh.move.aim) - liveH);  // + = aim is right of nose; spin[2] + = turn left
 						const double mYaw = std::clamp(double(g_sh.move.maxYaw), 0.25, 1.6);
 						if ((tyaw > 0.0f && eLive > 0.02) || (tyaw < 0.0f && eLive < -0.02)) {
 							appliedSpinZ = float(std::clamp(-eLive * 2.5, -mYaw, mYaw));
@@ -2884,8 +2956,9 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
 								float* gv = reinterpret_cast<float*>(gb.motion + 0x60);
 								const float* bp = reinterpret_cast<const float*>(gb.body + 0x30);
 								if (std::isfinite(gv[2]) && std::isfinite(bp[2])) {
-									if (floorKnown && double(bp[2]) >= g_sh.move.roadZ - 40.0) {
-										const double targetZ = g_sh.move.roadZ + 0.55;
+									const double roadHere = floorKnown ? g_sh.move.RoadUnder(bp[0], bp[1], GetTickCount64() - g_sh.move.roadAt < 1000) : 0.0;
+									if (floorKnown && double(bp[2]) >= roadHere - 40.0) {
+										const double targetZ = roadHere + kRoadRest;
 										// Below the road: lift onto it. Above it: down to it, at most 3 m/s (was: left hanging).
 										if (double(bp[2]) > targetZ) gv[2] = float(std::max(-3.0, (targetZ - double(bp[2])) * 6.0));
 										else gv[2] = std::max(gv[2], float(std::min(10.0, (targetZ - double(bp[2])) * 6.0)));
@@ -3314,6 +3387,7 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
 			bool drive = false;            // drive mode: hover off, the game's controls
 			ULONGLONG driveSince = 0, hopUntil = 0, drvLog = 0;
 			double cramped = 0;            // score that switches drive mode on
+			carspeed::Track drvTrack;  // the way really covered, for the pedals (carspeed.h)
 			double drvX = 0, drvY = 0, drvSp = 0, drvHead = 0, steerSign = 1.0, steerResp = 0, drvSteer = 0;
 			ULONGLONG drvT = 0;
 			ULONGLONG airSince = 0;
@@ -3393,29 +3467,12 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
 		}
 		int GearOfBody(std::uint32_t body) { const int i = SlotOfBody(body); return i >= 0 ? std::clamp(g_gs[i].gear, 1, 4) : 0; }
 		int GearOfSlot(int slot) { return slot >= 0 && slot < kPilots ? std::clamp(g_gs[slot].gear, 1, 4) : 0; }
-		// FC-1: what the flight planner needs from the route and its own plan for FG-1 (the route's wanted speed; the committed hover
-		// plan's sharpest turn). Written where the plan is submitted / followed, read by the flight tick.
+		// FC-1: the wanted speed and the sharpest turn of the line ahead, for the flight gear (flightgear.h). Negative: leave as it is.
 		std::atomic<float> g_flightWant[kPilots] = {}, g_flightPeak[kPilots] = {};
-		void NoteFlightPlan(int idx, double want, const hoverfollow::Path* path) {
+		void NoteFlightPlan(int idx, double want, double peak) {
 			if (idx < 0 || idx >= kPilots) return;
 			if (want >= 0) g_flightWant[idx].store(float(want), std::memory_order_relaxed);
-			if (path) g_flightPeak[idx].store(float(flightgear::PeakTurn(*path)), std::memory_order_relaxed);
-		}
-		// FC-1 (plan and craft agree): the flight planner's hover turns and tops out exactly as the craft does: the hull in use
-		// (hulllogic::Flight with the gear row's turn share) and the row's top. One record, no second copy of numbers.
-		void FlightSpec(bicycle::Spec& spec, int idx, std::uint32_t self) {
-			if (idx < 0 || idx >= kPilots) return;
-			Shared& s = g_shs[idx];
-			double yaw, lateral, top; int gear;
-			{ std::lock_guard lk(s.lock); yaw = s.hull.yaw; lateral = s.hull.lateral; top = s.row.top; gear = s.row.gear; }
-			const double frameTop = spec.hoverTop;
-			spec.hoverYaw = yaw; spec.hoverLat = lateral; spec.hoverTop = std::min(spec.hoverTop, top);
-			static int loggedGear[kPilots] = {}; static float loggedLat[kPilots] = {}, loggedYaw[kPilots] = {};
-			if (loggedGear[idx] != gear || std::fabs(loggedLat[idx] - float(lateral)) > .05f || std::fabs(loggedYaw[idx] - float(yaw)) > .01f) {
-				loggedGear[idx] = gear; loggedLat[idx] = float(lateral); loggedYaw[idx] = float(yaw);
-				logger::Write("OBS system=plan.flightspec vehicle=%08X pilot=%d gear=%d hover_yaw=%.3f hover_lat=%.2f hover_top=%.1f frame_top=%.1f yaw_at_10=%.3f yaw_at_20=%.3f reason=planner_reads_the_crafts_flight_gear_row",
-					self, idx, gear, yaw, lateral, spec.hoverTop, frameTop, spec.HoverYawAt(10), spec.HoverYawAt(20));
-			}
+			if (peak >= 0) g_flightPeak[idx].store(float(peak), std::memory_order_relaxed);
 		}
 		world::Snapshot g_vsnap;       // this frame's vehicle list (main thread)
 		bool g_vsnapOk = false;
@@ -3671,7 +3728,7 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
 			for (const auto r : modscene::LoadedRefs()) {
 				if (!r || !npcvehicles::LooksLikeActor(r) || npcvehicles::IsDead(r)) continue;
 				const auto p = At<game::Vec3>(r, off::kRefPosition);
-				// Beyond ~260 m, far cars run on FleetRailStep (not energyplan), so distant actors need no per-frame seat query.
+				// Beyond ~260 m, far cars run on FleetRailStep, so distant actors need no per-frame seat query.
 				if (pl && std::hypot(double(p.x) - pp.x, double(p.y) - pp.y) > 260.0) continue;
 				const auto aboard = EngineFn<std::uintptr_t (*)(std::uintptr_t)>(addr::kPlayerVehicle)(r);
 				g_people.push_back({ r, aboard, p.x, p.y, p.z });
@@ -3696,7 +3753,10 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
 				planworld::Shape s; s.source = planworld::Source::Vehicle; s.centre = { w.pos[0], w.pos[1], w.pos[2] }; s.velocity = { w.vel[0], w.vel[1], 0 };
 				s.heading = w.heading; s.halfWidth = std::max(.5, double(w.half[0])); s.halfLength = std::max(1.0, double(w.half[1])); s.halfHeight = 1.2; s.owner = w.formId; s.seenAt = now;
 				const double still = g_worldStill[w.formId].Step(now, std::hypot(w.vel[0], w.vel[1]));
-				s.steerRound = w.who == world::VehicleInfo::Who::Parked || still >= planbranch::rules::stoppedWait || w.outOfTraffic;  // D1; C4: out of traffic per the coordinator
+				const auto commandOf = [&](std::uint32_t id) -> const driver::Command* { const auto it = g_planPilot.find(id); if (it == g_planPilot.end() || it->second < 0 || it->second >= drivehost::kSlots) return nullptr;
+					const auto& l = g_live[it->second]; return l.at && GetTickCount64() - l.at < 1500 ? &l.cmd : nullptr; };  // game thread writes g_live, so it reads it bare
+				s.queued = w.who != world::VehicleInfo::Who::Parked && !w.outOfTraffic && drivedesk::Queues(w.formId, commandOf);
+				s.steerRound = w.who == world::VehicleInfo::Who::Parked || w.outOfTraffic || (!s.queued && still >= planbranch::rules::stoppedWait);  // D1; C4: out of traffic per the coordinator
 				{   // PS-1 (2026-11-12, ramp queue 13:10:44: FF101109 rocked for 40 s, its still clock kept resetting, the car behind waited): passable
 					// means not getting anywhere. A car the core drives is judged by its own plan: under a route hold it is a queue; in recovery or
 					// flagged not moving it is stuck. Any other vehicle: net movement over progressWindow under progressNet.
@@ -3704,9 +3764,7 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
 					if (pc.Rebase(now, w.pos[0], w.pos[1], relocconsumers::Poll(w.formId), w.formId)) g_worldStill[w.formId].Rebase();  // a relocation jump is not progress or a stall
 					else pc.Step(now, w.pos[0], w.pos[1]);
 					const char* why = nullptr;
-					const auto it = g_planPilot.find(w.formId);
-					const bool queued = it != g_planPilot.end() && it->second >= 0 && it->second < 257 && routeguidance::frames[it->second].lane.held;
-					if (queued) why = nullptr;  // under a route hold: a queue, waited behind
+					if (s.queued) why = nullptr;  // under a route hold: a queue, waited behind
 					else if (const double net = pc.Net(now, planbranch::rules::progressWindow); net >= 0 && net < planbranch::rules::progressNet) why = "no_net_progress";
 					if (why && !s.steerRound) {
 						s.steerRound = true;
@@ -4247,6 +4305,7 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
 		}
 		// AS-1: place the vehicle at the air spot once its ground ray answered, only where the camera does not see it now or in the next
 		// kAirSpawnAheadS (vehiclekeep::CameraAhead, code 0) and the map knows no solid there; then follow (cover) brings it in by air.
+		std::atomic<ULONGLONG> g_airPlacedAt{0};
 		void FinishAirMove(std::uintptr_t player)
 		{
 			const auto pp = At<game::Vec3>(player, off::kRefPosition);
@@ -4264,7 +4323,7 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
 			const char* why = seen != 0 ? cameraahead::Name(seen) : solid ? "solid_at_the_spot" : fromPlayer < kAirSpawnMinFromPlayer ? "too_close_to_the_player" : nullptr;
 			if (why) {
 				logger::Write("OBS system=summon.air vehicle=%08X event=spot_refused try=%d at=%.1f,%.1f,%.1f reason=%s camera_turn_deg_s=%.0f ground_from=%s",g_roverId,g_move.airTry,g_move.x,g_move.y,z,why,turn,groundFrom);
-				if (!AirSpot(player)) { g_move.pending = false; notify::Show("Summon: no safe pickup site"); logger::Write("OBS system=summon.air vehicle=%08X event=refused reason=every_air_spot_seen_or_solid tries=%d",g_roverId,g_move.airTry); }
+				if (!AirSpot(player)) { g_move.pending = false; notify::Show("No safe place to summon"); logger::Write("OBS system=summon.air vehicle=%08X event=refused reason=every_air_spot_seen_or_solid tries=%d",g_roverId,g_move.airTry); }
 				return;
 			}
 			g_move.pending = false;
@@ -4281,8 +4340,57 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
 			// Follow (the same as pressing it): the follow loop starts the autopilot at once (the vehicle is over kFollowRelaunch away).
 			g_follow = true; g_guard = false; g_followStill = 0; g_relaunchAt = 0;
 			g_movedToPoint = false; g_movedAt = GetTickCount64();
+			g_airPlacedAt.store(GetTickCount64(), std::memory_order_relaxed);
 			logger::Write("OBS system=summon.air vehicle=%08X event=placed try=%d at=%.1f,%.1f,%.1f over=%s %.1f from_player_m=%.0f camera=out_now_and_ahead follow=on reason=no_safe_ground_spot",
 				g_roverId,g_move.airTry,pos[0],pos[1],pos[2],groundFrom,base,fromPlayer);
+		}
+
+		// Places the follower's car near them, only where you see neither the car leave nor arrive (the user: nothing wrong may show).
+		// A car you can see is not moved: close enough they run to it, else it waits until you look away (20 s, then the nearest car).
+		void FetchTick()
+		{
+			const ULONGLONG now = GetTickCount64();
+			for (std::size_t i = 0; i < g_fetch.size();) {
+				auto& f = g_fetch[i];
+				const auto a = RefById(f.npc);
+				if (!a) { g_fetch.erase(g_fetch.begin() + i); continue; }
+				const auto at = At<game::Vec3>(a, off::kRefPosition);
+				auto car = RefById(f.car);
+				const auto cp = car ? At<game::Vec3>(car, off::kRefPosition) : game::Vec3{};
+				const bool carSeen = car && vehiclekeep::CameraAhead(cp.x, cp.y, cp.z + 1.0, 0.5) != 0;
+				std::uint32_t take = 0; const char* how = nullptr;
+				if (carSeen && std::hypot(double(cp.x) - at.x, double(cp.y) - at.y) <= 80.0) { take = f.car; how = "runs_to_it"; }
+				else if (!carSeen) {
+					const auto pl = Ptr(addr::kPlayerCharacterPtr);
+					const auto pp = pl ? At<game::Vec3>(pl, off::kRefPosition) : at;
+					const int k = f.spot++;
+					const double back = std::atan2(double(at.x) - pp.x, double(at.y) - pp.y) + ((k % 2) ? 1 : -1) * ((k % 8 + 1) / 2) * 0.785398163;
+					const double out = k < 8 ? 12.0 : 25.0, x = at.x + std::sin(back) * out, y = at.y + std::cos(back) * out, yaw = back + 3.14159265358979;
+					if (vehiclekeep::CameraAhead(x, y, at.z + 1.0, 0.5) == 0) {
+						const auto cell = At<std::uintptr_t>(a, off::kRefParentCell);
+						const auto ws = cell ? At<std::uintptr_t>(cell, off::kCellWorldspace) : 0;
+						if (!car) {  // not in the world: made again there
+							if (const unsigned made = trafficpool::RemakeGarageCar(f.car, x, y, at.z + 1.0, yaw)) { f.car = made; car = RefById(made); if (car) { take = made; how = "remade"; } }
+						}
+						else if (ws) {
+							const auto site = environment::CheckSite(f.car, x, y, at.z + 1.0, yaw);
+							if (site.verdict == environment::Verdict::Safe) {
+								float pos[3] = { float(x), float(y), float(site.ground + 0.3) }, rot[3] = { 0.0f, 0.0f, float(yaw) };
+								std::uint64_t handle = *reinterpret_cast<std::uint32_t*>(game::Base() + addr::kInvalidHandle);
+								cartrack::TraceRef(car, "game_MoveReference");
+								__try { EngineFn<void (*)(std::uintptr_t, std::uint64_t*, std::uintptr_t, std::uintptr_t, float*, float*)>(addr::kMoveReference)(car, &handle, cell, ws, pos, rot); take = f.car; how = "placed"; }
+								__except (EXCEPTION_EXECUTE_HANDLER) { logger::Write("OBS system=follow.fetch vehicle=%08X event=move_raised_an_exception", f.car); }
+							}
+						}
+					}
+				}
+				if (!how && now - f.at > 20000) how = "gave_up_nearest";
+				if (!how) { ++i; continue; }
+				logger::Write("OBS system=follow.fetch npc=%08X vehicle=%08X event=%s ms=%llu spots=%d", f.npc, f.car, how, now - f.at, f.spot);
+				const auto npc = f.npc;
+				g_fetch.erase(g_fetch.begin() + i);
+				npcvehicles::BoardFollower(npc, take);
+			}
 		}
 
 		void FinishMove(std::uintptr_t player)
@@ -4318,7 +4426,7 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
                 if(!g_move.air){  // AS-1: no safe ground spot: try the air, out of the camera's view, instead of refusing
                     logger::Write("OBS system=summon.air vehicle=%08X event=start reason=no_safe_ground_spot ground_tries=%d last_reason=\"%s\"",g_roverId,g_move.tries+1,site.reason);
                     g_move.air=true;g_move.airTry=0;AirSpot(player);return;}
-                g_move.pending=false;notify::Show("Summon: no safe pickup site");logger::Write("Summon refused after %d spots: %s",g_move.tries+1,site.reason);return;
+                g_move.pending=false;notify::Show("No safe place to summon");logger::Write("Summon refused after %d spots: %s",g_move.tries+1,site.reason);return;
             }
             g_move.pending=false;
 			const auto cell = At<std::uintptr_t>(player, off::kRefParentCell);
@@ -4336,7 +4444,6 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
 				logger::Write("Rover call: moved to (%.1f, %.1f, %.1f) %s (ground %s)", pos[0], pos[1], pos[2],
 					g_move.summonPoint ? "at the area's summon point" : "next to the player", "validated footprint and boarding side");
 				g_movedToPoint = g_move.summonPoint;
-				if (g_move.summonPoint) notify::Show("Your vehicle is at the summon point");
 				g_movedAt = GetTickCount64();
 			}
 			__except (EXCEPTION_EXECUTE_HANDLER) {
@@ -4371,6 +4478,8 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
 				g_sh.collided = false;
 			}
 			g_hoverVehicles[idx] = 0;
+			std::uintptr_t has[kPilots]; for (int i = 0; i < kPilots; ++i) has[i] = g_hoverVehicles[i].load();
+			const bool keepsClaim = bodybinding::KeepsClaim(releasedVehicle, std::size_t(idx), has);
 			g_driveOut[idx].Clear();
 			g_forwardBoosts[idx] = false;
 			g_hoverBoostWant[idx].store(false); g_hoverBoostActive[idx].store(false);  // BO-2 (the meter itself is reseeded by the physics thread on a vehicle change)
@@ -4380,7 +4489,7 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
 				g_sh.strafe = 0;
 				g_sh.vzOn = false;
 				g_sh.rollAimOn = false;
-				if (!wreck && (g.autopilot || g_sh.autopilot)) {
+				if (!wreck && keepsClaim && (g.autopilot || g_sh.autopilot)) {
 					g_sh.guardVehicle = releasedVehicle;  // an NPC pilot keeps its vehicle routed to it until the guard ends
 					g_sh.guardInstance = g_sh.instance.load(std::memory_order_relaxed);
 					g_sh.guardUntil = GetTickCount64() + kGuardMs;
@@ -4415,7 +4524,7 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
 
 		// CW-1 (2026-11-18, user: "it wants to fly and then drop rather than cruising at whatever state and then switching depending on
 		// route"): Auto / Cruise / the scanner trip on a car that is on its wheels start in drive mode at once (the game's own wheels, the
-		// hover model not writing), exactly as the drive branch enters it; Mode (the energy plan on the route's rule) may switch to the
+		// hover model not writing), exactly as the drive branch enters it; Mode (the driving on the route's rule) may switch to the
 		// hover later where the route allows it. REPLACED: every start was a hover lift-off, then the plan brought it down to drive.
 		// Pair lifecycle A2 (2026-12-19): the Controller's hold. MayMove is read before the pilot lock (never nest pilot, fleet or
 		// native locks) and published to the step as placementHeld. NPC pilots only: the player's own pilot (0) is never held here.
@@ -4434,10 +4543,28 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
 		}
 		void Start(int idx, std::uintptr_t vehicle, bool onWheels);
 		void Start(int idx, std::uintptr_t vehicle) { Start(idx, vehicle, false); }
+		// The car has one pilot: whoever had it before lets go of its body now, not when its 6 s guard runs out (bodybinding.h).
+		void TakeBody(int idx, std::uintptr_t vehicle)
+		{
+			for (int i = 0; i < kPilots; ++i) {
+				auto& o = g_shs[i];
+				if (!bodybinding::LosesClaim(std::size_t(i), std::size_t(idx), o.vehicle.load(), vehicle, g_hoverVehicles[i].load() == vehicle)) continue;
+				ULONGLONG left = 0;
+				{
+					std::lock_guard lk(o.lock); const auto now = GetTickCount64();
+					if (o.guardInstance && now < o.guardUntil) left = o.guardUntil - now;
+					o.guardVehicle = 0; o.guardInstance = 0; o.guardUntil = 0; o.guardMax = 0;
+					o.move.mover = movecmd::Mover::None; o.move.until = 0; o.railMotion.store(0);
+					o.sceneCount = 0; o.instance.store(0); o.bodyId.store(0); o.haveLast = false; o.matched = false; o.vehicle.store(0);
+				}
+				logger::Write("OBS system=traffic.body vehicle=%08X pilot=%d event=taken_over from=%d guard_left_ms=%llu reason=one_pilot_one_body", At<std::uint32_t>(vehicle, off::kFormId), idx, i, (unsigned long long)left);
+			}
+		}
 		void Start(int idx, std::uintptr_t vehicle, bool onWheels)
 		{
 			State& g = g_gs[idx];
 			Shared& g_sh = g_shs[idx];
+			TakeBody(idx, vehicle);
 			PublishPlacementHold(idx, vehicle);  // A2 review 28: a newly bound pair is held before its first step
 			const auto pos = At<game::Vec3>(vehicle, off::kRefPosition);
 			const bool keyDown = g.keyDown;
@@ -4716,7 +4843,7 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
 				}
 			}
 			// The sweep ring (the lane path rays read the old lane driver's path array and are gone with it; the radar's path sweep casts
-			// the car's own hull along the energy plan's path instead).
+			// the car's own hull along the driving's path instead).
 			if (g.autopilot) {
 				const double sweepRange = std::clamp(speed * 2.5, 30.0, 80.0);
 				for (int k = 0; k < kSweepRays; ++k) {
@@ -4901,6 +5028,31 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
 	}
 
     bool PlayerDriving(std::uint32_t id){return id&&g_manualDriverId.load()==id;}
+    double PlanetGravity(){return std::clamp(double(g_shs[0].gEst),1.6,20.0);}
+    bool CarDrive(std::uint32_t vehicle, carcap::Drive& out){
+        if(!vehicle)return false;
+        std::uint32_t baseId=0;
+        {std::lock_guard lk(g_driveLock);if(const auto at=g_driveByRef.find(vehicle);at!=g_driveByRef.end()){out=at->second;return true;}}
+        for(int i=0;i<kPilots;++i){const auto ref=g_shs[i].vehicle.load();
+            if(ref&&At<std::uint32_t>(ref,off::kFormId)==vehicle){if(const auto base=At<std::uintptr_t>(ref,0x98))baseId=At<std::uint32_t>(base,off::kFormId);break;}}
+        std::lock_guard lk(g_driveLock);
+        if(const auto at=g_driveByBase.find(baseId);baseId&&at!=g_driveByBase.end()){out=at->second;return true;}
+        return false;
+    }
+    bool CarSpecOf(std::uint32_t vehicle, bicycle::Spec& spec){
+        if(CarDrive(vehicle,spec.drive)){spec.accel=spec.drive.Accel(0);spec.brake=spec.drive.Brake();}
+        for(int i=0;vehicle&&i<kPilots;++i){
+            const auto& sh=g_shs[i];
+            const auto ref=sh.vehicle.load();
+            if(!ref||At<std::uint32_t>(ref,off::kFormId)!=vehicle)continue;
+            const float lock=sh.carLock.load(),base=sh.carWheelbase.load();
+            if(!(lock>0&&base>0))return false;
+            spec.car={lock,base,sh.carSlope.load(),sh.carInitial.load(),sh.carFull.load()};
+            return true;
+        }
+        return false;
+    }
+    bool OutOfView(double x,double y){return vehiclekeep::RailView().Outside(x,y,x,y,GetTickCount64());}
 
 	bool Active() { return g.active; }
 	std::uint64_t NativeStepCount() { return g_nativeStepTotal.load(std::memory_order_relaxed); }
@@ -5229,7 +5381,7 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
 			return z;
 		}
 		// The path sweep (2026-11-13, after the 19:14 run: the car drove into a fallen tree no ray hit on the way in). The vehicle's OWN hull
-		// is swept along the path it drives now (the energy plan's published path, else straight along the nose; backwards when reversing) out
+		// is swept along the path it drives now (its published path, else straight along the nose; backwards when reversing) out
 		// to its TTC reach, piece by piece, and every body it touches is a radar hit. A swept volume cannot pass something it overlaps: anything
 		// in the way of the hull along that path is found. Every other pass also sweeps half a metre to one side (alternating), for the
 		// follower's tracking error.
@@ -5245,8 +5397,8 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
 			const double reach = std::clamp(std::fabs(speed) * radar::rules::ttc, radar::rules::aheadMin, radar::rules::aheadMax);
 			radar::Segment seg[radar::rules::sweepSegments]; int ns = 0; const char* along = "nose";
 			bool backing = speed < -.3;
-			if (idx < planenergy::kSlots) {
-				const auto r = planenergy::Latest(idx);
+			if (idx < drivehost::kSlots) {
+				const auto r = drivehost::Latest(idx);
 				if (r.ok && r.vehicle == self && r.at && GetTickCount64() - r.at < 600 &&
 					r.path.count >= 2 && (r.reverse == backing || std::fabs(speed) <= .3)) {
 					backing = r.reverse;
@@ -5371,7 +5523,7 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
 					self, idx, S.rays, S.hits, S.lookups, S.lookupFailed, S.collides, S.passes, S.ground, S.floor, S.big, S.floorBodies, S.ownBody, S.conventionA, S.conventionB, st.count, st.pointCount, g_radarOwnInfo[idx],
 					S.sweeps, S.sweepRefused, S.sweepFault, S.sweepBudget, S.contacts, S.sideSweeps, S.airPasses, S.airy, S.sweeps ? S.sweepMicros / double(S.sweeps) : 0.0, S.sweepMicrosMax, S.verified, S.verifyDropped, S.pointsDropped, S.dropFar, S.pointsDropped ? S.dropNear : 0.0, vehicle_probe::RefusalName(vehicle_probe::LastRefusal())); }
 		}
-		// This vehicle's radar boxes appended to a World shape list (the energy plan's input).
+		// This vehicle's radar boxes appended to a World shape list (what the driving sees).
         std::mutex g_floorProofLock;
         std::array<surface::VerifiedFloorPoint, 8> g_floorProofs{};
         std::size_t g_nextFloorProof = 0;
@@ -5380,7 +5532,7 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
             if (!routesurvey::OnMainThread()) return;
             int gateWhy = 0;
             if (!vehicle_probe::GateOpen(gateWhy)) return;
-            const auto request = planenergy::TakeFloorProbe();
+            const auto request = drivehost::TakeFloorProbe();
             if (!request) return;
             const auto& hit = *request;
             const double now = GetTickCount64() / 1000.0;
@@ -5504,22 +5656,14 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
 			}
 		}
 
-		// When a lane car last handed the energy plan a lane snapshot (s): such a car is not a goal car this update (EnergyStep).
-		double g_shadowLaneAt[planenergy::kSlots]{};
 		// A car with no lane: World shapes (kept ray hits, kept collision boxes, vehicles and people) and measured floor levels along the way
 		// from the car to its goal (at most the sub-goal reach), the same sources the lane gathers along its line.
 		void GoalWorld(std::uint32_t self, double x, double y, double base, double gx, double gy, double now,
-			std::vector<planworld::Shape>& shapes, std::vector<planinput::FloorPoint>& floor)
+			std::vector<planworld::Shape>& shapes)
 		{
-			shapes.clear(); floor.clear(); constexpr std::size_t kMax = 160; constexpr int kLevels = 4;
-			const double dist = std::hypot(gx - x, gy - y), reach = std::min(dist, planscene::Scene::kSubGoal + 4.0);
+			shapes.clear(); constexpr std::size_t kMax = 160;
+			const double dist = std::hypot(gx - x, gy - y), reach = std::min(dist, 30.0 + 4.0);
 			const double ux = dist > 1e-3 ? (gx - x) / dist : 0.0, uy = dist > 1e-3 ? (gy - y) / dist : 1.0;
-			floor.push_back({ x, y, base });
-			for (double a = 0; a <= reach + 1e-6; a += 2.0) for (double l = -6; l <= 6; l += 2.0) {  // floor: the level nearest the car's base
-				const double px = x + ux * a + uy * l, py = y + uy * a - ux * l; float lv[kLevels]; const int nl = navmap::GroundLevels(px, py, lv, kLevels);
-				double best = 2.5, z = 0; bool got = false; for (int k = 0; k < nl; ++k) if (std::fabs(lv[k] - base) < best) { best = std::fabs(lv[k] - base); z = lv[k]; got = true; }
-				if (got) floor.push_back({ px, py, z });
-			}
 			for (double a = 0; a <= reach + 1e-6 && shapes.size() < kMax; a += 4.0) {
 				const double px = x + ux * a, py = y + uy * a;
 				navmap::KeptHit kh[32]; const int n = navmap::HitsNear(px, py, base - 1.0, base + 3.5, 6.0, kh, 32);
@@ -5543,20 +5687,8 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
 			planworld::Shape nearby[48]; const int nn = world.Near(x, y, reach + 10.0, self, nearby, 48);
 			for (int k = 0; k < nn && shapes.size() < kMax; ++k) shapes.push_back(nearby[k]);
 		}
-		// O3 (2026-11-14, replaces the brake whenever 0.15 m/s over the ask): the speed the actuators follow is the plan's own speed 0.5 s ahead,
-		// eased by the car's acceleration (6 m/s^2) and braking limits; the brake only when the car is 1.5 m/s over that or the plan stops.
-		double g_askSpeed[1 + prefetch::kSlotPilotCount] = {}, g_askAt[1 + prefetch::kSlotPilotCount] = {};
-		void FollowSpeed(int idx, double target, double now, double brakeLimit, double actual, double& speed, bool& brake)
-		{
-			if (idx < 0 || idx >= int(sizeof g_askSpeed / sizeof g_askSpeed[0])) { speed = target; brake = target < .3 || actual > target + 1.5; return; }
-			double& a = g_askSpeed[idx]; double& at = g_askAt[idx]; const double dt = at > 0 && now > at ? std::min(.5, now - at) : 0.0; at = now;
-			if (target < .3) a = 0;  // a stop is followed at once
-			else if (dt <= 0) a = std::min(target, std::max(a, actual));
-			else a += std::clamp(target - a, -std::max(2.5, brakeLimit) * dt, 6.0 * dt);
-			speed = a; brake = a < .3 || actual > a + 1.5;
-		}
 		// BO-1 (2026-11-19, Speed, user: "in cases where the control has an issue moving forward fast enough or with enough thrust it can just use
-		// boost"): the possible speed with the game's forward boost. Called where FollowSpeed gives the plan's speed (lane and goal scenes) and writes
+		// boost"): the possible speed with the game's forward boost. Called in HandOver and writes
 		// only Output::boost; the decision is boostneed.h with the numbers in planbranch::rules; the actuator in Fly() executes it. The evidence is
 		// measured: the speed along the nose, the tyre pedal's demand (published by the actuator), the game's own boost charge (read after the
 		// native boost update), the rear slip. A hold, a stop line, a brake request, a stop or a reverse never boosts (boostneed.h Decide).
@@ -5592,45 +5724,6 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
 					s.charge, int(s.nativeOn), int(s.meterFresh), int(held), stopDistance, std::isfinite(s.wheelVote) ? s.wheelVote : -1.0, s.steerAbs, s.slipDeg, std::isfinite(s.capSpeed) ? s.capSpeed : -1.0);
 			}
 		}
-		// The energy by term (2026-11-14: the 15:12 crawl at energy 110 with 406 of 408 moves possible did not say which cost held it).
-		const char* TermsText(const energyplan::Terms& t, char* out, std::size_t n)
-		{
-			std::snprintf(out, n, "togo=%.1f progress=%.1f lateral=%.1f speed=%.1f collision=%.1f field=%.1f slope=%.1f gear=%.1f soft=%.1f movers=%.1f low_edge=%.1f hover=%.1f modes=%.1f facing=%.1f end_free=%.1f",
-				t.togo, t.progress, t.lateral, t.speed, t.collision, t.field, t.slope, t.gear, t.soft, t.movers, t.lowEdge, t.hover, t.modes, t.facing, t.endFree);
-			return out;
-		}
-		// CT-1: what the plan weighed: candidates rejected per rule, and the cheapest lane-following plan at each speed (its energy and main
-		// terms, or the rule that rejected it). Beside your car's plan.energy line and every plan.blocked line.
-		void TraceChoices(std::uint32_t self, int idx, const planenergy::Result& r, const char* when)
-		{
-			char rj[400]; std::size_t o = 0; rj[0] = 0;
-			for (int q = 0; q < r.rejectKinds && o < sizeof rj - 64; ++q) o += std::snprintf(rj + o, sizeof rj - o, "%s%s:%d", q ? "," : "", r.rejectName[q] ? r.rejectName[q] : "?", r.rejectCount[q]);
-			char ls[900]; o = 0; ls[0] = 0;
-			for (int q = 0; q < r.laneSpeedCount && o < sizeof ls - 160; ++q) { const auto& L = r.laneSpeeds[q];
-				if (std::isfinite(L.energy)) o += std::snprintf(ls + o, sizeof ls - o, "%s%.1f:E=%.1f(lateral=%.1f,field=%.1f,togo=%.1f,collision=%.1f,speed=%.1f,hover=%.1f,end_free=%.1f)", q ? "|" : "", L.speed, L.energy,
-					L.terms.lateral, L.terms.field, L.terms.togo, L.terms.collision, L.terms.speed, L.terms.hover, L.terms.endFree);
-				else o += std::snprintf(ls + o, sizeof ls - o, "%s%.1f:rejected_%s", q ? "|" : "", L.speed, L.reject && *L.reject ? L.reject : "unnamed"); }
-			logger::Write("OBS system=plan.choices vehicle=%08X pilot=%d when=%s candidate=\"%s\" energy=%.1f clearance_tier=%d wheel_vote_speed=%.2f wheel_vote_reason=%s feasible=%d/%d rejected={%s} lane_speeds={%s} raw_start_grade=%.2f start_grade=%.2f grade_points=%d grade_set_aside=%d max_grade=%.2f floor_set_aside=%d reason=what_the_plan_weighed",
-				self, idx, when, r.why ? r.why : "", r.energy, r.terms.clearanceTier, r.terms.wheelSpeed, r.terms.wheelReason, r.feasible, r.candidates, rj, ls, r.startGrade.raw, r.startGrade.grade, r.startGrade.points, r.startGrade.setAside, r.maxGrade, r.floorSetAside);
-		}
-		// O1 / O4: a car's committed plan replaced (or a challenger held off by the direction hold), traced per car.
-		void TraceSwitch(int idx, std::uint32_t self, const planenergy::Result& r, const char* scene)
-		{
-			static std::uint64_t seen[1 + prefetch::kSlotPilotCount] = {}; if (idx < 0 || idx >= int(sizeof seen / sizeof seen[0]) || seen[idx] == r.at) return; seen[idx] = r.at;
-			{   // HC-3: once a second, how many plans were kept and how many switches went through each rule (the hold working: mostly kept, few instant releases)
-				static int last[1 + prefetch::kSlotPilotCount][6] = {}; static double lastAt[1 + prefetch::kSlotPilotCount] = {};
-				const double t = GetTickCount64() / 1000.0;
-				if (t - lastAt[idx] >= 1.0) { int dlt[6]; bool any = false; for (int q = 0; q < 6; ++q) { dlt[q] = std::max(0, r.rel[q] - last[idx][q]); any |= dlt[q] && q < 5; last[idx][q] = r.rel[q]; }
-					if (any && lastAt[idx] > 0) logger::Write("OBS system=plan.switch vehicle=%08X pilot=%d scene=%s event=summary seconds=%.1f kept=%d got_worse=%d too_close=%d enters_solid=%d yields=%d timer=%d reason=switches_per_rule_since_last_summary",
-						self, idx, scene, t - lastAt[idx], dlt[5], dlt[0], dlt[1], dlt[2], dlt[3], dlt[4]);
-					lastAt[idx] = t; } }
-			if (r.kept && std::strcmp(r.switchWhy, "direction_near_tie_kept") != 0) return;
-			logger::Write("OBS system=plan.switch vehicle=%08X pilot=%d scene=%s event=%s candidate=\"%s\" rival=\"%s\" gap=%.2f offset=%.1f speed_ahead=%.2f why=%s",
-				self, idx, scene, r.kept ? "held" : "switched", r.why ? r.why : "", r.rival ? r.rival : "", r.rivalGap, r.offset, r.speedAhead, r.switchWhy ? r.switchWhy : "");
-		}
-		// Every car on autopilot, every update (removal 2026-11-14: in every build): one tick of its World radar, and for a car with no lane its
-		// goal plan (D13) and step 7 (the plan's newest result writes the controls; none fresh: stand). Lane cars are planned and driven in
-		// AutodriveDecide's lane branch.
 #ifndef FVO_RELEASE
         // Lab stock in FLIGHT (user decision 2026-11-20: the lab spot check must not need driving, wheels or a floor under the road; the below-road
         // floor may not exist). Mode for a private lab pair is flight at one commanded absolute height (stockfloat.h, held by the hover in Fly with
@@ -5752,86 +5845,140 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
         }
 #endif
 
-		void EnergyStep(int idx, std::uint32_t self, const drive::Input& ain, const char* owner, bool floorProofLane)
+		// ---- The driving (DRIVING.md) ------------------------------------------------------------------------------------------------
+		// Every AI car, every update: its order, one line, the driver along it (drivedesk.h) and one command to whatever moves it. The world is
+		// looked at 4 times a second (your own car every update) and kept in drivehost::g_scene; the line is made on a worker thread.
+		bool g_stuck[drivehost::kSlots] = {}; const char* g_stuckWhy[drivehost::kSlots] = {};  // the Check's answer (told to go, pushed, not moving)
+		struct DriveLog { const char* why = ""; double at = 0; } g_driveLog[drivehost::kSlots];
+		bool g_groundOnly[drivehost::kSlots] = {};  // PilotGroundOnly
+		struct DriveCost { double at = 0, us = 0, worst = 0, frameUs = 0, frameWorst = 0; unsigned n = 0, frames = 0; ULONGLONG frame = 0; } g_driveCost;
+
+		driver::Can WheelsCan(int idx, std::uint32_t self, const drive::Input& in)
 		{
-			if (idx < 0 || idx >= planenergy::kSlots || !self) return;
-			auto& d = planenergy::For(idx);
-			const double now = ain.now;
-			const bool lane = now - g_shadowLaneAt[idx] < .5;
-			const bool ordinaryGoal = !lane && owner && std::strcmp(owner, "energy_plan_goal") == 0;
-            bool stockGoal = false;
-#ifndef FVO_RELEASE
-            if (const auto stockLease = npcvehicles::FactoryStockLeaseOf(idx, self, false)) {
-                stockGoal = true;
-                (void)StockFlightTest(idx, self, stockLease, ain);  // the float and its spot pulse (a hover command), no planner, no floor
-            }
-#endif
-            const double estimatedBase = ain.z - ain.shape.originAbove;
-            const double normalBase = ain.groundOk ? ain.groundUnder + (ain.onWheels ? 0.0 : std::max(0.0, ain.above)) : estimatedBase;
-            const double base = stockGoal ? estimatedBase : normalBase;
-            // World radar and the Goal scene use the same local base.
-            RadarStep(idx, self, ain.x, ain.y, base, ain.heading, ain.vx * std::sin(ain.heading) + ain.vy * std::cos(ain.heading),
-                ain.shape.halfWidth, ain.shape.halfLength, ain.now, floorProofLane);
-            const bool goalCar = ordinaryGoal;
-			if (goalCar && planenergy::budget::MaySubmit(now, d.submitAt, planenergy::g_plansInFlight.load(std::memory_order_relaxed))) {
-				static thread_local std::vector<planworld::Shape> shapes; static thread_local std::vector<planinput::FloorPoint> floor;
-				planinput::GoalAsk ask; ask.now = now; ask.carX = ain.x; ask.carY = ain.y; ask.carBase = base; ask.halfLength = ain.shape.halfLength;
-				ask.goal.x = ain.hold ? ain.x : ain.gx; ask.goal.y = ain.hold ? ain.y : ain.gy; ask.goal.radius = std::max(1.5, ain.stop); ask.goal.stop = !ain.keepGoing;
-				ask.travel = ain.permit == drive::Permit::DriveOnly ? 1 : ain.permit == drive::Permit::HoverOnly ? 2 : ain.preferAir ? 0 : 1; ask.hoverPossible = ain.hoverPossible;  // Both with the ground preferred: priced as drive-only (hover only where wheels cannot go), the autopilot's own "preference, not a limit"
-                GoalWorld(self, ain.x, ain.y, base, ask.goal.x, ask.goal.y, now, shapes, floor);
-				RadarAppend(idx, shapes, now);  // radar boxes: measured solids with their real size
-				bicycle::Spec spec; spec.halfWidth = ain.shape.halfWidth; spec.halfLength = ain.shape.halfLength; spec.height = std::max(1.0, ain.shape.height);
-				if (ain.shape.steerLock > 0 && ain.shape.wheelbase > 0) spec.car = { ain.shape.steerLock, ain.shape.wheelbase, ain.shape.slopePoint, ain.shape.initialSlope, ain.shape.fullSteerSpeed };
-				else spec.car = carmodel::Fallback(ain.shape.halfLength);  // not measured yet
-				const double want = ain.cruise && ain.cruiseSpeed > 0 ? ain.cruiseSpeed : ain.speedLimit > 0 ? ain.speedLimit : 12.0;
-				FlightSpec(spec, idx, self); NoteFlightPlan(idx, want, nullptr);  // FC-1: the gear row's hover turn and top; FG-1's wanted speed
-				bicycle::State st; st.x = ain.x; st.y = ain.y; st.heading = ain.heading; st.speed = ain.vx * std::sin(ain.heading) + ain.vy * std::cos(ain.heading);
-				st.input = g_shs[idx].carInput.load(std::memory_order_relaxed); st.z = base; st.mode = ain.onWheels ? 0 : 1;
-				planenergy::SubmitGoal(idx, self, ask, shapes, floor, st, spec, want, now);
+			auto c = FleetRailOwns(self) ? driver::Can::Far() : RailTyresOn() ? driver::Can::Tyres() : driver::Can::Rail();
+			if (in.shape.steerLock > .05 && in.shape.wheelbase > .5) c.turn = std::min(c.turn, std::tan(double(in.shape.steerLock)) / in.shape.wheelbase);  // the measured car
+			double brake = in.limits.brake; if (carcap::Drive own; in.onWheels && vehicleflight::CarDrive(self, own)) brake = own.Brake();
+			c.brake = std::clamp(brake, 2.0, c.brake); c.top = in.limits.driveTop;
+			return c;
+		}
+		driver::Can AirCan(int idx, std::uint32_t self, const drive::Input& in)
+		{
+			auto c = driver::Can::Hover(); c.top = in.limits.hoverTop; if (idx < 0 || idx >= kPilots) return c;
+			double yaw, lateral, top; int gear; { auto& s = g_shs[idx]; std::lock_guard lk(s.lock); yaw = s.hull.yaw; lateral = s.hull.lateral; top = s.row.top; gear = s.row.gear; }
+			if (top > 1) c.top = std::min(c.top, top); if (lateral > .5) c.grip = lateral; if (yaw > .1) c.turn = std::clamp(yaw / 2.0, .1, c.turn);
+			static int logged[kPilots] = {}; if (logged[idx] != gear + 1) { logged[idx] = gear + 1;
+				logger::Write("OBS system=drive.can vehicle=%08X pilot=%d mover=hover gear=%d turn=%.2f grip=%.1f top=%.1f brake=%.1f reason=the_crafts_own_flight_gear", self, idx, gear, c.turn, c.grip, c.top, c.brake); }
+			return c;
+		}
+		std::atomic<std::uint64_t> g_heldBehind[kPilots]{}, g_heldBehindAt[kPilots]{};  // (car << 32) | the car it is held behind
+		int HeldBehind(unsigned* pairs, int max)
+		{
+			int n = 0; const auto now = GetTickCount64();
+			for (int i = 0; i < kPilots && n < max; ++i) if (const auto at = g_heldBehindAt[i].load(); at && now - at < 1500) { const auto v = g_heldBehind[i].load(); pairs[2 * n] = unsigned(v >> 32); pairs[2 * n + 1] = unsigned(v); ++n; }
+			return n;
+		}
+		// The one update both a lane car and a goal car go through.
+		driver::Command DriveCar(int idx, std::uint32_t self, const drive::Input& in, const driveorder::Order& order, const driveline::Line* road, double roomLeft, double roomRight,
+			double cap, double stopAt, const char* stopFor, bool physical, double base, double lineHeading, driver::Can* used)
+		{
+			const auto t0 = std::chrono::steady_clock::now(); auto& desk = drivehost::g_desk[idx]; auto& scene = drivehost::g_scene[idx];
+			drivedesk::Ask a; a.now = in.now; a.car = self; a.order = order; a.onWheels = in.onWheels; a.physical = physical;
+			a.ground = in.groundOk ? double(in.groundUnder) : std::nan(""); a.body.x = in.x; a.body.y = in.y; a.body.z = base; a.body.heading = std::isfinite(lineHeading) ? lineHeading : in.heading;
+			a.body.speed = in.vx * std::sin(a.body.heading) + in.vy * std::cos(a.body.heading);
+			a.body.size.halfWidth = in.shape.halfWidth; a.body.size.halfLength = in.shape.halfLength; a.body.size.height = std::max(1.0, double(in.shape.height)); a.body.size.climb = std::max(.5, double(carcap::kCar.climb));
+			a.can = physical ? WheelsCan(idx, self, in) : driver::Can::Far(); a.air = AirCan(idx, self, in); a.can.top = in.limits.driveTop;
+			a.road = road; a.roomLeft = roomLeft; a.roomRight = roomRight; a.cap = cap; a.stopAt = stopAt; a.stopFor = stopFor; a.boxes = &scene.boxes; a.clear = std::clamp(double(in.limits.hoverClear), 1.0, 6.0);
+			a.floor = [base](double x, double y, double& z) { float lv[4]; const int n = navmap::GroundLevels(x, y, lv, 4); double best = 3; bool got = false; for (int k = 0; k < n; ++k) if (std::fabs(lv[k] - base) < best) { best = std::fabs(lv[k] - base); z = lv[k]; got = true; } return got; };
+			a.stuck = physical && !in.paused && g_stuck[idx]; a.stuckWhy = g_stuckWhy[idx] ? g_stuckWhy[idx] : "";
+			const auto yawAt = g_yawAt[idx].load(std::memory_order_acquire), tick = GetTickCount64();
+			if (yawAt && yawAt <= tick && tick - yawAt <= 250) a.yawRate = -g_yawMeasured[idx].load(std::memory_order_relaxed);
+			const auto c = desk.Update(a, [&](drivedesk::Job&& j) {
+				if (drivehost::g_making.load() >= drivehost::kMaking) return false;
+				j.task.floor = drivehost::Patch(in.x, in.y, in.groundOk ? in.groundUnder : base, [](double x, double y, float* lv, int n) { return navmap::GroundLevels(x, y, lv, n); });  // copied: the worker reads no game data
+				return drivehost::Launch(std::move(j)); });
+			if (used) *used = c.air ? a.air : a.can;
+			if (desk.told.line) logger::Write("OBS system=drive.line vehicle=%08X pilot=%d event=%s asked_because=%s result=%s length=%.1f legs=%zu air=%d whole=%d places_tried=%d turn_share=%.2f pos=%.1f,%.1f,%.1f heading=%.0f",
+				self, idx, desk.onOwn ? "made" : "refused", desk.told.why, desk.told.result, desk.onOwn ? desk.own.Length() : 0.0, desk.own.legs.size(), int(desk.flying), int(desk.own.whole), desk.told.visits, desk.turnShare, in.x, in.y, base, in.heading * 57.29578);
+			g_heldBehind[idx].store((std::uint64_t(self) << 32) | (c.wait == driver::Wait::Car ? c.leader : 0u)); g_heldBehindAt[idx].store(GetTickCount64());  // for the road book
+			auto& lg = g_driveLog[idx];
+			if (c.why && (std::strcmp(c.why, lg.why) != 0 && in.now - lg.at >= .5 || in.now - lg.at >= 5 || in.now < lg.at)) { lg = { c.why, in.now };
+				logger::Write("OBS system=drive.car vehicle=%08X pilot=%d order=%s why=%s wait=%d speed=%.1f actual=%.1f want=%.1f reverse=%d air=%d own_line=%d piece=%s off_line=%.2f heading_err_deg=%.0f left=%.0f leader=%08X gap=%.1f block_at=%.1f far=%d on_wheels=%d boxes=%zu pos=%.1f,%.1f,%.1f",
+					self, idx, driveorder::Name(order.kind), c.why, int(c.wait), c.speed, a.body.speed, order.speed, int(c.reverse), int(c.air), int(desk.onOwn), driveline::Name(c.piece), c.d, c.headingErr * 57.29578, c.left, c.leader, c.gap < 1e8 ? c.gap : -1.0, c.blockAt, int(!physical), int(in.onWheels), scene.boxes.size(), in.x, in.y, base); }
+			auto& co = g_driveCost; const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count(); const auto fr = g_pilotFrames;
+			if (fr != co.frame) { co.frameWorst = std::max(co.frameWorst, co.frameUs); co.frameUs = 0; co.frame = fr; ++co.frames; } co.us += us; co.frameUs += us; co.worst = std::max(co.worst, us); ++co.n;
+			if (in.now - co.at >= 5 || in.now < co.at) { logger::Write("OBS system=drive.cost cars_driven=%u frames=%u avg_us=%.1f worst_us=%.0f frame_avg_ms=%.3f frame_worst_ms=%.2f lines_in_the_making=%d", co.n, co.frames, co.us / std::max(1u, co.n), co.worst, co.us / 1000.0 / std::max(1u, co.frames), co.frameWorst / 1000.0, drivehost::g_making.load()); const auto f = co.frame; co = {}; co.frame = f; co.at = in.now; }
+			return c;
+		}
+		// The command to the movers: the wheel and rail step reads it whole at 60 Hz (g_live), the hover takes bearing, speed and height.
+		void HandOver(int idx, std::uint32_t self, const drive::Input& in, const driver::Command& c, const driver::Can& can, double want, const char* hold, double stopAt, bool goal, const drivehost::View* pulse = nullptr)
+		{
+			auto& g = g_gs[idx]; auto& out = g.adOut; const ULONGLONG tick = GetTickCount64(); const double actual = std::hypot(in.vx, in.vy), forward = in.vx * std::sin(in.heading) + in.vy * std::cos(in.heading);
+			out.reverse = c.reverse && !c.air; out.phase = c.done ? drive::Phase::Arrived : out.reverse ? drive::Phase::Reverse : drive::Phase::Travel; out.why = c.why; out.speed = c.speed; out.climb = 0; out.boost = false;
+			out.brake = c.brake || c.speed < .1; if (out.brake) out.speed = 0; g_planSplit[idx].at = 0;
+			if (c.air) {
+				const double travel = driveline::Wrap(c.bearing + (c.reverse ? driveline::kPi : 0)); double nose = c.bearing;
+				if (g_combatAim[idx].aim && CombatAimFresh(idx, tick)) nose = std::atan2(g_combatAim[idx].x - in.x, g_combatAim[idx].y - in.y);  // the gun's side of a fight: the nose on the target, thrust and strafe along the line
+				out.mode = drive::Mode::Hover; out.bearing = nose; const bool split = c.speed >= .5 && std::fabs(driveline::Wrap(nose - travel)) > .12;
+				if (split) g_planSplit[idx] = { tick, travel, c.speed };
+				out.brake = out.brake || actual > c.speed + .5; g_laneDriver[idx].height = c.z + in.shape.originAbove;
+				if (const double face = drivehost::g_scene[idx].facing; !goal && c.speed < .5 && std::isfinite(face)) out.bearing = face;  // standing in the air: the way it is asked to face
+				BoostSpeed(idx, self, out, false, hold != nullptr, stopAt, std::numeric_limits<double>::infinity(), forward, 0.0, in.now, true, split ? "strafe_plan" : c.turnOnly ? "facing_turn" : nullptr);
+			} else {
+				out.mode = drive::Mode::Drive; out.bearing = in.heading; if (in.onWheels) g_railLaneAt[idx] = tick;
+				if (goal) BoostSpeed(idx, self, out, in.onWheels, hold != nullptr, stopAt, std::numeric_limits<double>::infinity(), forward, std::fabs(g.drvSteer), in.now);
 			}
-			// Lab stock (user decision 2026-11-20): held in FLIGHT at its commanded absolute height, standing (no speed, brake on, nose kept). The hover
-			// in Fly holds that height with no ground reference (stockfloat.h); the spot pulse is StockFlightTest's command. When the lease ends (the
-			// pair is promoted to a route) this branch stops: the ordinary goal plan / lane decides hover or wheels for the route as for any traffic car.
+			NoteFlightPlan(idx, want, c.peakTurn);
+			{ std::lock_guard lk(g_followLock); g_live[idx] = { c, can, tick }; }
+			drivehost::View v; if (pulse) v = *pulse; v.at = tick; v.vehicle = self; v.ok = c.ok; v.goal = goal; v.reverse = c.reverse; v.hover = c.air; v.ownLine = drivehost::g_desk[idx].onOwn; v.speed = c.reverse ? -out.speed : out.speed; v.path = c.path; v.cmd = c; v.why = c.why; drivehost::Publish(idx, v);
+			if (idx == 0 && c.blockBox >= 0) for (const auto& p : drivehost::g_scene[0].probes) if (p.index == c.blockBox) {  // a small thing stops your car: is it only the road? (ProbeBlockerFloor)
+				auto q = p.ask; q.snapshot = in.now; q.carX = in.x; q.carY = in.y; q.carZ = in.z - in.shape.originAbove; q.carHeight = in.shape.height; const auto& last = drivehost::g_probeLast;
+				if (!(last && last->body == q.body && in.now >= last->snapshot && in.now - last->snapshot < 1.5 && std::hypot(q.x - last->x, q.y - last->y) <= .02)) drivehost::g_probe = drivehost::g_probeLast = q; break; }
+		}
+		// Radar for every car; then, for a car with no lane (a job, a summon, an escort, a fight on wheels, your car's trip), its goal order.
+		void GoalStep(int idx, std::uint32_t self, const drive::Input& in, const char* owner, bool floorProofLane)
+		{
+			if (idx < 0 || idx >= drivehost::kSlots || !self) return;
+			bool stock = false;
 #ifndef FVO_RELEASE
-			if (stockGoal) {
-				auto& out = g_gs[idx].adOut; g_energyOwnsAt[idx] = GetTickCount64();
-				out.mode = drive::Mode::Hover; out.phase = drive::Phase::Arrived; out.bearing = ain.heading;
-				out.speed = 0; out.brake = true; out.reverse = false; out.boost = false; out.why = "factory float hold";
-				if (now - g_energyAuthLogAt[idx] >= 2.0 || now < g_energyAuthLogAt[idx]) { g_energyAuthLogAt[idx] = now;
-					logger::Write("OBS system=plan.authority vehicle=%08X pilot=%d event=decides scene=stock_float mode=%s speed=0.00 reverse=0 brake=1 commanded_z=%.2f z=%.2f pos=%.1f,%.1f reason=lab_stock_flight_hold_no_wheels_no_floor",
-						self, idx, drive::Name(out.mode), g_stockFloat[idx].z, ain.z, ain.x, ain.y); }
+			if (const auto lease = npcvehicles::FactoryStockLeaseOf(idx, self, false)) { stock = true; (void)StockFlightTest(idx, self, lease, in); }  // the float and its short push: a hover command
+#endif
+			const double hung = in.z - in.shape.originAbove, base = stock || !in.groundOk ? hung : in.groundUnder + (in.onWheels ? 0.0 : std::max(0.0, in.above));
+			RadarStep(idx, self, in.x, in.y, base, in.heading, in.vx * std::sin(in.heading) + in.vy * std::cos(in.heading), in.shape.halfWidth, in.shape.halfLength, in.now, floorProofLane);
+#ifndef FVO_RELEASE
+			if (stock) {  // lab stock: held in flight at its commanded height, standing
+				auto& out = g_gs[idx].adOut; out.mode = drive::Mode::Hover; out.phase = drive::Phase::Arrived; out.bearing = in.heading; out.speed = 0; out.brake = true; out.reverse = false; out.boost = false; out.why = "factory float hold";
 				return;
 			}
 #endif
-			// Step 7 (one authority): a car with no lane is driven by its goal plan (D13). Wheels: the path follower's bearing and the plan's speed into
-			// the actuators' channels; hover: the hover follower. Not ready: stand.
-			if (goalCar) {
-				const auto ge = planenergy::Latest(idx); const ULONGLONG gage = ge.at ? GetTickCount64() - ge.at : ~0ull;
-				auto& out = g_gs[idx].adOut; g_energyOwnsAt[idx] = GetTickCount64(); const char* gwhy = "";
-				const double gspd = std::hypot(ain.vx, ain.vy);
-				if (ge.at && ge.vehicle == self && ge.goal && gage <= 500 && ge.ok) {
-					if (ge.hover) {
-						hoverfollow::Car hc; hc.x = ain.x; hc.y = ain.y; hc.z = ain.z - ain.shape.originAbove; hc.heading = ain.heading; hc.speed = gspd; hc.originAbove = ain.shape.originAbove;
-						const auto ho = hoverfollow::Follow(ge.hoverPath, hc, gage / 1000.0);
-						NoteFlightPlan(idx, -1, &ge.hoverPath);  // FG-1: the committed hover plan's sharpest turn
-						out.mode = ho.land ? drive::Mode::Drive : drive::Mode::Hover; out.speed = ho.speed; out.brake = ho.brake; out.reverse = false; out.boost = false;
-						out.bearing = (ho.split || ho.facingUsed || ho.hold) ? ho.nose : ho.bearing; out.phase = drive::Phase::Travel;
-						if (!ho.land) BoostSpeed(idx, self, out, false, false, -1.0, std::numeric_limits<double>::infinity(), ain.vx * std::sin(ain.heading) + ain.vy * std::cos(ain.heading), 0.0, now, true, ho.split ? "strafe_plan" : ho.hold ? "holding_spot" : ho.facingUsed ? "facing_turn" : nullptr);  // BO-2: Speed's boost request for a flying car
-						if (idx < int(sizeof g_planSplit / sizeof g_planSplit[0])) { if (ho.split) g_planSplit[idx] = { GetTickCount64(), ho.bearing, ho.speed }; else g_planSplit[idx].at = 0; }
-						gwhy = ho.land ? "hover_landing" : "hover";
-					} else {
-						const auto pf = pathfollow::Follow(ge.path, ain.x, ain.y, ain.heading, ain.vx * std::sin(ain.heading) + ain.vy * std::cos(ain.heading), ge.reverse);
-						const double gtarget = std::fabs(ge.speed) < .1 ? 0.0 : ge.reverse ? std::max(0.0, -ge.speedAhead) : std::max(0.0, ge.speedAhead);
-						out.mode = drive::Mode::Drive; out.reverse = ge.reverse; FollowSpeed(idx, gtarget, now, ain.limits.brake, gspd, out.speed, out.brake); TraceSwitch(idx, self, ge, "goal");
-						BoostSpeed(idx, self, out, ain.onWheels, false, -1.0, ge.terms.wheelSpeed, ain.vx * std::sin(ain.heading) + ain.vy * std::cos(ain.heading), std::fabs(g_gs[idx].drvSteer), now);  // BO-1: Speed's boost request
-						if (pf.ok) out.bearing = pf.bearing; out.phase = ge.reverse ? drive::Phase::Reverse : drive::Phase::Travel; gwhy = "wheels";
-					}
-					out.why = ge.why;
-				} else { out.speed = 0; out.brake = true; out.reverse = false; out.boost = false; out.why = "energy plan not ready"; gwhy = !ge.at ? "no_result_yet" : ge.vehicle != self ? "result_for_another_car" : !ge.goal ? "lane_scene_result" : gage > 500 ? "result_stale" : "no_finite_candidate"; }
-				if (now - g_energyAuthLogAt[idx] >= 2.0 || now < g_energyAuthLogAt[idx]) { g_energyAuthLogAt[idx] = now;
-					logger::Write("OBS system=plan.authority vehicle=%08X pilot=%d event=decides scene=goal mode=%s speed=%.2f reverse=%d brake=%d age_ms=%llu candidate=\"%s\" state=%s pos=%.1f,%.1f reason=one_authority_energy_plan",
-						self, idx, drive::Name(out.mode), out.speed, int(out.reverse), int(out.brake), static_cast<unsigned long long>(ge.at ? gage : 0), ge.why ? ge.why : "", gwhy, ain.x, ain.y); }
+			if (!owner || std::strcmp(owner, "goal") != 0) return;
+			driveorder::Goal q; q.x = in.gx; q.y = in.gy; q.z = in.gz; q.radius = in.stop; q.vx = in.targetVx; q.vy = in.targetVy; q.keepGoing = in.keepGoing; q.hold = in.hold; q.preferAir = in.preferAir; q.hoverPossible = in.hoverPossible;
+			q.wheelsOnly = in.permit == drive::Permit::DriveOnly; q.airOnly = in.permit == drive::Permit::HoverOnly; q.speed = in.cruise && in.cruiseSpeed > 0 ? in.cruiseSpeed : in.speedLimit > 0 ? in.speedLimit : std::hypot(in.gx - in.x, in.gy - in.y) > jobline::rules::handBack ? 15.0 : 12.0;
+			if (followerbutton::GroundOnly(g_groundOnly[idx], g_gs[idx].adCombat, in.groundOk, in.z - in.shape.originAbove - in.groundUnder, in.gz - in.groundUnder)) { q.wheelsOnly = true; q.preferAir = false; }  // you are on the ground: so is the car
+			auto order = driveorder::FromGoal(q); if (idx >= 1 && !order.hold && npcvehicles::PlayerBoarding() == self) order.hold = "you_are_getting_in";
+			if (idx >= 1 && !in.driverSeated && !order.hold) order.hold = "no_driver_in_the_seat";
+			auto& scene = drivehost::g_scene[idx];
+			if (scene.vehicle != self || !scene.goal || in.now - scene.at >= .25 || in.now < scene.at) {
+				static thread_local std::vector<planworld::Shape> shapes; GoalWorld(self, in.x, in.y, base, order.hold ? in.x : in.gx, order.hold ? in.y : in.gy, in.now, shapes);
+				RadarAppend(idx, shapes, in.now); drivedesk::Boxes(shapes, in.now, [](const planworld::Shape&) { return false; }, scene.boxes);
+				scene.vehicle = self; scene.at = in.now; scene.goal = true; scene.probes.clear();
 			}
+			// Farther than the line maker reaches: one A* road to within the radius, driven as traffic drives a lane (longpath.h).
+			static struct GoalRoad { driveline::Line line; std::uint32_t car = 0; double gx = 0, gy = 0, at = -1e9; std::uint64_t id = 0; } roads[drivehost::kSlots];
+			auto& way = roads[idx]; const driveline::Line* road = nullptr; const double far_ = std::hypot(in.gx - in.x, in.gy - in.y);
+			if (way.car != self || far_ <= longpath::kFrom || order.hold || !in.onWheels || order.travel == driveorder::Travel::Air) { way.line = {}; way.at = -1e9; way.car = self; }
+			if (far_ > longpath::kFrom && !order.hold && in.onWheels && order.travel != driveorder::Travel::Air) {
+				bool stale = !way.line.Usable() || std::hypot(in.gx - way.gx, in.gy - way.gy) > std::max(8.0, .1 * far_);
+				if (!stale) { const auto at = driveline::Project(way.line, way.line.legs.front(), in.x, in.y, base); stale = !at.ok || at.gap > 14 || way.line.Length() - at.s < 15; }
+				if (stale && in.now - way.at > 3.0) {
+					const char* why = ""; way.at = in.now; way.gx = in.gx; way.gy = in.gy;
+					const bool got = longpath::Find([](double x, double y, double z) { return navmap::At(x, y, z); }, in.x, in.y, base, in.gx, in.gy, std::max(1.5, double(in.stop)), in.shape.halfWidth, way.line, why);
+					if (got) way.id = (std::uint64_t(self) << 32) ^ ++way.id ^ 0x60A10000ull;
+					logger::Write("OBS system=drive.way vehicle=%08X pilot=%d event=%s reason=%s to_goal_m=%.0f length=%.0f points=%zu", self, idx, got ? "made" : "refused", why, far_, way.line.Length(), way.line.p.size());
+				}
+				if (way.line.Usable()) { road = &way.line; order.kind = driveorder::Kind::FollowRoute; order.route = way.id; order.travel = driveorder::Travel::Wheels; order.why = "goal_road"; }
+			}
+			driver::Can can; const auto c = DriveCar(idx, self, in, order, road, 6, 6, 1e9, -1, "", true, base, std::nan(""), &can);
+			HandOver(idx, self, in, c, can, order.speed, order.hold, -1, true);
 		}
 
 		// The autopilot's decision (autodrive.h) for this frame: inputs from what the vehicle and the shared map know now.
@@ -5884,9 +6031,7 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
 				// routes without road tiles and lanes in transition keep flying.
 				// Alignment (2026-11-04): the lane's own travel kind decides, the same one the lane driver locks to
 				// (addon NaturalTravel: road tile drive, lift hover; explicit Drive/Hover as set). "Both" keeps flying.
-				const auto* lane = routeguidance::Get(idx, GetTickCount64());
-				const int kind = lane ? lane->travel : 0;
-				air = kind != 1; why = kind == 1 ? "lane travel: drive (road)" : kind == 2 ? "lane travel: hover (lift)" : "traffic lane: flying";
+				air = carroad::Flies(idx, GetTickCount64(), nv.travel == travelmode::Default::Hover, &why);
 			}
 			else if (finalApproach) { air = false; why = "final approach: on the ground"; }
 			else if (realvehicles::PlaceOwner(vehicle) != 0) { air = false; why = "settlement: on the ground"; }
@@ -5909,7 +6054,7 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
 			if (idx >= 1) {
 				static ULONGLONG seatAt[kPilots] = {};
 				static bool seated[kPilots] = {};
-				if (nowMs - seatAt[idx] >= 500) { seatAt[idx] = nowMs; seated[idx] = npcvehicles::HasDriver(self); }
+				if (nowMs - seatAt[idx] >= 500) { seatAt[idx] = nowMs; seated[idx] = npcvehicles::HasDriver(self) || (CarOnItsRoute(idx) == self && !npcvehicles::DriverKilled(self)); }  // on its route a car drives with its stand-in too
 				in.driverSeated = seated[idx];
 			}
 			// Paused or covered (the same screens the traffic addon calls 2 and 3): the loading screen, or the local map / a menu
@@ -6037,14 +6182,14 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
 							logger::Write("OBS system=world.road event=answer pilot=%d source=%s road_z=%.2f line_z=%.2f used_z=%.2f car_z=%.2f up_z=%.3f rejected_jump=%d",
 								idx, worldroad::Name(road.source), have ? road.z : 0.0, floorZ, holdZ, in.z, road.n[2], int(rejected)); }
 					}
-					if (idx >= 0 && idx < int(sizeof g_railFloorZ / sizeof g_railFloorZ[0])) { g_railFloorZ[idx] = holdZ; g_railFloorZAt[idx] = GetTickCount64(); railFloorSet = true; }
+					if (idx >= 0 && idx < int(sizeof g_railFloorZ / sizeof g_railFloorZ[0])) { g_railFloorZ[idx] = holdZ; g_railFloorZAt[idx] = GetTickCount64(); g_railFloorXY[idx][0] = lastX[idx]; g_railFloorXY[idx][1] = lastY[idx]; railFloorSet = true; }
 				}
 			}
 			// Fallback floor Z for job_line / energy_plan_goal cars without an addon surface provider
 			// so unloadedRoadHold can still protect them from sinking through unloaded cells.
 			if (!railFloorSet && in.groundOk && std::isfinite(in.groundUnder) && idx >= 0 && idx < int(sizeof g_railFloorZ / sizeof g_railFloorZ[0])) {
 				g_railFloorZ[idx] = in.groundUnder;
-				g_railFloorZAt[idx] = GetTickCount64();
+				g_railFloorZAt[idx] = GetTickCount64(); g_railFloorXY[idx][0] = in.x; g_railFloorXY[idx][1] = in.y;
 			}
 			const bool preciseDrive=in.onWheels;  // a car on its wheels (the lane grace below)
 			// A game collision box at (x, y, z) from the shared map, except on the addon's own road or lift (its road is the authority there).
@@ -6060,16 +6205,35 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
             if(!authoredLane){std::uint64_t age=0;authoredLane=routeguidance::Grace(idx,GetTickCount64(),4000,&age);
                 if(authoredLane)logger::Observe("traffic.lane",self,authoredLane->identity^0x200,"event=grace pilot=%d age_ms=%llu travel=%d reason=late_lane_command_last_lane_kept",idx,(unsigned long long)age,int(authoredLane->travel));}
             (void)preciseDrive;
+            // AC-1 actuator (2026-11-21): physical while the engine steps this car; virtual (moved along the lane with its driver) when it
+            // has no model, or the engine does not step it and it is beyond the game's physics radius (less kSwapBandM); a car inside the
+            // radius whose physics has not started waits (never moved without physics where it can be seen). Same autopilot either way:
+            // lane speed, the lane's holds and stop lines, the gap behind the car ahead.
+            const bool hasModel = FarHas3D(vehicle), stepping = (hasModel || idx >= 1) && StepsRecent(idx, GetTickCount64());
+            // AC-3/AC-4: no car waits, fleet or not: physical the moment the engine steps it, carried virtually otherwise (the rail path
+            // for a fleet car, its lane for any other). A car under its birth hold is not the autopilot's yet: no actuator moves it.
+            // Pair lifecycle A3 (2026-12-19): the one motion lease answers for every mover (pairlease::MayMove).
+            const auto moveLease = idx >= 1 ? pairlease::MayMove(self) : pairlease::Answer{};
+            const bool birthHeld = !moveLease.allow;
+            // HJ-1 (2026-11-22 18:45 run: FF100010 snapped 158 m, 45 m from the player): a car stopped long enough has a sleeping
+            // body, so "not stepping"; moving its reference left the body behind and the car snapped back when physics woke it.
+            // A car whose physics body exists (model loaded) stays physical: the rail's WK-1 wake starts it from where it really is.
+            // Only a car with no body is carried virtually (the engine builds its body where the car is).
+            const bool bodyHere = !stepping && idx >= 1 && BodyInScene(idx);
+            const bool provingBirth = idx >= 1 && !stepping && BirthUnfinished(self);  // HJ-3
+            const bool eligibleVirtual=vehicle&&fleetrail::MayCarryVirtual(idx>=1,birthHeld,provingBirth,stepping,bodyHere);
+            const auto carryView=eligibleVirtual?vehiclekeep::RailView():railguard::View{};
+            const bool moveVirtual=eligibleVirtual&&carryView.Outside(in.x,in.y,in.x,in.y,GetTickCount64());
             // GD-1 (Route, design section 4): an NPC job goal reduced to one line the plan follows (jobline.h). Only on a slot with no addon
             // lane frame, on wheels, not in combat or a scripted command, farther than jobline::rules::handBack from the goal; the old
             // autopilot keeps the final approach (arrive, land, hold, park). The line is the core's own: no addon provider is asked for it.
             bool jobLine=false,jobLineCombat=false;
             if(!authoredLane&&idx>=1&&idx<int(sizeof g_jobLine/sizeof g_jobLine[0])){
                 const ULONGLONG nowJ=GetTickCount64();const auto& fr=routeguidance::frames[idx];const auto* dg=g_door.Of(idx);
-                jobline::Ask ja;ja.combat=g.adCombat;ja.combatOnPlan=ja.combat&&CombatLinesOn()&&CombatAimFresh(idx,nowJ)&&g_combatAim[idx].onPlan;  // CB-2/7
-                ja.on=ja.combat?ja.combatOnPlan:JobLinesOn();
+                jobline::Ask ja;ja.combat=g.adCombat;ja.combatOnPlan=ja.combat&&CombatAimFresh(idx,nowJ)&&g_combatAim[idx].onPlan;  // CB-2/7
+                ja.on=true;
                 ja.jobGoal=(dg&&dg->source==goaldoor::Source::Job&&!dg->direct)||ja.combatOnPlan;  // combat aims through PilotCommand, which re-admits a direct goal each frame
-                ja.onWheels=in.onWheels;ja.scripted=(g_cmds[idx].c.set&Command::kScripted)&&nowJ<g_cmds[idx].until;
+                ja.carried=moveVirtual;ja.onWheels=in.onWheels;ja.scripted=(g_cmds[idx].c.set&Command::kScripted)&&nowJ<g_cmds[idx].until;
                 ja.laneFrame=(fr.at&&nowJ>=fr.at&&nowJ-fr.at<10000)||fr.coordinated||fr.rules.mode!=travelrules::Legacy||fr.corridor.active;
                 ja.distance=std::hypot(in.gx-in.x,in.gy-in.y);
                 const char* why=jobline::Refuse(ja);auto& J=g_jobLine[idx];
@@ -6084,13 +6248,12 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
                 if(why!=g_jobLineWhy[idx]&&(why==nullptr||g_jobLineWhy[idx]==nullptr||std::strcmp(why,g_jobLineWhy[idx])!=0)){
                     if(!why||!g_jobLineWhy[idx]||ja.jobGoal||ja.combat)  // a refusal is traced only for job and combat goals (every other pilot is "no_job_goal")
                         logger::Write("OBS system=plan.door vehicle=%08X pilot=%d event=%s reason=%s to_goal_m=%.1f points=%d speed=%.1f source=%s",self,idx,why?(ja.combat?"combat_line_off":"job_line_off"):(ja.combat?"combat_line_on":"job_line_on"),
-                            why?why:"job_goal_on_the_plan",ja.distance,J.ok?J.lane.count:0,J.ok?J.lane.speed:0.0,why?"old_autopilot":"plan");
+                            why?why:"job_goal_on_the_plan",ja.distance,J.ok?J.lane.count:0,J.ok?J.lane.speed:0.0,why?"goal":"plan");
                     g_jobLineWhy[idx]=why;}
             }
             const char* laneWhy=nullptr;
             bool floorProofLane = false;
-            const char* driverOwner="energy_plan_goal";  // MB-4: which owner drives this car this update (energy plan lane / goal, or the coordinator's hold)
-            bool energyHover=false;  // step 7: the energy plan flies this lane car this update (the hover actuator tracks it)
+            const char* driverOwner="goal";  // MB-4: which owner drives this car this update (driving lane / goal, or the coordinator's hold)
             if (const auto* lane = authoredLane) {
                 const laneline::LaneWindow laneWindow(*lane);
                 in.strictTraffic=true;
@@ -6101,10 +6264,10 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
                 const auto command=lane->identity ^ (std::uint64_t(effective.movement)<<48) ^
                     (std::uint64_t(effective.obstacles)<<44) ^ (std::uint64_t(effective.moving)<<40) ^
                     (std::uint64_t(effective.people)<<36) ^ reinterpret_cast<std::uintptr_t>(routeguidance::frames[idx].owner);
-                const bool railCar=in.onWheels&&lane->travel!=2;  // on its wheels on a stretch that allows driving (the energy plan decides wheels or hover)
+                const bool railCar=in.onWheels&&lane->travel!=2;  // on its wheels on a stretch that allows driving (the driving decides wheels or hover)
                 {   // The whole road at the car (roadlanes.h): lets the planner pass through other lanes. Logged when it changes.
                     const bool had=ld.roadLanesOk;const int hadCount=ld.roadLanes.count;ld.roadLanesOk=false;
-                    // Removal 2026-11-14: the road's lanes are asked every gather (World), so the energy plan's frame knows the road it may use.
+                    // Removal 2026-11-14: the road's lanes are asked every gather (World), so the driving's frame knows the road it may use.
                     const bool asked=true;
                     if(asked&&!jobLine&&fieldgate::roadLanesProvider&&routeguidance::frames[idx].owner){FvoRoadLanesV1 rl;  // GD-1: never a stale owner
                         if(fieldgate::roadLanesProvider(routeguidance::frames[idx].owner,in.x,in.y,&rl)==1&&rl.count>0&&rl.count<=8&&rl.own>=0&&rl.own<rl.count){
@@ -6145,7 +6308,7 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
                         g_railWall[idx] = wb;
                         g_railWallAt[idx] = GetTickCount64();}}
                 // planHover: a lane car not on the rail (in the air, or still landing) keeps its plan too; the hover follows it (planhover.h).
-                const bool planFlies=!railCar&&idx>=0&&idx<planenergy::kSlots;  // removal step 1: World reads the lane as a 3D line for a car off its wheels
+                const bool planFlies=!railCar&&idx>=0&&idx<drivehost::kSlots;  // removal step 1: World reads the lane as a 3D line for a car off its wheels
                 // NH-1 (user 2026-11-15: "the route said there should be no hover"): on a drive-only lane the lane stays a ground line and the
                 // car is a wheeled car even off its wheels (it only comes down); only Both / Hover lanes are 3D lines a car flies.
                 const bool driveOnly=lane->travel==1;const bool flightLine=planFlies&&!driveOnly;
@@ -6155,33 +6318,15 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
                         !planFlies?"on_its_wheels":driveOnly?"off_its_wheels_drive_only_comes_down_no_hover":"off_its_wheels_the_lane_is_a_3d_line");
                     g_planFlies[idx]=flightLine;}
                 driverOwner=(railCar||driveOnly)?"plan_rail":"plan_flies";
-                g.adOut={};g.adOut.bearing=in.heading;g.adOut.mode=in.onWheels||driveOnly?drive::Mode::Drive:drive::Mode::Hover;  // NH-1: never a hover start on drive onlyg.adOut.phase=drive::Phase::Travel;  // removal step 1: the lane driver no longer decides; the energy plan writes the controls below
+                g.adOut={};g.adOut.bearing=in.heading;g.adOut.mode=in.onWheels||driveOnly?drive::Mode::Drive:drive::Mode::Hover;  // NH-1: never a hover start on drive only
+                g.adOut.phase=drive::Phase::Travel;  // removal step 1: the lane driver no longer decides; the driving writes the controls below
                 laneWhy=nullptr;
                 if(idx>=0&&railCar)g_railLaneAt[idx]=GetTickCount64();  // traffic and the player's Cruise, wherever the selector gives Rail
-                // AC-1 actuator (2026-11-21): physical while the engine steps this car; virtual (moved along the lane with its driver) when it
-                // has no model, or the engine does not step it and it is beyond the game's physics radius (less kSwapBandM); a car inside the
-                // radius whose physics has not started waits (never moved without physics where it can be seen). Same autopilot either way:
-                // lane speed, the lane's holds and stop lines, the gap behind the car ahead.
                 static const char* actuatorWas[1 + prefetch::kSlotPilotCount] = {};
-                const bool hasModel = FarHas3D(vehicle), stepping = (hasModel || idx >= 1) && StepsRecent(idx, GetTickCount64());
                 const double physicsR = PhysicsRadius();
                 double toPlayerM = 0; if (const auto pl = Ptr(addr::kPlayerCharacterPtr)) { const auto pp = At<game::Vec3>(pl, off::kRefPosition); toPlayerM = std::hypot(double(pp.x) - in.x, double(pp.y) - in.y); }
                 // Removal pass 2026-12-17: the AC-2 manager advice was only written under kFleetRailDrives == false (hard-wired true since
                 // 2026-11-23), so it was never there (run 26460: advice=none on all 498 swaps). The gate below was always the whole decision.
-                // AC-3/AC-4: no car waits, fleet or not: physical the moment the engine steps it, carried virtually otherwise (the rail path
-                // for a fleet car, its lane for any other). A car under its birth hold is not the autopilot's yet: no actuator moves it.
-                // Pair lifecycle A3 (2026-12-19): the one motion lease answers for every mover (pairlease::MayMove).
-                const auto moveLease = idx >= 1 ? pairlease::MayMove(self) : pairlease::Answer{};
-                const bool birthHeld = !moveLease.allow;
-                // HJ-1 (2026-11-22 18:45 run: FF100010 snapped 158 m, 45 m from the player): a car stopped long enough has a sleeping
-                // body, so "not stepping"; moving its reference left the body behind and the car snapped back when physics woke it.
-                // A car whose physics body exists (model loaded) stays physical: the rail's WK-1 wake starts it from where it really is.
-                // Only a car with no body is carried virtually (the engine builds its body where the car is).
-                const bool bodyHere = !stepping && idx >= 1 && BodyInScene(idx);
-                const bool provingBirth = idx >= 1 && !stepping && BirthUnfinished(self);  // HJ-3
-                const bool eligibleVirtual=vehicle&&fleetrail::MayCarryVirtual(idx>=1,birthHeld,provingBirth,stepping,bodyHere);
-                const auto carryView=eligibleVirtual?vehiclekeep::RailView():railguard::View{};
-                const bool moveVirtual=eligibleVirtual&&carryView.Outside(in.x,in.y,in.x,in.y,GetTickCount64());
                 const char* gateWhy = eligibleVirtual&&!moveVirtual?"near_view_physical_only":birthHeld ? "birth_hold_not_released" : provingBirth ? "birth_not_handed_off_no_carry" : bodyHere ? "body_in_scene_stays_physical_wake" : moveVirtual ? "no_body_carried_on_its_lane" : "physical";
                 // AC-2/AC-3: the arbiter's owner for this car this update (MB-4 one decider): the rail path carries it, or the physical actuator.
                 if (idx >= 1 && moveVirtual) driverOwner = "plan_virtual";
@@ -6191,22 +6336,32 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
                         logger::Write("OBS system=traffic.actuator vehicle=%08X pilot=%d event=swap to=%s gate=%s distance=%.0f physics_radius=%.0f physics_live=%d model=%d",
                             self, idx, now, gateWhy, toPlayerM, physicsR, int(stepping), int(hasModel)); }
                 }
+                // The driving: this car's one command for this update (drivedesk.h). What the world looked like is at most 0.25 s old.
+                const double driveBase=in.z-in.shape.originAbove;const bool aimsWhileFlying=jobLineCombat&&planFlies&&!in.onWheels&&g_combatAim[idx].aim;
+                auto& scene=drivehost::g_scene[idx];driver::Command cmd;driver::Can cmdCan;const char* laneHold=nullptr;
+                {
+                    const bool seen=scene.vehicle==self&&!scene.goal&&scene.route==lane->identity&&in.now>=scene.at&&in.now-scene.at<1.5&&scene.road.Usable();
+                    driveorder::Order order;order.kind=driveorder::Kind::FollowRoute;order.route=lane->identity;order.speed=seen?scene.want:0;
+                    // Wheels where the line runs on the ground, the air where it leaves it. A drive-only lane is never flown.
+                    static bool over[drivehost::kSlots]={};if(!seen)over[idx]=!in.onWheels&&lane->travel!=1;else if(std::isfinite(scene.overFloor))over[idx]=scene.overFloor>(over[idx]?1.5:2.5);
+                    order.travel=lane->travel==1||!in.hoverPossible?driveorder::Travel::Wheels:lane->travel==2?driveorder::Travel::Air:over[idx]?driveorder::Travel::Air:driveorder::Travel::Wheels;
+                    laneHold=fleetrail::WaitingForPlacement(idx>=1,birthHeld)?"waits_to_be_placed":idx>=1&&npcvehicles::PlayerBoarding()==self?"you_are_getting_in":lane->held?routeguidance::HeldWhy(int(lane->held)):idx>=1&&!in.driverSeated?"no_driver_in_the_seat":nullptr;  // not looked yet: the desk carries on
+                    order.hold=laneHold;double stopAt=lane->stopDistance>=0?double(lane->stopDistance):-1;const char* stopFor="stop_line";
+                    if(seen&&scene.end<1e8){const double left=scene.end-std::hypot(in.x-scene.x,in.y-scene.y);if(stopAt<0||left<stopAt){stopAt=std::max(0.0,left);stopFor="the_route_ends_here";}}
+                    double along=std::nan("");if(aimsWhileFlying&&seen)along=driveline::Project(scene.road,scene.road.legs.front(),in.x,in.y,driveBase).heading;  // thrust and strafe follow the line; the nose is the gun's
+                    const auto& before=g_live[idx];const bool changing=!seen&&scene.vehicle==self&&!scene.goal&&in.now-scene.at<1.5&&before.at&&GetTickCount64()-before.at<250&&!lane->held;
+                    if(changing){cmd=before.cmd;cmdCan=before.can;laneHold=nullptr;}  // its road or lane changed this moment: one more update on the last command, no blip of the brake
+                    else cmd=DriveCar(idx,self,in,order,seen?&scene.road:nullptr,scene.roomLeft,scene.roomRight,FleetHandoffCap(self,GetTickCount64()),stopAt,stopFor,!(idx>=1&&moveVirtual),driveBase,along,&cmdCan);
+                }
                 if(idx>=1&&lane->count>=2&&moveVirtual){
                     const bool live=!trafficarrival::Covered()&&inputgate::GameplayAllowed();
                     const double dt=live&&g_farAt[idx]>0?std::clamp(in.now-g_farAt[idx],0.0,hasModel?0.10:1.0):0.0;
                     g_farAt[idx]=live?in.now:0.0;
                     const auto here=laneline::Project(*lane,in.x,in.y,in.z);
-                    double want=lane->held?0.0:std::min(double(lane->speed),in.limits.driveTop);
-                    if(lane->stopDistance>=0)want=std::min(want,std::sqrt(2*4.0*std::max(0.0,lane->stopDistance-scriptdrive::rules::kStopLineGap)));  // JS-1: one stop point
-                    const double fx=std::sin(here.bearing),fy=std::cos(here.bearing);
-                    for(int k=0;k<in.otherCount&&in.others;++k){const auto& o=in.others[k];const double dx=o.x-in.x,dy=o.y-in.y,ahead=dx*fx+dy*fy,side=std::fabs(-dx*fy+dy*fx);
-                        if(ahead>0&&ahead<14&&side<3)want=0;}
+                    const double want=cmd.speed;
                     if(live&&dt>0&&want>0){
-                        // Hazard boxes (routehazard.h): a lane car carried without physics goes round them or stops short, like the physical planner does.
-                        routehazard::Advice hz;{static std::unordered_map<unsigned,double> hzOffset;routehazard::Plan hp;routehazard::Box found[16];const int hn=hazardfield::NearNow(in.x,in.y,in.z-20.0,in.z+20.0,150.0,found,16);hp.boxes.assign(found,found+hn);
-                            hz=routehazard::Advise(hp,[&](double st){return laneWindow.At(st);},here.along,here.along+130.0,want,in.shape.halfWidth,in.shape.halfLength,in.shape.height,hzOffset[self],dt);hzOffset[self]=hz.offset;}
-                        const double s=here.along+std::min(want,hz.speedCap)*dt;auto p=laneWindow.At(s);const auto q=laneWindow.At(s+1.0);
-                        if(hz.offset!=0.0){const double dx=q.x-p.x,dy=q.y-p.y,len=std::hypot(dx,dy);if(len>1e-6){p.x+=dy/len*hz.offset;p.y-=dx/len*hz.offset;}}
+                        const double side=cmd.d+std::clamp(cmd.offset-cmd.d,-.35*want*dt,.35*want*dt);const double s=here.along+want*dt;auto p=laneWindow.At(s);const auto q=laneWindow.At(s+1.0);
+                        if(side!=0.0){const double dx=q.x-p.x,dy=q.y-p.y,len=std::hypot(dx,dy);if(len>1e-6){p.x+=dy/len*side;p.y-=dx/len*side;}}
                         double z=p.z+in.shape.originAbove;double fz=0;
                         if(surfaceOwner&&fieldgate::surfaceProvider(surfaceOwner,p.x,p.y,&fz)==1)z=fz+in.shape.originAbove;
                         double railYaw=0,railUsed=0,rx=0,ry=0,rz=0,landedYaw=0,stepDt=dt;bool railWait=false,yawDue=false;
@@ -6225,7 +6380,7 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
                         if(hasModel){
                             const double dx=p.x-in.x,dy=p.y-in.y,dz=z-in.z;
                             const double gap=std::hypot(dx,dy,dz);
-                            ratio=fleetrail::VisualStep(gap,onRail?railUsed:std::min(want,hz.speedCap),onRail?stepDt:dt);
+                            ratio=fleetrail::VisualStep(gap,onRail?railUsed:want,onRail?stepDt:dt);
                             if(!(ratio>0)) { p.x=in.x;p.y=in.y;z=in.z; }
                             else if(ratio<1.0){p.x=in.x+dx*ratio;p.y=in.y+dy*ratio;z=in.z+dz*ratio;}
                             if(gap>2.0)logger::Observe("traffic.visual_step",self,1,
@@ -6243,37 +6398,18 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
                         if(GetTickCount64()-g_farLogAt[idx]>=5000){g_farLogAt[idx]=GetTickCount64();
                             logger::Write("OBS system=traffic.far vehicle=%08X pilot=%d event=move speed=%.1f along=%.1f pos=%.1f,%.1f,%.1f ok=%d reason=%s",self,idx,want,s,p.x,p.y,z,int(ok),hasModel?"no_physical_body":"no_model_loaded");}
                     } else if(GetTickCount64()-g_farLogAt[idx]>=5000){g_farLogAt[idx]=GetTickCount64();
-                        logger::Write("OBS system=traffic.far vehicle=%08X pilot=%d event=wait speed=%.1f live=%d reason=%s",self,idx,want,int(live),!live?"paused":lane->held?"lane_hold":lane->stopDistance>=0?"stop_line":"car_ahead");}
+                        logger::Write("OBS system=traffic.far vehicle=%08X pilot=%d event=wait speed=%.1f live=%d reason=%s",self,idx,want,int(live),!live?"paused":cmd.why?cmd.why:"");}
                 } else if(idx>=1&&idx<int(sizeof g_farAt/sizeof g_farAt[0]))g_farAt[idx]=0;
-                if(idx>=0){  // removal step 1: every lane car is the energy plan's (the rail / flight gate and the arbiter switch are gone)
-                    // Rail turns: aim ahead along the lane and hold the corner speed that fits inside the lane (railturn.h).
+                if(idx>=0){  // removal step 1: every lane car goes through the driving (the rail / flight gate and the arbiter switch are gone)
                     // ---- Plan arbiter (planarbiter.h; notes/SESSIONS_BOARD.md standing rule): every steering source is a speaker offering a
                     // candidate line along the lane; one arbiter keeps the committed plan with hysteresis; below, the rail only tracks it.
                     // Speakers: the route itself (rejoin from where the car is), the grid planner's line, the navmesh detour (only when the
                     // grid has no line: a real block, since missing navmesh no longer counts). Speed caps from the lane driver stay speakers too.
-                    const bool arb=idx>=0&&idx<planenergy::kSlots;
+                    const bool arb=idx>=0&&idx<drivehost::kSlots;
 #ifndef FVO_RELEASE
                     const auto factoryLease = npcvehicles::FactoryLeaseOf(idx, self, false);
-                    std::uint64_t privatePulseSerial = 0;
 #endif
-                    const double planLook=0;  // the rail aims along the lane itself (the energy plan's path is followed when fresh)
-                    // CW-1 step 3 (2026-11-22, the user: the centre line is a convex well and obstacles push the car out of it, "plan on how to get it to
-                    // work for all cases"; notes/centreline-well-20261122/PLAN.md). A lane car on its wheels (or on a drive-only stretch) is planned by the
-                    // centre-line well: one convex lateral problem, its path to the AF-1 follower, its speed to FollowSpeed. The energy plan keeps flight,
-                    // goal scenes and, outside Script mode, the backing-up families while no forward fit exists (wellRecovering). Script mode (SD-2) is the
-                    // same well with hazard boxes as the only pushes and no floor reads; vehicles and people only stop it.
-                    const bool scriptMode_=features::On(features::Id::ScriptMode);
-                    const bool wellLane=arb&&lane->count>=2&&lane->travel!=2&&(in.onWheels||lane->travel==1)&&
-                        !(idx<int(sizeof g_testActive/sizeof g_testActive[0])&&g_testActive[idx]);
-                    if(wellLane&&g_well[idx].vehicle!=self){g_well[idx]=WellState{};g_well[idx].vehicle=self;}
-                    const bool wellRecovering=wellLane&&g_well[idx].recovering;  // SR-2: Script mode too, only for a wedge
-                    const bool wellDrive=wellLane&&!wellRecovering;
-                    {static int wellWas[1+prefetch::kSlotPilotCount]={};const int now_=wellDrive?(scriptMode_?3:2):wellRecovering?4:1;
-                        if(idx>=0&&idx<int(sizeof wellWas/sizeof wellWas[0])&&wellWas[idx]!=now_){wellWas[idx]=now_;
-                        logger::Write("OBS system=plan.well vehicle=%08X pilot=%d event=%s on_wheels=%d travel=%d reason=%s",self,idx,
-                            now_==3?"script_drive":now_==2?"well_drive":now_==4?"recover_handoff":"energy_plan",int(in.onWheels),int(lane->travel),
-                            now_==3?"script_mode_well_hazard_boxes_only":now_==2?"centre_line_well_plans_this_lane_car":now_==4?"no_forward_fit_energy_plan_backs_up":
-                            lane->travel==2?"flight_only_lane_keeps_the_energy_plan":(idx<int(sizeof g_testActive/sizeof g_testActive[0])&&g_testActive[idx])?"spot_test_active":lane->count<2?"lane_too_short":"off_its_wheels_on_a_lane_that_allows_flight");}}
+                    spottest::Ask spotAsk{};
                     if(arb){
                         // World -> Route -> Avoid -> Mode -> Speed -> Arbiter: notes/VEHICLE_DECISION_DESIGN_20261106.md. This block only gathers
                         // what already exists; every decision is in planrun.h and runs offline. Arbiter rule change plus new speakers, actuator locked.
@@ -6294,7 +6430,6 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
                         const double stNow=g_planOdo[idx].Step(in.x,in.y,lineAt(0).yaw);
                         const auto plRef=Ptr(addr::kPlayerCharacterPtr);const auto plPos=plRef?At<game::Vec3>(plRef,off::kRefPosition):game::Vec3{};
                         const double toPlayer=plRef?std::hypot(double(plPos.x)-in.x,double(plPos.y)-in.y):0.0;
-                        spottest::Ask spotAsk{};
                         {   // ST-A: step spot test before ShouldReplan
                             const std::uint32_t spotGenNow=pairlease::PlacementGen(self);  // A6: read before the spot lock
                             if(g_spotVehicle[idx]!=self||g_spotGen[idx]!=spotGenNow){  // a new vehicle, or this one was placed again
@@ -6315,8 +6450,8 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
                             const bool inCameraView=vehiclekeep::InCameraView(in.x,in.y,in.z);
                             si.unseen=!inCameraView||toPlayer>=spottest::rules::checkInViewFrom;
                             si.builtAt=vehiclediag::BuiltAt(self);
-                            const auto er=planenergy::Latest(idx);
-                            si.refused=er.at&&er.vehicle==self&&er.testRefused;  // T-2: the energy plan refused the last pulse
+                            const auto er=drivehost::Latest(idx);
+                            si.refused=er.at&&er.vehicle==self&&er.testRefused;  // T-2: the driver refused the last pulse
                             {std::lock_guard sl(g_spotLock);const auto rq=g_spotRequest.find(self);si.requested=rq!=g_spotRequest.end()&&GetTickCount64()-rq->second<3000;}
                             si.laneOffset=c0;si.laneHalfWidth=lane->halfWidth;si.upZ=g_shs[idx].probeTipped?-1.0:std::cos(double(g_shs[idx].bodyPitch))*std::cos(double(g_shs[idx].bodyRoll));
                             spottest::Event sev;
@@ -6335,7 +6470,6 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
                                 auto& test = g_factoryTest[idx];
                                 spotAsk=test.Step(factoryLease,proofInput,body,nowMs,freshResult?er.spotPulseSerial:0,
                                     published&&er.factorySpotPulse,freshResult&&er.testRefused,in.heading,motion);
-                                if (spotAsk.active) privatePulseSerial = spotAsk.serial;
                             } else {
                                 auto& test = g_factoryTest[idx];
                                 if(test.lease){test={};motion.Reset();}
@@ -6360,8 +6494,8 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
                                 self,idx,sev.what,sev.why,g_spot[idx].trigger,spottest::Name(sev.dir),sev.moved,sev.steps,g_spot[idx].fails,spottest::Name(g_spot[idx].result),
                                 trafficarrival::closedAt.load()?(long long)(GetTickCount64()-trafficarrival::closedAt.load()):-1LL,in.x,in.y);
                             std::lock_guard sl(g_spotLock);g_spotResult[self]={spottest::Exported(g_spot[idx]),g_spotGen[idx]};}
-                        // World is gathered for the energy plan on its own clock: your car every update, others every 0.25 s.
-                        const bool gather=idx==0||in.now-g_planStepAt[idx]>=.25||in.now<g_planStepAt[idx];
+                        // The world is looked at on its own clock: your car every update, others every 0.25 s.
+                        const bool gather=idx==0||in.now-g_planStepAt[idx]>=.25||in.now<g_planStepAt[idx]||scene.vehicle!=self||scene.route!=lane->identity;  // a new road or lane is looked at at once
                         if(gather){
                         const auto tSurf0=std::chrono::steady_clock::now();
                         // The wanted surface along the line: the addon's road where it answers near the car's level, else the car's own level
@@ -6370,7 +6504,7 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
                         // PF-1 (2026-11-21): the add-on's road answers and field boxes are reused while the car has hardly moved (under 0.3 m and
                         // 0.05 rad, 0.2 m in height, within 1 s): queued and slow cars asked the same questions every pass. On wheels only.
                         struct SurfCache{bool ok=false;std::uint32_t self=0;void* owner=nullptr;double x=0,y=0,heading=0,base=0,at=-1;int answer[kSamples]{};double fz[kSamples]{};int got=-1;FvoFieldBoxV1 raw[12];};
-                        static SurfCache s_surf[planenergy::kSlots];auto& sc=s_surf[idx];
+                        static SurfCache s_surf[drivehost::kSlots];auto& sc=s_surf[idx];
                         const bool reuseSurf=!flightLine&&sc.ok&&sc.self==self&&sc.owner==surfaceOwner&&in.now>=sc.at&&in.now-sc.at<1.0&&
                             std::hypot(in.x-sc.x,in.y-sc.y)<0.3&&std::fabs(std::remainder(in.heading-sc.heading,6.283185307179586))<0.05&&std::fabs(carBase-sc.base)<0.2;
                         if(reuseSurf)++costparts::g_surfaceReused;
@@ -6438,6 +6572,21 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
                                 const double ref=havePrev?prevZ+(picked-prevPicked):picked;  // carried along the measured floor behind it
                                 if(routesurvey::FloorReachAt(idx,p.x,p.y,ref,planbranch::rules::wantWindow,mz)){++fromMap;wantMeasured[i]=true;most=std::max(most,std::fabs(mz-picked));wantZ[i]=mz;prevZ=mz;prevPicked=picked;havePrev=true;}
                                 else ++unmeasured;}
+                            // Deck-anchor alignment (2026-12-25): when on wheels, wantZ[i] must stay within physical ramp grade
+                            // of the car's real deck (carBase) so FloorBounds, offRoad, plan.slice, and roadAt all agree and
+                            // never jump up onto an overhead bridge or down into a tunnel.
+                            if (!planFlies && in.onWheels && std::isfinite(carBase)) {
+                                double anchor = touchingGround ? double(in.groundUnder) : carBase;
+                                for (int i = 0; i < kSamples; ++i) {
+                                    if (!wantHave[i]) continue;
+                                    if (!fvolimits::SameDeck(wantZ[i], carBase, i * kStep)) {
+                                        wantZ[i] = anchor;
+                                        wantMeasured[i] = false;
+                                    } else {
+                                        anchor = wantZ[i];
+                                    }
+                                }
+                            }
                             if(in.now-g_surfaceLogAt[idx]>=5||in.now<g_surfaceLogAt[idx]){g_surfaceLogAt[idx]=in.now;
                                 logger::Write("OBS system=plan.surface vehicle=%08X pilot=%d from_map=%d unmeasured=%d reachable_levels=%d reach_ms=%.2f largest_correction_m=%.2f contact_offset_m=%.2f reason=reachable_map_floor_gives_height",
                                     self,idx,fromMap,unmeasured,reachLevels,reachMs,most,contactOffset);}}
@@ -6623,11 +6772,11 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
 #endif
                                 shapes.push_back(s);}}
                         pcWorldUs+=std::chrono::duration<double,std::micro>(std::chrono::steady_clock::now()-tWorld1).count();
-                        planrun::Frame f;f.now=in.now;f.speed=spd;f.lateral=c0;f.station=stNow;f.x=in.x;f.y=in.y;f.carBase=carBase;
+                        planrun::Frame f;f.now=in.now;f.lateral=c0;
                         f.topSpeed=f.want=planbranch::WantedSpeed(lane->speed,flightLine?in.limits.hoverTop:in.limits.driveTop,idx>=1);
                         {   // PD-1c: say why the line holds or slows the car (route data), so a stop is never "held by nothing"
                             const double carTop=planbranch::WantedSpeed(1e9,flightLine?in.limits.hoverTop:in.limits.driveTop,idx>=1);
-                            f.heldWhy=routeguidance::HeldWhy(int(lane->held));f.wantWhy=f.want<carTop-.05?"lane speed limit":"";}
+                            f.wantWhy=f.want<carTop-.05?"lane speed limit":"";}
                         // SC-1 (Speed, design section 7: the possible speed; user 2026-11-18): only plan speeds the car can hold. The 14:25 run:
                         // 16.5 m/s over a crest, the car went light (1-2 wheels touching, slip 0.8), slid 60 degrees and hit the wall it had planned
                         // round. Crest: from the map's measured floor ahead. Slide: sideways speed (or off its wheels) holds the speed down.
@@ -6655,10 +6804,7 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
                                 const double before=f.want;
                                 if(crestCap<f.want)f.want=crestCap;
                                 if(sliding&&slideCap[idx]<f.want)f.want=slideCap[idx];
-                                const double trackCap=g_trackCap[idx].load(std::memory_order_relaxed);  // TK-1: the Drive stage's tracking cap (last tick)
-                                const bool trackBinds=std::isfinite(trackCap)&&trackCap>0&&trackCap<f.want;
-                                if(trackBinds)f.want=trackCap;
-                                if(f.want<before-.05){f.wantWhy=trackBinds?"tracking: the car is not following its plan well":sliding&&slideCap[idx]<=crestCap?"sliding: holding the speed down":gradeCap<1e8&&gradeCap==crestCap?"steep road down ahead: holding the speed the slope allows":bendAt==crestAt&&bendCap<1e8?"bend ahead: the tyres must hold the turn":"crest ahead: wheels must stay on the road";
+                                if(f.want<before-.05){f.wantWhy=sliding&&slideCap[idx]<=crestCap?"sliding: holding the speed down":gradeCap<1e8&&gradeCap==crestCap?"steep road down ahead: holding the speed the slope allows":bendAt==crestAt&&bendCap<1e8?"bend ahead: the tyres must hold the turn":"crest ahead: wheels must stay on the road";
                                     if(in.now-capLogAt[idx]>=1.0||in.now<capLogAt[idx]){capLogAt[idx]=in.now;
                                         logger::Write("OBS system=plan.speedcap vehicle=%08X pilot=%d wanted=%.1f capped=%.1f crest_cap=%.1f crest_at_m=%.0f bend_cap=%.1f grade_cap=%.1f sliding=%d sideways=%.2f on_wheels=%d speed=%.1f reason=%s",
                                             self,idx,before,f.want,crestCap<1e8?crestCap:-1.0,crestAt*kStep,bendCap<1e8?bendCap:-1.0,gradeCap<1e8?gradeCap:-1.0,int(sliding),sideways,int(in.onWheels),spd,f.wantWhy);}}}}
@@ -6679,14 +6825,12 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
                                 if(idx==0){const auto pr=wheelgrip::ProfileOf(gear,g_gripSet);notify::Log("Gear %d (auto)  grip x%.2f, rear x%.2f, turning weight x%.2f",gear,pr.friction,pr.friction*pr.rear,pr.weight);}}
                             else if(in.now-agLogAt[idx]>=5||in.now<agLogAt[idx]){agLogAt[idx]=in.now;
                                 logger::Write("OBS system=vehicle.gear vehicle=%08X pilot=%d event=hold gear=%d rear_slip_deg=%.2f raw_rear_slip_deg=%.2f grade=%.2f sideways=%.2f reason=auto_gear_inputs",self,idx,gear,ag[idx].slip,slipNow,grade,side);}}
-                        f.grip=wheelgrip::PlanGrip(g_gs[idx>=0&&idx<kPilots?idx:0].gear,g_gripSet);  // GT-1: the plan turns within the gear's grip
-                        f.flightLine=flightLine;f.flying=planFlies&&!in.onWheels;  // NH-1: flying = in the air now (on drive only it comes down)  // planHover: a 3D line; Mode starts from flight for a car in the air
-                        f.accel=railforce::kAccel;f.brake=std::max(1.0,in.limits.brake);f.car.halfWidth=in.shape.halfWidth;f.car.halfLength=in.shape.halfLength;f.car.height=in.shape.height;
-                        f.travel=lane->travel;f.hoverPossible=in.hoverPossible;f.paused=in.paused;f.driverSeated=in.driverSeated;f.touching=in.contact||g_contacts.Count(self,in.now-1.0)>0;f.held=lane->held;  // Progress listens to the contact bus too
+                        f.brake=std::max(1.0,in.limits.brake);
+                        if(carcap::Drive own;in.onWheels&&vehicleflight::CarDrive(self,own)){f.brake=own.Brake();in.limits.brake=f.brake;}  // the car's own
+                        f.car.halfWidth=in.shape.halfWidth;f.car.halfLength=in.shape.halfLength;f.car.height=in.shape.height;
                         if(fleetrail::WaitingForPlacement(idx>=1,birthHeld)){
-                            f.held=true;f.heldWhy="awaiting traffic placement";
                         }
-                        f.lineEnd=lane->held?0.0:lane->stopDistance>=0?double(lane->stopDistance):1e9;f.aboveSurface=wantHave[0]?carBase-wantZ[0]:99;
+                        f.lineEnd=lane->held?0.0:lane->stopDistance>=0?double(lane->stopDistance):1e9;
                         if(fieldEnd>=0)f.lineEnd=std::min(f.lineEnd,fieldEnd);  // line_end stop or arrive: the line ends there
                         {   // The goal door (goaldoor.h): this lane's goal goes in through the one door; Route reads its ending and facing back.
                             goaldoor::Goal dg;dg.source=idx==0?goaldoor::Source::Cruise:goaldoor::Source::Lane;dg.identity=lane->identity;dg.at=in.now;
@@ -6696,13 +6840,12 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
                             if(g_door.Admit(idx,dg))logger::Observe("plan.door.lane",self,dg.identity^std::uint64_t(dg.ending),"event=admit pilot=%d source=%s ending=%s at=%.1f,%.1f heading=%.0f identity=%016llX reason=lane_goal note=PH-2_one_line_per_goal",
                                 idx,goaldoor::Name(dg.source),goaldoor::Name(dg.ending),dg.x,dg.y,std::isfinite(dg.heading)?dg.heading*57.29578:-1.0,(unsigned long long)dg.identity);
                             const auto* door=g_door.Of(idx);
-                            if(door&&door->ending>=goaldoor::Ending::Arrive&&fieldEnd>=0&&fieldEnd<20.0&&std::isfinite(door->heading))f.facing=door->heading;  // arrive: the final heading (Route's facing)
-                            if(door&&std::isfinite(door->facing))f.facing=door->facing;
-                            if(jobLineCombat&&g_combatAim[idx].aim)f.facing=std::atan2(g_combatAim[idx].x-in.x,g_combatAim[idx].y-in.y);}  // CB-4: combat line: the nose on the aim point (Route's facing)
+                            scene.facing=std::nan("");if(door&&door->ending>=goaldoor::Ending::Arrive&&fieldEnd>=0&&fieldEnd<20.0&&std::isfinite(door->heading))scene.facing=door->heading;  // arrive: the final heading (Route's facing)
+                            if(door&&std::isfinite(door->facing))scene.facing=door->facing;
+                            }
                         f.field=nbox>0?fbox:nullptr;f.fieldCount=nbox;f.contained=contained;
-                        if(g_travelWhy[idx]&&double(GetTickCount64())/1000.0-g_travelAt[idx]<1.0){if(g_travelAir[idx])f.airWhy=g_travelWhy[idx];else if(g_travelBlock[idx])f.groundWhy=g_travelWhy[idx];}  // only a blocking drive reason (cramped) forbids flight  // G37: none of travelmode's reasons dropped
-                        f.goalDistance=laneWindow.Length()-hereP.along;f.headingError=std::fabs(std::remainder(lyaw-in.heading,6.283185307179586));
-                        if(jobLineCombat&&planFlies&&!in.onWheels&&std::isfinite(f.facing))f.headingError=0;  // CB-4: a hover aiming on a combat line strafes; its nose is not "facing away from the line"
+                        f.goalDistance=laneWindow.Length()-hereP.along;
+                        
                         f.lanes.ownLeft=-lane->halfWidth;f.lanes.ownRight=lane->halfWidth;
                         if(ld.roadLanesOk){f.lanes.count=std::min(ld.roadLanes.count,planbranch::kMaxLanes);f.lanes.own=ld.roadLanes.own;
                             for(int k=0;k<f.lanes.count;++k){f.lanes.left[k]=ld.roadLanes.left[k];f.lanes.right[k]=ld.roadLanes.right[k];f.lanes.sameWay[k]=ld.roadLanes.sameWay[k];f.lanes.open[k]=true;}
@@ -6820,12 +6963,19 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
                                         return std::array<float,3>{float(px),float(py),float(fz+height)};
                                     };
                                     auto& ray=slice.rays[col][h];
-                                    if(!inside(point(slice.start))){ray={fieldslice::Answer::Clear,slice.start,true,in.now};++rjOutside;continue;}  // no legal space here: not measured is the wrong word
+                                    const bool startedOutside = !inside(point(slice.start));
                                     double rayEnd=slice.start;
-                                    while(rayEnd<slice.end){
-                                        const double next=std::min(slice.end,rayEnd+kStep);
-                                        if(!inside(point(next)))break;
-                                        rayEnd=next;
+                                    if (startedOutside) {
+                                        // Car is outside the route's authored field box: still cast obstacle rays (up to 15 m)
+                                        // so it can see concrete walls/corners ahead and back out instead of driving blindly into them.
+                                        ++rjOutside;
+                                        rayEnd = std::min(slice.end, 15.0);
+                                    } else {
+                                        while(rayEnd<slice.end){
+                                            const double next=std::min(slice.end,rayEnd+kStep);
+                                            if(!inside(point(next)))break;
+                                            rayEnd=next;
+                                        }
                                     }
                                     if(rayEnd<=slice.start){ray={fieldslice::Answer::Clear,slice.start,true,in.now};++rjZero;continue;}
                                     if(!fullRefresh&&!fieldslice::InPhase(col,phase)){  // another phase's column: carried forward, cast on its own refresh
@@ -6921,8 +7071,6 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
                             }
                         }
                         if(useFieldSlice||volumeExtra){   // One flow (V2/V3, fieldvolume.h): the volume reaches the planner as World shapes, through the one collision test. Nothing else reads it to decide.
-                            f.volumeWorld=useFieldSlice;f.volumeEnd=f.slice.end;  // volumeWorld: the volume is the fixed-obstacle source (on a road surface); F1's extra volume only adds shapes
-                            f.volumeRange=useFieldSlice?fieldslice::Depth(spd,f.brake,in.shape.halfLength):0.0;  // Speed's measured-range limit reads it
                             const auto floorAt=[&](double depth,double){const auto i=std::clamp(int(depth/kStep),0,kSamples-2);const double u=std::clamp(depth/kStep-i,0.0,1.0);return (1-u)*wantZ[i]+u*wantZ[i+1];};
                             const auto insideField=[&](double x,double y,double z){if(nbox==0)return true;for(int k=0;k<nbox;++k)if(fieldbox::Contains(fbox[k],{x,y,z},.05))return true;return false;};
                             Shape vol[48];fieldvolume::Counts vc;
@@ -6947,22 +7095,19 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
                                 else{b.hx=b.hy=.35;b.yaw=laneYaw;}
                                 b.hz=std::max(.3,s.halfHeight);
                                 if(routehazard::Intrudes(b,lp,in.shape.halfWidth,in.shape.height))hazardfield::NoteSighting(self,b,in.now);}}
-                        f.rearOpen=true;for(double side:{-1.0,0.0,1.0}){const double d=in.shape.halfLength+1.5,bx=in.x-std::sin(in.heading)*d+std::cos(in.heading)*side*in.shape.halfWidth,by=in.y-std::cos(in.heading)*d-std::sin(in.heading)*side*in.shape.halfWidth;
-                            const auto cell=navmap::At(bx,by,in.z);if(cell.objBlocked||(cell.blocked&&cell.blockedZ>=carBase+in.limits.maxStep))f.rearOpen=false;}
+                        
                         // Navmesh: asked only when no progress has opened it, at most once a second.
-                        f.sweepKnown=sweepKnown;f.sweepShapes=sweepShapes;f.sweepBand=sweptOverBand;f.raysLive=vehicle_probe::RaysLive();
                         if(in.now-g_wholeBoxLogAt[idx]>=5||in.now<g_wholeBoxLogAt[idx]){g_wholeBoxLogAt[idx]=in.now;logger::Write("OBS system=world.boxes vehicle=%08X pilot=%d event=coarse_shapes whole_boxes=%d band_cells=%d too_big_for_whole=%d swept_over_band=%d reason=whole_game_box_replaces_band_cell_when_tall_and_object_sized",self,idx,wholeBoxes,bandCells,wholeTooBig,sweptOverBand);}
                         g_planPilot[self]=idx;
-                        f.test=spotAsk;if(idx>=0&&idx<int(sizeof g_testActive/sizeof g_testActive[0]))g_testActive[idx]=f.test.active;  // step 7
                         g_planStepAt[idx]=in.now;
-                        {   // PF-1 / CH-1 (removal step 1): the pair's self-reports and the raw health sample, from the energy plan's newest result for this car.
-                            const auto er=planenergy::Latest(idx);const bool mine=er.at&&er.vehicle==self&&!er.goal;
+                        {   // PF-1 / CH-1 (removal step 1): the pair's self-reports and the raw health sample, from the driver's last command for this car.
+                            const auto er=drivehost::Latest(idx);const bool mine=er.at&&er.vehicle==self&&!er.goal;
                             const double asked=mine?std::fabs(er.speed):0.0;const bool notMoving=mine&&asked>.5&&spd<.1;
                             const double upZ=std::cos(double(g_shs[idx].bodyPitch))*std::cos(double(g_shs[idx].bodyRoll));
                             const bool srOff=selfreport::OffLane(f.lateral,lane->halfWidth),srTip=selfreport::Tipped(g_shs[idx].probeTipped,upZ);
                             std::lock_guard sl(g_spotLock);auto& r=g_selfReport[self];const unsigned was=selfreport::Facts(r,GetTickCount64());
                             selfreport::Update(r,GetTickCount64(),notMoving,srOff,srTip);const unsigned now_=selfreport::Facts(r,GetTickCount64());
-                            if(now_!=was)logger::Write("OBS system=pair.facts vehicle=%08X pilot=%d event=self_report facts=%u was=%u fact=%s lateral=%.2f lane_half=%.2f up_z=%.2f not_moving=%d reason=energy_plan_result",
+                            if(now_!=was)logger::Write("OBS system=pair.facts vehicle=%08X pilot=%d event=self_report facts=%u was=%u fact=%s lateral=%.2f lane_half=%.2f up_z=%.2f not_moving=%d reason=driver_command",
                                 self,idx,now_,was,selfreport::Name(now_),f.lateral,double(lane->halfWidth),upZ,int(notMoving));
                             auto& hs=g_healthSample[self];hs=FvoPairHealthSampleV1{};hs.at=GetTickCount64();hs.asked=float(asked);hs.actual=float(spd);
                             hs.lateral=float(f.lateral);hs.halfWidth=float(lane->halfWidth);hs.fieldShare=float(fieldShareNow);hs.upZ=float(upZ);
@@ -6973,34 +7118,11 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
                         RadarAppend(idx, shapes, in.now, std::max(planbranch::rules::wantWindow, in.shape.height));  // lane branch has updated the reachable floor
                         const bool floorPointCleared = floorProofLane && ApplyFloorProofs(self, shapes);
                         AssignRoad(idx, self, shapes, in.x, in.y, std::max(planbranch::rules::wantWindow, in.shape.height), in.now);  // RF-1
-                        {   // R4 trace (12:28 run): the plan standing 2 s on an open route: the first solid along the lane ahead that the car's body would meet
-                            // (World's shapes against the wanted floor there, the plan's own inputs), every 2 s while it stands.
+                        {   // A car that stands for a solid 2 s: what stopped it, and the whole scene it was given (tools/scene_view.py draws it).
                             static double standSince[1+prefetch::kSlotPilotCount]{},standLog[1+prefetch::kSlotPilotCount]{};
-                            const auto er=planenergy::Latest(idx);const bool standing=er.at&&er.vehicle==self&&!er.goal&&std::fabs(er.speed)<.1&&spd<.3&&!lane->held;
-                            // MP-3 (19:44 run: 10 s stuck hovering in the ramp channel, never standing): also while the plan at the wanted speed has been
-                            // rejected by a solid for 2 s, moving or not. Replaces the standing-only trigger.
-                            const bool fullBlocked=er.at&&er.vehicle==self&&!er.goal&&!lane->held&&!std::isfinite(er.fullEnergy)&&er.fullTerms.reject&&std::strcmp(er.fullTerms.reject,"enters_a_solid")==0;
-                            const bool blocked=standing||fullBlocked;const char* blockedWhy=standing?"standing":"full_speed_plan_enters_a_solid";
+                            const auto er=drivehost::Latest(idx);const bool blocked=er.at&&er.vehicle==self&&!er.goal&&er.cmd.wait==driver::Wait::Solid&&spd<.3&&!lane->held;const char* blockedWhy="standing";
                             if(!blocked)standSince[idx]=0;else if(!standSince[idx])standSince[idx]=in.now;
-                            if(blocked&&in.now-standSince[idx]>=2.0&&in.now-standLog[idx]>=2.0){standLog[idx]=in.now;char termsBuf[320];
-                                const planworld::Shape* first=nullptr;double firstAt=1e9,firstOver=0;
-                                for(int i=0;i<kSamples&&!first;++i){const auto p=lineAt(i*kStep);const double floor=wantHave[i]?wantZ[i]:carBase;
-                                    for(const auto& sh:shapes){if(sh.source==planworld::Source::Vehicle||sh.source==planworld::Source::Person||!sh.mayStop)continue;  /* RT-1: eases only, never a block */ 
-                                        const double dx=sh.centre.x-p.x,dy=sh.centre.y-p.y,along=dx*std::sin(p.yaw)+dy*std::cos(p.yaw),across=dx*std::cos(p.yaw)-dy*std::sin(p.yaw);
-                                        const double reachL=std::max(sh.halfLength,sh.halfWidth)+in.shape.halfLength,reachW=std::max(sh.halfLength,sh.halfWidth)+in.shape.halfWidth;
-                                        const double top=sh.centre.z+sh.halfHeight,bottom=sh.centre.z-sh.halfHeight;
-                                        if(std::fabs(along)>reachL*.5+kStep*.5||std::fabs(across)>reachW||top<=floor+laneline::kFaceStep||bottom>=floor+in.shape.height)continue;
-                                        if(i*kStep<firstAt){first=&sh;firstAt=i*kStep;firstOver=top-floor;}}}
-                                int unmeasured=0;for(int i=0;i<kSamples;++i)unmeasured+=wantHave[i]&&!wantMeasured[i]?1:0;
-                                if(first)logger::Write("OBS system=plan.blocked vehicle=%08X pilot=%d event=%s speed=%.1f seconds=%.1f first_solid=%s owner=%08X layer=%d ahead_m=%.0f centre=%.1f,%.1f,%.2f size=%.2fx%.2fx%.2f top_over_wanted_floor=%.2f unmeasured_floor=%d of=%d candidate=\"%s\" feasible=%d/%d %s reason=first_world_solid_on_the_lane_ahead",
-                                    self,idx,blockedWhy,spd,in.now-standSince[idx],planworld::Name(first->source),first->owner,first->layer,firstAt,first->centre.x,first->centre.y,first->centre.z,2*first->halfLength,2*first->halfWidth,2*first->halfHeight,firstOver,unmeasured,kSamples,er.why?er.why:"",er.feasible,er.candidates,TermsText(er.terms,termsBuf,sizeof termsBuf));
-                                else logger::Write("OBS system=plan.blocked vehicle=%08X pilot=%d event=%s speed=%.1f seconds=%.1f first_solid=none unmeasured_floor=%d of=%d candidate=\"%s\" feasible=%d/%d %s reason=no_world_solid_on_the_lane_ahead_the_cost_holds_it",
-                                    self,idx,blockedWhy,spd,in.now-standSince[idx],unmeasured,kSamples,er.why?er.why:"",er.feasible,er.candidates,TermsText(er.terms,termsBuf,sizeof termsBuf));
-                                TraceChoices(self,idx,er,blockedWhy);  // CT-1: what the plan weighed while blocked
-                                // SD-1 (2026-11-18, user: "Yes, add it"): the whole scene the planner was given, once per blocked report: the car, the lane
-                                // line, the 24 wanted-floor samples and every World shape within 40 m with what the planner makes of it (role). Trace only;
-                                // tools/scene_view.py draws a dump. Roles follow planinput::AddShapes: skip (unmeasured, expired, the field allows it),
-                                // mover, soft (prediction or world truth says never stops), hard (blocks the body).
+                            if(blocked&&in.now-standSince[idx]>=2.0&&in.now-standLog[idx]>=5.0){standLog[idx]=in.now;
                                 {static unsigned dumpSeq=0;const unsigned dump=++dumpSeq;int nearShapes=0;
                                     for(const auto& sh:shapes)if(std::hypot(sh.centre.x-in.x,sh.centre.y-in.y)<=40.0)++nearShapes;
                                     logger::Write("OBS system=plan.scene vehicle=%08X pilot=%d dump=%u event=begin why=%s seconds=%.1f car=%.2f,%.2f,%.2f heading=%.4f half_width=%.2f half_length=%.2f height=%.2f speed=%.2f shapes=%d of=%zu rays_live=%d",
@@ -7016,146 +7138,42 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
                                         logger::Write("OBS system=plan.scene dump=%u event=shape src=%s role=%s owner=%08X layer=%d centre=%.2f,%.2f,%.2f half=%.2f,%.2f,%.2f heading=%.4f top=%.2f base=%.2f may_stop=%d support=%d normal=%d,%.2f age=%.2f",
                                             dump,planworld::Name(sh.source),role,sh.owner,sh.layer,sh.centre.x,sh.centre.y,sh.centre.z,sh.halfLength,sh.halfWidth,sh.halfHeight,sh.heading,
                                             sh.centre.z+sh.halfHeight,sh.centre.z-sh.halfHeight,int(sh.mayStop),sh.support,int(sh.haveNormal),sh.normalZ,in.now-sh.seenAt);}
-                                    logger::Write("OBS system=plan.scene dump=%u event=end plan=\"%s\" feasible=%d/%d reason=whole_scene_the_planner_was_given",dump,er.why?er.why:"",er.feasible,er.candidates);}}
+                                    logger::Write("OBS system=plan.scene dump=%u event=end plan=\"%s\" reason=whole_scene_the_planner_was_given",dump,er.why?er.why:"");}}
                         }
-                        bool ed1Submitted=false;
-                        // ED-1 (user: "Yes, move to it"): your car on wheels is driven by the energy planner when its newest result is fresh and nothing in
-                        // planenergy::Use rules it out; otherwise the legacy plan above drives, as before. The planner runs on a worker (planenergy.h).
-                        if(wellLane){  // CW-1 step 3: the centre-line well (made even while recovering: it says when a forward fit is back)
-                            const auto tW0=std::chrono::steady_clock::now();
-                            auto& W=g_well[idx];
-                            const double wFwd=in.vx*std::sin(in.heading)+in.vy*std::cos(in.heading),wV=std::max(3.0,std::fabs(wFwd));
-                            constexpr double kGrip=3.5;  // m/s^2 sideways the car holds (railturn's limit, design section 7)
-                            const double kClimbTol=std::max(.5,carcap::kCar.climb);  // under the wheels' climb
-                            const double kDropTol=std::max(1.5,carcap::kCar.climb);  // 2026-11-23: coarse 4 m navmap only closes a real drop below the road (higher hits are railings/solids, not floor holes)
-                            centrewell::Line wl;for(int k=0;k<lane->count;++k)wl.Add(lane->points[k].x,lane->points[k].y);
-                            centrewell::Problem wp;double carS=0;
-                            centrewell::Frame(wp,wl,in.x,in.y,in.heading,lane->halfWidth,in.shape.halfWidth,std::clamp(int(wV*3.0+20.0),20,centrewell::kMaxStations),1.0,carS);
-                            if (const double deckLim = continuousrail::NarrowDeckLimit(lane->halfWidth, in.shape.halfWidth); deckLim > 0.0) {
-                                for (int k = 0; k < wp.n; ++k) wp.Bound(k, -deckLim, deckLim);
-                            }
-                            // Floor: only a measured drop closes road (unknown never does). Not in Script mode (no detection but hazard boxes).
-                            int floorNarrowed=0;
-                            if(!scriptMode_)floorNarrowed=centrewell::FloorBounds(wp,[&](double st,double y){if(st<1.5&&in.onWheels)return true;double x=0,yy=0;if(!wl.At(carS+st,y,x,yy))return true;
-                                const int wi=std::clamp(int(std::lround(st/kStep)),0,kSamples-1);if(!wantHave[wi]||!wantMeasured[wi])return true;
-                                worldroad::Road road;if(worldroad::At(x,yy,wantZ[wi],4.5,road))return road.z>=wantZ[wi]-kDropTol;
-                                const auto m=navmap::At(x,yy,wantZ[wi]+1.0);if(!m.haveGround)return true;return double(m.ground)>=wantZ[wi]-kDropTol;});
-                            std::vector<centrewell::Obstacle> wobs;wobs.reserve(64);int nHaz=0,nHard=0,nSoft=0;
-                            const auto inRange=[&](const centrewell::Obstacle& o){return o.s1>=-2.0&&o.s0<=wp.n*wp.step;};
-                            {routehazard::Box hb[16];const int hn=hazardfield::NearNow(in.x,in.y,in.z-20.0,in.z+20.0,150.0,hb,16);  // the user's marks: always hard
-                                for(int k=0;k<hn;++k){const unsigned id=0x48000000u^(unsigned(std::lround(hb[k].x*2))*73856093u)^(unsigned(std::lround(hb[k].y*2))*19349663u);
-                                    auto o=centrewell::FromBox(wl,carS,id,hb[k].x,hb[k].y,hb[k].yaw*3.14159265358979323846/180.0,hb[k].hy,hb[k].hx,in.shape.halfWidth+centrewell::margin::kHazardBox,in.shape.halfLength);
-                                    if(!inRange(o))continue;o.kept=W.mem.Side(o.id);wobs.push_back(o);++nHaz;}}
-                            // World's shapes (not in Script mode). Moving vehicles and people, and occupied traffic cars (wait behind, D1), are the speed
-                            // layer's; a standing vehicle or a person is hard; game boxes, radar bodies, contacts, sweep solids and agreeing sensor hits are hard;
-                            // a lone sensor hit or an unexplained road hit is a soft push (step 2: 11 of 22 recorded blocks were lone volume and ray points).
-                            scriptdrive::Blocker wbl[48];int wbn=0;
-                            for(const auto& sh:shapes){
-                                const bool live=sh.source==planworld::Source::Vehicle||sh.source==planworld::Source::Person;
-                                if(live&&(scriptMode_||planworld::Moving(sh)||(sh.source==planworld::Source::Vehicle&&!sh.steerRound))){
-                                    if(wbn<48&&sh.expires>=in.now)wbl[wbn++]={sh.centre.x,sh.centre.y,sh.heading,sh.halfLength,sh.halfWidth,sh.source==planworld::Source::Person,sh.centre.z,sh.halfHeight};continue;}  // SD-3: with its height
-                                if(scriptMode_||sh.hazardMark||sh.unmeasured||sh.expires<in.now||sh.source==planworld::Source::Ground||planrun::SolidAllowed(sh,f))continue;
-                                double m=centrewell::margin::kSensor;bool hard=true;
-                                if(sh.source==planworld::Source::Person)m=centrewell::margin::kPerson;
-                                else if(sh.source==planworld::Source::Vehicle)m=centrewell::margin::kVehicle;
-                                else{const double top=sh.centre.z+sh.halfHeight,bot=sh.centre.z-sh.halfHeight;
-                                    if(top<=carBase+kClimbTol||bot>=carBase+in.shape.height)continue;  // under the wheels' climb or over the roof
-                                    if(sh.source==planworld::Source::Box)m=centrewell::margin::kGameBox;
-                                    const bool trusted=sh.mayStop&&(sh.source==planworld::Source::Box||sh.source==planworld::Source::Radar||sh.source==planworld::Source::Contact||
-                                        sh.source==planworld::Source::Survey||sh.support>=2);
-                                    hard=trusted;}
-                                const unsigned id=sh.owner?(sh.owner^(unsigned(sh.layer+1)<<27)):(0x52000000u^(unsigned(std::lround(sh.centre.x*2))*73856093u)^(unsigned(std::lround(sh.centre.y*2))*19349663u));
-                                auto o=centrewell::FromBox(wl,carS,id,sh.centre.x,sh.centre.y,sh.heading,std::max(.05,sh.halfLength),std::max(.05,sh.halfWidth),in.shape.halfWidth+m,in.shape.halfLength);
-                                if(!inRange(o))continue;
-                                if(hard){o.kept=W.mem.Side(o.id);wobs.push_back(o);++nHard;}
-                                else{const double mid=.5*(o.left+o.right);const int side=mid>0?-1:+1;
-                                    const int i0=std::max(0,centrewell::StationOf(o.s0,1.0)),i1=std::min(wp.n-1,centrewell::StationOf(o.s1,1.0)+1);
-                                    for(int k=i0;k<=i1;++k)wp.Soft(k,side,side>0?o.right:o.left,.3*std::min(1.0,double(sh.support)/2.0));++nSoft;}
-                            }
-                            const auto wsides=centrewell::Choose(wp,wobs);centrewell::ApplySides(wp,wobs,wsides);W.mem.Update(wobs,wsides);
-                            const double wFitV=std::clamp(std::max(wV,f.want),3.0,25.0);  // 2026-11-23: fit smoothness to target speed so standing cars do not build a 2 m kink capped at 4.2 m/s
-                            const auto wg=centrewell::SolveWithinGrip(wp,wFitV,kGrip);const auto& wr=wg.r;
-                            // The path for the follower (AF-1 takes at most kMaxPoints, 1 m apart from where the car is).
-                            // Reject singular SolveWithinGrip rollouts (e.g. grip_peak=27.4 / length=2057m / offset > lane) -> clean lane centreline.
-                            const bool singularWell = continuousrail::SingularWell(wg.peak, wg.w.length, wr.maxOffset, lane->halfWidth);
-                            pathfollow::Path wpath;
-                            for(int i=0;i<wr.n&&wpath.count<pathfollow::kMaxPoints;++i){double x=0,yy=0;if(!wl.At(carS+i,singularWell?0.0:wr.y[i],x,yy))break;wpath.x[wpath.count]=x;wpath.y[wpath.count]=yy;++wpath.count;}
-                            // Speed along that path: the lane's (crest, slide and tracking caps already in f.want), hold, stop line, bend, grip, the block point,
-                            // and the first vehicle or person on the path ahead (scriptdrive.h's stop rule on the well's own path).
-                            struct WP{double x,y;};
-                            const auto pathAt=[&](double st){const double c=std::clamp(st,0.0,double(std::max(0,wr.n-1)));const int i=std::min(int(c),std::max(0,wr.n-2));const double t=c-i;
-                                const double y=wr.n>=2?wr.y[i]+(wr.y[i+1]-wr.y[i])*t:0.0;double x=0,yy=0;wl.At(carS+st,y,x,yy);return WP{x,yy};};
-                            scriptdrive::Car wc;wc.along=0;wc.speed=wFwd;wc.halfWidth=in.shape.halfWidth;wc.halfLength=in.shape.halfLength;wc.brake=f.brake;wc.want=f.want;
-                            wc.held=lane->held!=0;wc.stopDistance=lane->stopDistance;wc.lookEnd=std::max(0,wr.n-1);wc.height=std::max(1.0,in.shape.height);
-                            wc.bendCap=idx<int(sizeof g_railCorner/sizeof g_railCorner[0])&&g_railCorner[idx]>0&&g_railCorner[idx]<1e8?g_railCorner[idx]:0.0;
-                            const double blockCap=wr.blockAt>=0?std::sqrt(2.0*std::max(.5,f.brake)*std::max(0.0,wr.blockAt*wp.step-in.shape.halfLength-2.0)):1e9;
-                            const double cap=std::min(wg.speedCap,blockCap);
-                            const auto roadAt=[&](double d){const int wi=int(std::lround(d/kStep));  // SD-3: the road height ahead (wantZ), NaN when unknown
-                                return wi>=0&&wi<kSamples&&wantHave[wi]?wantZ[wi]:(d<1.0?carBase:std::numeric_limits<double>::quiet_NaN());};
-                            const auto wso=scriptdrive::Speed(wc,pathAt,0.0,cap,wbl,wbn,roadAt);
-                            const char* wwhy=std::strcmp(wso.why,"script_hazard_box")==0?(wr.blockAt>=0&&blockCap<=wg.speedCap?"well_block_point":"well_grip_cap"):wso.why;
-                            W.path=wpath;W.centre=wr.maxOffset<.05;W.speed=wso.speed;W.why=wwhy;W.at=in.now;W.maxOffset=wr.maxOffset;W.blockAt=wr.blockAt;
-                            // D3 (default: keep the backing-up families): no forward fit and standing, off the road's surface,
-                            // wedged against a low curb, or turned sideways/wrong-way (> 65 deg off the lane) hands the car to
-                            // the energy plan so it reverses / 3-point turns instead of driving straight into guardrails.
-                            const bool standing=std::fabs(wFwd)<.3;
-                            const bool offRoad=wantHave[0]&&wantMeasured[0]&&std::fabs(carBase-wantZ[0])>1.0;
-                            double lx0=0,ly0=0,lx1=0,ly1=0;
-                            const bool haveLaneYaw=wl.At(carS,0.0,lx0,ly0)&&wl.At(carS+2.0,0.0,lx1,ly1)&&std::hypot(lx1-lx0,ly1-ly0)>0.1;
-                            const double laneHeadingErr=haveLaneYaw?std::fabs(Wrap(std::atan2(lx1-lx0,ly1-ly0)-in.heading)):0.0;
-                            const bool wrongWay=!scriptMode_&&continuousrail::WellHeadingBad(W.recovering,laneHeadingErr);
-                            // SR-2: count a wedge (asked to move, standing, waiting for nothing) in both Script and normal modes.
-                            const bool wedgeNow=scriptdrive::WedgeCounts(wso.speed,planbranch::rules::notMovingAsked,standing,wso.stopIn>=0||wc.held);
-                            const bool standCounts=scriptMode_?wedgeNow:((wr.blockAt>=0&&standing)||wedgeNow);
-                            if(standCounts){if(W.blockedStandSince<0)W.blockedStandSince=in.now;}else W.blockedStandSince=-1;
-                            if(offRoad){if(W.offRoadSince<0)W.offRoadSince=in.now;}else W.offRoadSince=-1;
-                            const bool fit=wr.blockAt<0&&!offRoad&&!wrongWay;if(fit){if(W.clearSince<0)W.clearSince=in.now;}else W.clearSince=-1;
-                            if(!W.recovering&&(wrongWay||(W.blockedStandSince>=0&&in.now-W.blockedStandSince>=planbranch::rules::notMovingAfter)||(!scriptMode_&&W.offRoadSince>=0&&in.now-W.offRoadSince>=1.0))){
-                                W.recovering=true;W.recoverSince=in.now;W.wedgeX=in.x;W.wedgeY=in.y;
-                                logger::Write("OBS system=plan.well vehicle=%08X pilot=%d event=recover_start block_at=%d off_road=%d wrong_way=%d heading_err_deg=%.1f car_base=%.2f road=%.2f reason=%s",self,idx,wr.blockAt,int(offRoad),int(wrongWay),laneHeadingErr*57.29578,carBase,wantZ[0],
-                                    wrongWay?"car_turned_sideways_energy_plan_reverses_to_align":scriptMode_?"script_wedged_asked_to_move_standing_energy_plan_backs_up":offRoad?"car_off_the_road_surface_energy_plan_takes_it":"no_forward_fit_standing_energy_plan_backs_up");}
-                            else if(W.recovering&&(scriptMode_?scriptdrive::WedgeCleared(std::hypot(in.x-W.wedgeX,in.y-W.wedgeY),in.now-W.recoverSince,planbranch::rules::passGiveUp):
-                                ((W.clearSince>=0&&in.now-W.clearSince>=1.0)||in.now-W.recoverSince>=planbranch::rules::passGiveUp))){
-                                logger::Write("OBS system=plan.well vehicle=%08X pilot=%d event=recover_end seconds=%.1f reason=%s",self,idx,in.now-W.recoverSince,
-                                    scriptMode_?"script_wedge_cleared_or_gave_up":W.clearSince>=0?"forward_fit_on_the_road_for_1s":"recovery_gave_up_after_pass_give_up");
-                                W.recovering=false;}
-                            const double wUs=std::chrono::duration<double,std::micro>(std::chrono::steady_clock::now()-tW0).count();
-                            int nL=0,nR=0,nT=0;for(const auto& c:wsides){if(c.touching)++nT;if(c.need>.05)(c.side>0?nR:nL)++;}
-                            if(in.now-W.logAt>=2.0||in.now<W.logAt||W.loggedWhy!=wwhy||(W.loggedBlock>=0)!=(wr.blockAt>=0)||W.loggedRecover!=W.recovering){
-                                W.logAt=in.now;W.loggedWhy=wwhy;W.loggedBlock=wr.blockAt;W.loggedRecover=W.recovering;
-                                logger::Write("OBS system=plan.well vehicle=%08X pilot=%d event=plan mode=%s why=%s speed=%.1f want=%.1f actual=%.1f block_at=%d max_offset=%.2f y0=%.2f stations=%d pass_left=%d pass_right=%d touching=%d hazards=%d hard=%d soft=%d movers=%d floor_narrowed=%d grip_peak=%.2f speed_cap=%.1f length=%.1f solves=%d rounds=%d stop_in=%.1f recovering=%d us=%.0f pos=%.1f,%.1f reason=centre_line_well",
-                                    self,idx,scriptMode_?"script":"normal",wwhy,wso.speed,f.want,wFwd,wr.blockAt,wr.maxOffset,wp.y0,wr.n,nL,nR,nT,nHaz,nHard,nSoft,wbn,floorNarrowed,wg.peak,
-                                    wg.speedCap>1e8?-1.0:wg.speedCap,wg.w.length,wg.solves,wr.rounds,wso.stopIn,int(W.recovering),wUs,in.x,in.y);}
-                            if(wellDrive&&!W.recovering)ed1Submitted=true;  // the well drives this car: nothing goes to the energy plan
+                        {   // What the driver gets from this look at the world: the road with its real heights, the solids, how far and how fast.
+                            const bool air=lane->travel==2||(lane->travel!=1&&!in.onWheels);scene.boxes.clear();scene.probes.clear();
+                            static thread_local std::vector<Shape> kept;kept.clear();for(const auto& s:shapes)if(!scriptMode||s.hazardMark||s.source==planworld::Source::Vehicle||s.source==planworld::Source::Person)kept.push_back(s);
+                            drivedesk::Boxes(kept,in.now,[&](const Shape& s){return planrun::SolidAllowed(s,f);},scene.boxes);
+                            if(floorProofLane)for(int i=0;i<int(kept.size());++i){const auto& s=kept[i];if(!s.floorProbeBody||std::max(s.halfWidth,s.halfLength)>.21)continue;
+                                drivehost::FloorProbeRequest q;q.vehicle=self;q.body=s.floorProbeBody;q.x=s.centre.x;q.y=s.centre.y;q.z=planworld::Top(s);scene.probes.push_back({i,q});}
+                            double half=std::max(0.0,lane->halfWidth-in.shape.halfWidth);if(const double deck=continuousrail::NarrowDeckLimit(lane->halfWidth,in.shape.halfWidth);deck>0)half=std::min(half,deck);
+                            scene.road=driveline::Line{};scene.road.why="road";
+                            for(int k=0;k<lane->count;++k){const auto& p=lane->points[k];double z=p.z;
+                                if(!air){const double d=laneline::Project(*lane,p.x,p.y,p.z).along-hereP.along;const int i=std::clamp(int(std::lround(d/kStep)),0,kSamples-1);z+=wantHave[i]?wantZ[i]-lineAt(i*kStep).z:roadZ0;}
+                                scene.road.Add({p.x,p.y,z,half,1,air,driveline::Piece::Lane});}
+                            scene.roomLeft=scene.roomRight=half;
+                            // The whole road beside the line: every lane next to the car's own that is open to it (a lane closed or held for another car is no room).
+                            if(f.lanes.count>0&&f.lanes.own>=0){double lo=-half,hi=half;for(int k=f.lanes.own;k>=0&&k<f.lanes.count&&(k==f.lanes.own||f.lanes.open[k]);--k){lo=std::min(lo,f.lanes.left[k]+in.shape.halfWidth);hi=std::max(hi,f.lanes.right[k]-in.shape.halfWidth);}
+                                for(int k=f.lanes.own+1;k<f.lanes.count&&f.lanes.open[k];++k){lo=std::min(lo,f.lanes.left[k]+in.shape.halfWidth);hi=std::max(hi,f.lanes.right[k]-in.shape.halfWidth);}scene.roomLeft=std::max(half,-lo);scene.roomRight=std::max(half,hi);}
+                            // Where the floor falls away beside the road there is a wall for the driver (unknown floor closes nothing).
+                            if(!air&&!scriptMode)for(int i=1;i<kSamples;++i){if(!wantHave[i]||!wantMeasured[i])continue;const auto p=lineAt(i*kStep);
+                                for(double side:{-1.0,1.0})for(double y=1;y<=half+.1;y+=1){const double wx=p.x+std::cos(p.yaw)*side*y,wy=p.y-std::sin(p.yaw)*side*y;const double least=wantZ[i]-std::max(1.5,double(carcap::kCar.climb));
+                                    worldroad::Road r;bool safe=true;if(worldroad::At(wx,wy,wantZ[i],4.5,r))safe=r.z>=least;else{const auto m=navmap::At(wx,wy,wantZ[i]+1.0);if(m.haveGround)safe=double(m.ground)>=least;}
+                                    if(safe)continue;const double from=std::max(y-.5,in.shape.halfWidth+.1);driveline::Box b;b.x=p.x+std::cos(p.yaw)*side*(from+.5);b.y=p.y-std::sin(p.yaw)*side*(from+.5);b.heading=p.yaw;b.halfWidth=.5;b.halfLength=.5*kStep;b.base=wantZ[i]-1;b.top=wantZ[i]+1.5;b.room=0;b.index=-2;b.what="drop";scene.boxes.push_back(b);break;}}
+                            scene.overFloor=std::nan("");{const auto p=lineAt(4.0);float lv[4];const int n=navmap::GroundLevels(p.x,p.y,lv,4);double best=1e9;for(int k=0;k<n;++k)if(lv[k]<=p.z+1.0)best=std::min(best,double(p.z)-lv[k]);const int i=std::clamp(int(std::lround(4.0/kStep)),0,kSamples-1);if(best>1e8&&wantHave[i])best=double(p.z)-wantZ[i];if(best<1e8)scene.overFloor=std::max(0.0,best);}
+                            scene.want=f.want;scene.end=fieldEnd>=0?fieldEnd:1e9;scene.x=in.x;scene.y=in.y;scene.route=lane->identity;scene.goal=false;scene.at=in.now;scene.vehicle=self;
+                            NoteFlightPlan(idx,f.want,-1);
                         }
-                        if(!wellDrive&&idx==0&&in.shape.steerLock>0&&in.shape.wheelbase>0){  // removal step 1: your car's energy plan, every gather (the old ED-1 check and writer are gone)
-                            auto espec=planinput::Spec(f);espec.car={in.shape.steerLock,in.shape.wheelbase,in.shape.slopePoint,in.shape.initialSlope,in.shape.fullSteerSpeed};
-                            FlightSpec(espec,idx,self);NoteFlightPlan(idx,f.want,nullptr);  // FC-1: the gear row; FG-1 reads the lane's wanted speed
-                            const double eforward=in.vx*std::sin(in.heading)+in.vy*std::cos(in.heading);
-                            bicycle::State estate{f.x,f.y,in.heading,eforward,sh.carInput.load(std::memory_order_relaxed)};estate.z=f.carBase;estate.mode=in.onWheels?0:1;
-                            planenergy::Submit(self,f,lineAt,wanted,shapes,estate,espec,floorPointCleared);ed1Submitted=true;
-                            const auto er=planenergy::Latest();const ULONGLONG enow=GetTickCount64();
-                            if(enow-g_energyLog.at>=500){g_energyLog={enow,er.ok,er.why?er.why:""};char termsBufR[320];char termsBufF[320];
-                                logger::Write("OBS system=plan.energy vehicle=%08X event=result candidate=\"%s\" speed=%.2f reverse=%d hover=%d clearance=%.2f energy=%.1f gears=%d feasible=%d/%d worker_ms=%.1f field=%d age_ms=%llu path_points=%d pulse=%d pos=%.2f,%.2f heading=%.1f kept=%d rival=\"%s\" gap=%.2f offset=%.1f speed_ahead=%.2f ask=%.2f why=%s %s full_speed=%.1f full_energy=%.1f full_reject=%s full_terms={%s} reason=one_decider",
-                                    self,er.why?er.why:"",er.speed,int(er.reverse),int(er.hover),er.clearance,er.energy,er.gears,er.feasible,er.candidates,er.workerMs,int(er.field),er.at?static_cast<unsigned long long>(enow-er.at):0ull,er.path.count,int(er.pulse),f.x,f.y,in.heading*57.29578,int(er.kept),er.rival?er.rival:"",er.rivalGap,er.offset,er.speedAhead,g_askSpeed[0],er.switchWhy?er.switchWhy:"",TermsText(er.terms,termsBufR,sizeof termsBufR),er.fullSpeed,er.fullEnergy,er.fullTerms.reject&&*er.fullTerms.reject?er.fullTerms.reject:"none",TermsText(er.fullTerms,termsBufF,sizeof termsBufF));TraceChoices(self,0,er,"energy_result");}  // HC-4: the plan at the wanted speed beside the best; CT-1
-                        }
-                        // Every other lane car (and your car when it was not submitted above) hands its snapshot to its own driver, within the budget.
-                        if(!ed1Submitted&&idx>=0&&idx<planenergy::kSlots){  // step 7: driving plans too
-                            auto sspec=planinput::Spec(f);if(in.shape.steerLock>0&&in.shape.wheelbase>0)sspec.car={in.shape.steerLock,in.shape.wheelbase,in.shape.slopePoint,in.shape.initialSlope,in.shape.fullSteerSpeed};
-                            FlightSpec(sspec,idx,self);NoteFlightPlan(idx,f.want,nullptr);  // FC-1: the gear row; FG-1 reads the lane's wanted speed
-                            const double sforward=in.vx*std::sin(in.heading)+in.vy*std::cos(in.heading);
-                            bicycle::State sstate{f.x,f.y,in.heading,sforward,sh.carInput.load(std::memory_order_relaxed)};sstate.z=f.carBase;sstate.mode=in.onWheels?0:1;
-                            planenergy::SubmitLane(idx,self,f,lineAt,wanted,shapes,sstate,sspec,in.now);}
                         }
                         {   // PC-1 (2026-11-08): record per-car planning cost and log 5 s summary.
                             const double carUs=std::chrono::duration<double,std::micro>(std::chrono::steady_clock::now()-tPlanCar0).count();
-                            const unsigned long long frameNow=routesurvey::Frame();
+                            const unsigned long long frameNow=g_pilotFrames;
                             std::lock_guard<std::mutex> lk(g_planCost.lock);
                             if(frameNow!=g_planCost.lastFrame){
                                 if(g_planCost.lastFrame!=0)g_planCost.frameMaxUs=std::max(g_planCost.frameMaxUs,g_planCost.frameCurUs);
                                 g_planCost.lastFrame=frameNow;g_planCost.frameCurUs=0;++g_planCost.frames;}
                             ++g_planCost.calls;
-                            ++g_planCost.replans;  // a World gather for the energy plan
+                            ++g_planCost.replans;  // one look at the world
                             if(idx>=0&&idx<256)g_planCost.activeMask[idx>>6]|=(1ull<<(idx&63));
                             g_planCost.frameCurUs+=carUs;g_planCost.totalUs+=carUs;g_planCost.carMaxUs=std::max(g_planCost.carMaxUs,carUs);
                             g_planCost.surfaceUs+=pcSurfaceUs;g_planCost.worldUs+=pcWorldUs;g_planCost.probeUs+=pcProbeUs;
@@ -7167,7 +7185,7 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
                                 g_planCost.frameMaxUs=std::max(g_planCost.frameMaxUs,g_planCost.frameCurUs);
                                 int activeCars=0;for(int m=0;m<4;++m){std::uint64_t v=g_planCost.activeMask[m];while(v){v&=v-1;++activeCars;}}
                                 const unsigned fr=std::max(1u,g_planCost.frames),cl=std::max(1u,g_planCost.calls);
-                                logger::Write("OBS system=plan.cost frames=%u gathers=%u active_cars=%d total_ms=%.2f frame_avg_ms=%.3f frame_max_ms=%.2f car_avg_us=%.1f car_max_us=%.1f surface_ms=%.2f world_ms=%.2f probe_ms=%.2f reason=world_gathering_for_the_energy_plan",
+                                logger::Write("OBS system=plan.cost frames=%u gathers=%u active_cars=%d total_ms=%.2f frame_avg_ms=%.3f frame_max_ms=%.2f car_avg_us=%.1f car_max_us=%.1f surface_ms=%.2f world_ms=%.2f probe_ms=%.2f reason=looking_at_the_world",
                                     g_planCost.frames,g_planCost.calls,activeCars,g_planCost.totalUs/1000.0,(g_planCost.totalUs/1000.0)/fr,g_planCost.frameMaxUs/1000.0,
                                     g_planCost.totalUs/cl,g_planCost.carMaxUs,g_planCost.surfaceUs/1000.0,g_planCost.worldUs/1000.0,g_planCost.probeUs/1000.0);
                                 const unsigned long long lf=g_planCost.lastFrame;
@@ -7181,77 +7199,20 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
                                 g_planCost.lastFrame=lf;g_planCost.logAt=in.now;}
                         }
                     }
-                    // Step 7 (one authority): the energy Plan's newest result for THIS car is the decision, every update (replan or not). Wheels:
-                    // the AF-1 path follower; hover: the step-5 hover follower into the hover actuator's channels; mode: the Plan's. Not ready
-                    // (no result, another car's, older than 500 ms, or none finite): stand, and say so. A spot test keeps its own pulse (D12).
-                    if(wellDrive){  // CW-1 step 3: the well's newest path and speed (made at the World gather, 4 Hz) drive this car
-                        g_energyOwnsAt[idx]=GetTickCount64();
-                        const auto& W=g_well[idx];const double wspd=std::hypot(in.vx,in.vy);
-                        if(W.vehicle==self&&W.at>=0&&in.now-W.at<.6&&in.now>=W.at&&W.path.count>=2){
-                            NoteFollowPath(idx,W.path,false,W.centre);
-                            g.adOut.mode=drive::Mode::Drive;g.adOut.reverse=false;g.adOut.phase=drive::Phase::Travel;g.adOut.boost=false;
-                            FollowSpeed(idx,W.speed<.1?0.0:W.speed,in.now,in.limits.brake,wspd,g.adOut.speed,g.adOut.brake);
-                            g.adOut.why=W.why;
-                        } else {
-                            g.adOut.speed=0;g.adOut.brake=true;g.adOut.reverse=false;g.adOut.boost=false;g.adOut.why="well not ready";
-                        }
-                        if(idx<int(sizeof g_planSplit/sizeof g_planSplit[0]))g_planSplit[idx].at=0;
-                    } else
-                    if(idx>=0&&idx<planenergy::kSlots){  // removal step 1: always (the spot test's pulse is the energy plan's own, D12)
-                        g_energyOwnsAt[idx]=GetTickCount64();
-                        const auto er=planenergy::Latest(idx);const ULONGLONG eage=er.at?GetTickCount64()-er.at:~0ull;
-                        const double espd=std::hypot(in.vx,in.vy);const char* ewhy="";
-                        bool currentPulse = !er.factorySpotPulse;
-#ifndef FVO_RELEASE
-                        if (er.factorySpotPulse) currentPulse = privatePulseSerial && privatePulseSerial == er.spotPulseSerial;
-#endif
-                        if(er.at&&er.vehicle==self&&!er.goal&&eage<=500&&er.ok&&currentPulse){
-                            if(er.hover){
-                                hoverfollow::Car hc;hc.x=in.x;hc.y=in.y;hc.z=in.z-in.shape.originAbove;hc.heading=in.heading;hc.speed=espd;hc.originAbove=in.shape.originAbove;
-                                const auto ho=hoverfollow::Follow(er.hoverPath,hc,eage/1000.0);
-                                NoteFlightPlan(idx,-1,&er.hoverPath);  // FG-1: the committed hover plan's sharpest turn
-                                energyHover=!ho.land;
-                                g.adOut.mode=ho.land?drive::Mode::Drive:drive::Mode::Hover;g.adOut.speed=ho.speed;g.adOut.brake=ho.brake;g.adOut.reverse=false;
-                                g.adOut.phase=drive::Phase::Travel;g.adOut.climb=0;ld.height=ho.height;
-                                g.adOut.bearing=(ho.split||ho.facingUsed||ho.hold)?ho.nose:ho.bearing;
-                                if(ho.land)g.adOut.boost=false;  // BO-2: Speed's boost request for a flying car (hover thrust); landing is wheels' business
-                                else BoostSpeed(idx,self,g.adOut,false,lane->held!=0,lane->held?0.0:double(lane->stopDistance),std::numeric_limits<double>::infinity(),in.vx*std::sin(in.heading)+in.vy*std::cos(in.heading),0.0,in.now,true,ho.split?"strafe_plan":ho.hold?"holding_spot":ho.facingUsed?"facing_turn":nullptr);
-                                if(idx<int(sizeof g_planSplit/sizeof g_planSplit[0])){if(ho.split)g_planSplit[idx]={GetTickCount64(),ho.bearing,ho.speed};else g_planSplit[idx].at=0;}
-                                ewhy=ho.land?"hover_landing":"hover";
-                            } else {
-                                NoteFollowPath(idx,er.SteeringPath(),er.reverse,er.UsesLaneCentre());
-                                const double etarget=std::fabs(er.speed)<.1?0.0:er.reverse?std::max(0.0,-er.speedAhead):std::max(0.0,er.speedAhead);
-                                g.adOut.mode=drive::Mode::Drive;g.adOut.reverse=er.reverse;FollowSpeed(idx,etarget,in.now,in.limits.brake,espd,g.adOut.speed,g.adOut.brake);TraceSwitch(idx,self,er,"lane");
-                                BoostSpeed(idx,self,g.adOut,in.onWheels,lane->held!=0,lane->held?0.0:double(lane->stopDistance),er.terms.wheelSpeed,in.vx*std::sin(in.heading)+in.vy*std::cos(in.heading),std::fabs(g.drvSteer),in.now);  // BO-1: Speed's boost request
-                                g.adOut.phase=er.reverse?drive::Phase::Reverse:drive::Phase::Travel;if(er.reverse)g.adOut.bearing=in.heading;
-                                if(idx<int(sizeof g_planSplit/sizeof g_planSplit[0]))g_planSplit[idx].at=0;
-                                ewhy="wheels";
-                            }
-                            g.adOut.why=er.why;
-                            // Exit ramp after a rail handoff: speeding up is gradual, braking is never limited.
-                            if(const double rampCap=FleetHandoffCap(self,GetTickCount64());rampCap<g.adOut.speed){g.adOut.speed=rampCap;}
-                        } else {
-                            g.adOut.speed=0;g.adOut.brake=true;g.adOut.reverse=false;g.adOut.boost=false;g.adOut.why="energy plan not ready";
-                            ewhy=!currentPulse?"factory_pulse_ended":!er.at?"no_result_yet":er.vehicle!=self?"result_for_another_car":er.goal?"goal_scene_result":eage>500?"result_stale":"no_finite_candidate";
-                        }
-                        if(in.now-g_energyAuthLogAt[idx]>=2.0||in.now<g_energyAuthLogAt[idx]){g_energyAuthLogAt[idx]=in.now;
-                            logger::Write("OBS system=plan.authority vehicle=%08X pilot=%d event=decides scene=lane mode=%s speed=%.2f reverse=%d brake=%d age_ms=%llu candidate=\"%s\" state=%s pos=%.1f,%.1f reason=one_authority_energy_plan",
-                                self,idx,drive::Name(g.adOut.mode),g.adOut.speed,int(g.adOut.reverse),int(g.adOut.brake),static_cast<unsigned long long>(er.at?eage:0),er.why?er.why:"",ewhy,in.x,in.y);}
+                    {   // The command goes out. The health check's short push replaces it while it runs, unless something stands right there.
+                        drivehost::View pulse;const auto* p=static_cast<const drivehost::View*>(nullptr);
+                        if(spotAsk.active&&!cmd.air){const double h=in.heading+(spotAsk.reverse?driveline::kPi:0);bool shut=lane->held&&!spotAsk.reverse;
+                            for(const auto& b:scene.boxes){if(shut)break;const double dx=b.x-in.x,dy=b.y-in.y,ahead=dx*std::sin(h)+dy*std::cos(h),side=std::fabs(dx*std::cos(h)-dy*std::sin(h)),t=std::fabs(std::remainder(b.heading-h,2*driveline::kPi)),c=std::fabs(std::cos(t)),s=std::fabs(std::sin(t));
+                                if(b.top<=driveBase+.5||b.base>=driveBase+in.shape.height)continue;const double gap=ahead-(b.halfLength*c+b.halfWidth*s)-in.shape.halfLength;shut=ahead>0&&gap<.35&&side<b.halfWidth*c+b.halfLength*s+in.shape.halfWidth;}
+                            pulse.spotPulseSerial=spotAsk.serial;pulse.testRefused=shut;pulse.factorySpotPulse=!shut&&spotAsk.factory;p=&pulse;
+                            if(!shut){cmd.ok=true;cmd.brake=false;cmd.reverse=spotAsk.reverse;cmd.speed=std::fabs(spotAsk.speed);cmd.curvature=spotAsk.lateral>0?.1:spotAsk.lateral<0?-.1:0;cmd.why="health_check_push";}}
+                        HandOver(idx,self,in,cmd,cmdCan,scene.want,laneHold,lane->held?0.0:double(lane->stopDistance),false,p);
                     }
-                    if(!energyHover){  // the drive actuator (rail); a flying car is tracked by the hover actuator (step 7: the energy plan's mode)
-                    const double along=laneline::Project(*lane,in.x,in.y,in.z).along;const double sp=std::hypot(in.vx,in.vy);
-                    // The actuator: the rail aims at the plan's line (with the arbiter on) or the lane driver's pass offset (off).
-                    const auto rt=railturn::Pursue(*lane,[&](const FvoLaneGuidanceV1&,double s){return laneWindow.At(s);},along,in.x,in.y,sp,planLook,lane->halfWidth,in.shape.halfWidth);
-                    if(rt.ok){RailAim(idx,rt.bearing,in.now);
-                        g_railCorner[idx]=rt.cornerCap;
-                        if(rt.cornerAt>=0&&rt.cornerCap<12)logger::Observe("traffic.rail",self,lane->identity^0x800ull,"event=corner pilot=%d ahead=%.0f radius=%.1f cap=%.1f look=%.1f speed=%.1f",idx,rt.cornerAt,rt.radius,rt.cornerCap,rt.look,sp);}
-                    else RailAim(idx,g.adOut.bearing,in.now);
-                    }  // !planFlies
                     // Car navmesh (2026-11-05, navmesh.h): the cells under the car and under its lane window ahead are wanted, so the chosen
                     // route's cells are baked (once per world, cached on disk) as it is driven.
                     if(idx>=0&&idx<int(sizeof g_navWantAt/sizeof g_navWantAt[0])&&GetTickCount64()>=g_navWantAt[idx]){g_navWantAt[idx]=GetTickCount64()+500;
                         navmesh::Want(in.x,in.y,"route_car");for(int k=0;k<lane->count;k+=4)navmesh::Want(lane->points[k].x,lane->points[k].y,"route_ahead");}
-                } else if(idx>=0&&idx<int(sizeof g_railBearing/sizeof g_railBearing[0])){g_railBearing[idx]=g.adOut.bearing;g_railBearingAt[idx]=0;}
+                }
                 g_laneOwnership[idx].Change(trafficcoordinator::Owner::Lane,command);  // the ownership record (trafficinspect reads it)
             } else if(const auto* policy=routeguidance::Policy(idx);policy&&trafficcoordinator::Strict(*policy)) {
                 driverOwner="coordinator_hold";
@@ -7262,8 +7223,7 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
                     archproof::State().violExpiredLane.fetch_add(1, std::memory_order_relaxed);
                 logger::Observe("traffic.boundary",self,0x10000ull,"event=refused operation=lane_command caller=coordinator reason=%s pilot=%d",g.adOut.why,idx);
             } else {
-                // Removal 2026-11-14: a car with no lane (a job, a summon, an escort, combat, your car's trip) is the energy plan's goal scene. The
-                // controls start neutral here; EnergyStep below writes them from the plan's newest result for this car (stand when there is none).
+                // A car with no lane (a job, a summon, an escort, combat, your car's trip): GoalStep below drives it to its goal.
                 g_laneOwnership[idx].Change(trafficcoordinator::Owner::General,0);
                 g.adOut={};g.adOut.bearing=in.heading;g.adOut.mode=in.onWheels?drive::Mode::Drive:drive::Mode::Hover;g.adOut.phase=drive::Phase::Travel;
             }
@@ -7272,14 +7232,39 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
                     self,idx,driverOwner,g_driverOwner[idx]?g_driverOwner[idx]:"-",int(jobLine),g_jobLineWhy[idx]?g_jobLineWhy[idx]:"-",int(in.onWheels));
                 g_driverOwner[idx]=driverOwner;g_driverOwnerAt[idx]=in.now;
                 if(g_ownerSummaryAt<0||in.now-g_ownerSummaryAt>=30||in.now<g_ownerSummaryAt){g_ownerSummaryAt=in.now;
-                    static const char* const kOwners[]={"plan_rail","plan_flies","energy_plan_goal","coordinator_hold","plan_virtual"};
+                    static const char* const kOwners[]={"plan_rail","plan_flies","goal","coordinator_hold","plan_virtual"};
                     int n[sizeof kOwners/sizeof kOwners[0]]={};
                     for(int k=0;k<int(sizeof g_driverOwner/sizeof g_driverOwner[0]);++k){if(!g_driverOwner[k]||in.now-g_driverOwnerAt[k]>2.0||g_driverOwnerAt[k]>in.now)continue;
                         for(int o=0;o<int(sizeof kOwners/sizeof kOwners[0]);++o)if(!std::strcmp(g_driverOwner[k],kOwners[o])){++n[o];break;}}
-                    logger::Write("OBS system=plan.ownermap event=census plan_rail=%d plan_flies=%d energy_plan_goal=%d coordinator_hold=%d plan_virtual=%d reason=removal_20261114_one_decider",n[0],n[1],n[2],n[3],n[4]);}
+                    logger::Write("OBS system=plan.ownermap event=census plan_rail=%d plan_flies=%d goal=%d coordinator_hold=%d plan_virtual=%d reason=who_gives_the_order",n[0],n[1],n[2],n[3],n[4]);}
             }
-            EnergyStep(idx,self,in,driverOwner,floorProofLane);  // radar tick; a car with no lane: its goal plan and step 7
+            GoalStep(idx,self,in,driverOwner,floorProofLane);  // radar; a car with no lane: its goal order
             const auto& o = g.adOut;
+            {   // The Check (DRIVING.md part 6): asked, sent, moved. A car told to go, pushed and standing gets a new line (g_stuck).
+                static std::mutex checkLock; static movecheck::Check check; static ULONGLONG toldAt = 0;
+                movecheck::Sample s; s.ms = nowMs; s.x = pos.x; s.y = pos.y; s.z = pos.z; s.playing = playclock::Running();
+                s.asked = o.brake && o.speed < .3 ? 0.0 : o.speed; s.arrived = o.phase == drive::Phase::Arrived; s.why = o.why; s.brain = driverOwner;
+                if (const auto* order = routeguidance::Get(idx, nowMs)) s.hold = routeguidance::HeldWhy(int(order->held));
+                s.farSide = FleetRailOwns(self); bool read = false;
+                { auto& w = g_shs[idx]; std::unique_lock lk(w.lock, std::try_to_lock);
+                  if (lk.owns_lock()) { read = true; s.placement = w.placementHeld; s.body = w.instance.load() != 0; s.stepAt = w.lastStepAt; s.tipped = w.probeTipped;
+                    if (w.move.mover == movecmd::Mover::Rail) { s.sent = w.move.speed; s.sentAt = w.move.until > 800 ? w.move.until - 800 : 0; } } }
+                if (!s.sentAt) { s.sent = double(g_pedalDemand[idx].load(std::memory_order_relaxed)); s.sentAt = g_pedalAt[idx].load(std::memory_order_relaxed); }
+                s.contact = in.contact;
+                if (read) {
+                    std::lock_guard lk(checkLock);
+                    const auto e = check.Look(self, s);
+                    { const auto& cc = check.cars[self]; g_stuck[idx] = cc.state == movecheck::State::Stuck && (cc.cause == "pushing_against_something" || cc.cause == "pushed_but_does_not_move"); g_stuckWhy[idx] = g_stuck[idx] ? "pushed_and_stands" : ""; }
+                    if (e.tell) logger::Write("OBS system=drive.check vehicle=%08X pilot=%d event=%s told=%s cause=\"%s\" seconds=%.1f asked=%.1f sent=%.2f sent_age_ms=%lld step_age_ms=%lld brain=%s plan=\"%s\" far=%d on_wheels=%d pos=%.1f,%.1f,%.1f",
+                        self, idx, e.ended ? "moving_again" : "standing", movecheck::Name(e.state), e.cause.c_str(), e.seconds, o.speed, s.sent, s.sentAt ? (long long)(nowMs - s.sentAt) : -1ll,
+                        s.stepAt ? (long long)(nowMs - s.stepAt) : -1ll, driverOwner, o.why ? o.why : "", int(s.farSide), int(in.onWheels), pos.x, pos.y, pos.z);
+                    if (nowMs - toldAt >= 30000) {
+                        toldAt = nowMs; const auto t = check.Take(nowMs); std::string text;
+                        for (const auto& [cause, seconds] : t.seconds) { char b[24]; std::snprintf(b, sizeof b, "=%.0fs; ", seconds); text += cause + b; }
+                        logger::Write("OBS system=drive.check event=summary cars=%zu car_seconds=%.0f standing=\"%s\"", check.cars.size(), t.watched, text.c_str());
+                    }
+                }
+            }
             trafficinspect::Control observation;observation.at=nowMs;observation.askedSpeed=o.speed;observation.actualSpeed=std::hypot(in.vx,in.vy);
             observation.laneError=authoredLane?laneline::Project(*authoredLane,in.x,in.y,in.z).distance:0.0;observation.height=g_laneDriver[idx].height;observation.mode=int(o.mode);observation.owner=int(g_laneOwnership[idx].owner);
             std::snprintf(observation.reason,sizeof observation.reason,"%s",o.why?o.why:"");trafficinspect::Publish(self,observation);
@@ -7293,7 +7278,7 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
 				g.adLogAt = nowMs;
 				g.adLogPhase = o.phase;
 				static const char* permits[3] = { "both", "drive only", "hover only" };
-				logger::Write("%s: energy plan %s (%s; %s), %s: want %.1f m/s (at %.1f), bearing %+.0f deg (heading %+.0f), %s; %.0f m to the goal, %.1f m above ground%s",
+				logger::Write("%s: driving %s (%s; %s), %s: want %.1f m/s (at %.1f), bearing %+.0f deg (heading %+.0f), %s; %.0f m to the goal, %.1f m above ground%s",
 					who, drive::Name(o.mode), permits[int(in.permit)], in.preferWhy, drive::Name(o.phase), o.speed, std::hypot(in.vx, in.vy), o.bearing * 57.2958, heading * 57.2958,
 					o.why && *o.why ? o.why : "-", dist, pos.z - groundZ, groundOk ? "" : " (no ground reading)");
 			}
@@ -7392,7 +7377,7 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
 					g.cramped = std::min(kCrampedMax, g.cramped + (up ? 2.0 : 1.0));  // contacts raise the drive-mode score
 					NoteContactAt(vehicle, up);
 					const auto pos = At<game::Vec3>(vehicle, off::kRefPosition);
-					if (b.count >= kBumpLimit) {  // logged only: the energy plan's World answers contacts (the old climb-out is gone)
+					if (b.count >= kBumpLimit) {  // logged only: the driving's World answers contacts (the old climb-out is gone)
 						b.count = 0;
 						logger::Write("%s: %d contacts in %.0f s (cramped)", wc, kBumpLimit, kBumpWindowMs / 1000.0);
 					}
@@ -7410,7 +7395,7 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
 							const double dd = std::sqrt(std::pow(o.pos[0] - pos.x, 2) + std::pow(o.pos[1] - pos.y, 2) + std::pow(o.pos[2] - pos.z, 2));
 							if (dd < nearD) { nearD = dd; nearId = o.formId; }
 						}
-						logger::Write("%s: bumped (%.0f m/s) at z %.1f; nearest vehicle %08X %.1f m away%s; the energy plan answers it", wc, delta, pos.z,
+						logger::Write("%s: bumped (%.0f m/s) at z %.1f; nearest vehicle %08X %.1f m away%s; the check answers it", wc, delta, pos.z,
 							nearId, nearD < 1e8 ? nearD : -1.0, nearD < 8.0 ? " (likely what it hit)" : " (not a vehicle: a building or object)");
 					}
 				}
@@ -7492,7 +7477,7 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
             const auto commandVehicle = At<std::uint32_t>(vehicle, off::kFormId);
             const auto wheelAdmission = npcvehicles::AdmitWheelOutput(idx, commandVehicle);
 
-			// Removal 2026-11-14: the energy plan decides heading, speed, wheels or hover for every car on autopilot (AutodriveDecide, step 7);
+			// Removal 2026-11-14: the driving decides heading, speed, wheels or hover for every car on autopilot (AutodriveDecide, step 7);
 			// a command (combat, a job's hold) overrides only the channels it sets. The 0.8 rules and the old autopilot are gone.
 			if (g.autopilot) {
 				LARGE_INTEGER adStart{}, adEnd{}, adFreq{};
@@ -7516,7 +7501,7 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
 					}
 				}
 				const auto& o = g.adOut;
-				// The energy plan's World holds walls, people and vehicles: the wall scan's warning is not a second writer for a car it drives.
+				// The driving's World holds walls, people and vehicles: the wall scan's warning is not a second writer for a car it drives.
 				g.wallAhead = false; g.wallDist = 1e9; g.wallL = g.wallR = 1e9;
 				if (o.reverse) g.reverseUntil = GetTickCount64() + 150;
 				else if (g.reverseUntil > GetTickCount64()) g.reverseUntil = 0;
@@ -7551,7 +7536,7 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
 			int apGear = g.gear;
 			if (g.autopilot) {
 				const double dist = std::hypot(goal.x - pos.x, goal.y - pos.y);
-				// The energy plan's heading and speed (apGear 4: the AI gear table's top stays out of the way; `top` below caps it).
+				// The driving's heading and speed (apGear 4: the AI gear table's top stays out of the way; `top` below caps it).
 				const auto& o = g.adOut;
 				apBearing = o.bearing;
 				apSteer = o.phase != drive::Phase::Arrived;
@@ -7565,6 +7550,12 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
 					logger::Write("%s: arrived %.1f m from the target", wc, dist);
 					Stop(idx, "arrived");
 					return;
+				}
+				{   // 2026-12-25: a called vehicle timed out while F8 held it still. Frozen time does not count.
+					static ULONGLONG seen[kPilots] = {};
+					const ULONGLONG t = GetTickCount64();
+					if (seen[idx] && (!playclock::Running() || t - seen[idx] > 1000)) holdrules::Skip(g.autopilotSince, t - seen[idx], t);
+					seen[idx] = t;
 				}
 				if (!goal.keepGoing && GetTickCount64() - g.autopilotSince > goal.timeoutMs) {
 					Stop(idx, "call timed out");
@@ -7610,7 +7601,7 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
 			if (g.autopilot) {
 				const auto& nv = PilotNavOf(idx);  // the profile's speed limit (0 = the gears' own)
 				if (nv.speedLimit > 0) top = std::min(top, double(nv.speedLimit));
-				top = std::min(top, g.adOut.speed + 1.0);  // the energy plan's speed
+				top = std::min(top, g.adOut.speed + 1.0);  // the driving's speed
 			}
 			// ---- FC-1 / FG-1: the flight gear row (the one row both hover writers and the flight planner read) ----
 			// The player: the gear key's gear (no automatic shift, AG-1's rule; its top is already kGearTop = the row's). The autopilot:
@@ -7622,7 +7613,7 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
 				if (g.drive) g.flightShift = {};
 				flightgear::Ask fa;
 				fa.landing = g.landing; fa.takeOff = g.liftoff || g.drive; fa.planSpeed = g.adOut.speed;
-				fa.car = bicycle::Spec{};  // Stage F: the spec the energy plan plans with (brake, hoverClear, climbRate, hoverAccel) sets the gear zones
+				fa.car = bicycle::Spec{};  // Stage F: the spec the driving plans with (brake, hoverClear, climbRate, hoverAccel) sets the gear zones
 				fa.strafe = idx < int(sizeof g_planSplit / sizeof g_planSplit[0]) && g_planSplit[idx].at && GetTickCount64() - g_planSplit[idx].at < 300;
 				fa.floorGap = groundOk ? above : 1e9;
 				fa.toArrival = goal.keepGoing ? 1e9 : std::hypot(goal.x - pos.x, goal.y - pos.y);
@@ -7652,7 +7643,7 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
 				g.lastNeed = needF;
 				int want = 0;
 				if (g.autopilot) {
-					want = 0;  // the energy plan chose heading and speed; no assist turn, climb or stop on top of it
+					want = 0;  // the driving chose heading and speed; no assist turn, climb or stop on top of it
 				}
 				else if (sp < 3.0 && !boosting) want = 0;        // parked in the air: nothing to avoid
 				else if (f == 0) want = 0;
@@ -7759,15 +7750,15 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
 					}
 				}
 				else {
-					// The energy plan picks wheels or hover; the game's own wheels when someone is aboard, else the hover held low.
+					// The driving picks wheels or hover; the game's own wheels when someone is aboard, else the hover held low.
 					decided = true;
 					wantDrive = g.adOut.mode == drive::Mode::Drive;
 					nativeWanted = wantDrive && occupied;
-					travelWhy = g.adOut.why && *g.adOut.why ? g.adOut.why : "energy plan";
+					travelWhy = g.adOut.why && *g.adOut.why ? g.adOut.why : "driving";
 					const bool hug = wantDrive && !g.drive;
 					if (hug != g.groundHug) {
 						g.groundHug = hug;
-						logger::Write("%s: travel: %s (energy plan: %s)", wc, hug ? "on the ground (hover held low)" : "flying", travelWhy);
+						logger::Write("%s: travel: %s (%s)", wc, hug ? "on the ground (hover held low)" : "flying", travelWhy);
 					}
 				}
 				if (!decided && g.groundHug) {  // hover or drive switched off: back to the hover
@@ -7821,6 +7812,7 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
 						if (dd >= 0.02) {
 							const double inst = std::hypot(pos.x - g.drvX, pos.y - g.drvY) / dd;
 							g.drvSp += (inst - g.drvSp) * std::min(1.0, dd * 4.0);
+							g.drvTrack.Moved(pos.x - g.drvX, pos.y - g.drvY, dd);
 							if (g.drvSp > 4.0 && std::fabs(g.drvSteer) > 0.5 && tNow >= g.hopUntil) {
 								g.steerResp += g.drvSteer * g.steerSign * Wrap(heading - g.drvHead);
 								g.steerSecs += dd;
@@ -7829,7 +7821,14 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
 						}
 					}
 					else if (!g.drvT) {
-						g.drvX = pos.x; g.drvY = pos.y; g.drvT = tNow; g.drvHead = heading; g.drvSp = 0;
+						g.drvX = pos.x; g.drvY = pos.y; g.drvT = tNow; g.drvHead = heading; g.drvSp = 0; g.drvTrack.Reset();
+					}
+					{	// The pedals below read v: the step's own while it runs, else the way really covered (carspeed.h).
+						ULONGLONG stepAt; { std::lock_guard lk(g_sh.lock); stepAt = g_sh.instance.load() && g_sh.lastStepInstance == g_sh.instance.load() ? g_sh.lastStepAt : 0; }
+						const bool fresh = carspeed::Fresh(stepAt, tNow); static bool wasFresh[kPilots] = {};
+						if (fresh != wasFresh[idx]) { wasFresh[idx] = fresh; logger::Write("OBS system=drive.speed vehicle=%08X pilot=%d event=%s step=%.2f covered=%.2f step_age_ms=%llu", At<std::uint32_t>(vehicle, off::kFormId), idx,
+							fresh ? "from_the_step" : "from_the_way_covered", std::hypot(v[0], v[1]), std::hypot(g.drvTrack.vx, g.drvTrack.vy), (unsigned long long)(stepAt ? tNow - stepAt : 0)); }
+						carspeed::Pick(g.drvTrack, fresh, v[0], v[1]);
 					}
 					if (g.steerSecs >= 2.0) {  // judged over 2 s of steering on the ground, never on noise
 						if (g.steerResp < -0.4 && tNow - g.driveSince > 3000) {
@@ -7851,7 +7850,7 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
                         triplogic::Reached(dist,goal.stop,std::isfinite(goal.z)?pos.z-goal.z:0,spD,groundOk),dist<=goal.stop+2,
                         std::isfinite(goal.z)?pos.z-goal.z:0,GetTickCount64()<g.reverseUntil,boxed),goal.x,goal.y,dist,spD,0,GetTickCount64()};
 					{
-						// The energy plan's heading and speed on the game's own wheels.
+						// The driving's heading and speed on the game's own wheels.
 						const auto& o = g.adOut;
 						const double eAd = Wrap(o.bearing - heading);
 						// Small corrections ease off at a crawl (full lock stays for big errors), so a slow car's nose does not swing
@@ -7882,7 +7881,8 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
 						// car side-on to its lane drives a short arc instead of sliding sideways. Stop means stop (no brake = reverse).
 						// Cruise too (pilot 0 on autopilot): the player's own car on a Drive lane rides the rail; any control input ends Cruise first.
 						wakepolicy::Request wake;
-                        const bool rail = in_railLane(idx) && (idx >= 1 || g.autopilot) && o.mode == drive::Mode::Drive;
+                        // Never while your hands are on it (2026-12-26: after Take control the rail still wrote the velocity and fought you).
+                        const bool rail = !manual && in_railLane(idx) && (idx >= 1 || g.autopilot) && o.mode == drive::Mode::Drive;
 						{
 							std::lock_guard rl(g_sh.lock);
 							const bool was = g_sh.move.On();
@@ -7895,53 +7895,26 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
 							if (rail) {
 								const bool stopNow = o.speed < 0.1;
 								double want = stopNow ? 0.0 : std::min(o.speed, kDriveTop);
-								// Forward: the rail's look-ahead bearing; travel at most 35 deg off the nose while the nose catches up, and the nose
-								// turns at a rate that grows with speed (a moving car turns, a still one barely). Reverse keeps the lane's bearing.
-								double aim = o.reverse ? o.bearing : g_railBearing[idx];
-								// AF-1: with a fresh plan path, the nose aims where the path follower says and turns at its rate (curvature feedforward +
-								// heading and lateral feedback), forward and backing up alike. Without one: exactly as before.
-								pathfollow::Out follow; bool following = false;
-                                const bool tyreMode = RailTyresOn();
-                                double laneYaw = 0, measuredRightYaw = 0;
-                                bool yawDamped = false;
-								if (idx >= 0 && idx < int(sizeof g_planPath / sizeof g_planPath[0])) {
-									FollowPath fp; { std::lock_guard lk(g_followLock); fp = g_planPath[idx]; }
-									if (fp.at && tNow - fp.at < 400 && fp.reverse == o.reverse) {
-										follow = pathfollow::Follow(fp.path, pos.x, pos.y, heading, fwd, o.reverse);
-										if (follow.ok && idx <= prefetch::kSlotPilotCount) {  // TK-1: how well the car follows its plan, fed to Speed next tick
-											tracking::Rules tr; tr.slipOk = 15.0;  // the rear slip angle reads high at a crawl and in tight turns: 15 deg before it slows the car
-											tracking::Sample ts; ts.now = double(tNow) / 1000.0; ts.lateralErr = follow.lateral; ts.headingErr = follow.headingError;
-											ts.yawRate = g_yawMeasured[idx].load(std::memory_order_relaxed); ts.speed = std::fabs(fwd); ts.onWheels = o.mode == drive::Mode::Drive && !o.reverse;
-											ts.rearSlipDeg = std::fabs(fwd) > 4.0 ? g_rearSlipDeg[idx].load(std::memory_order_relaxed) : 0.0;
-											ts.grip = wheelgrip::PlanGrip(GearOfSlot(idx), g_gripSet);  // one car: tracking's planning grip
-											const auto to = tracking::Update(g_track[idx], ts, tr);
-											g_trackCap[idx].store(to.cap, std::memory_order_relaxed); g_trackWhy[idx].store(to.why, std::memory_order_relaxed);
-											static double trackLogAt[1 + prefetch::kSlotPilotCount] = {}; static const char* trackLogWhy[1 + prefetch::kSlotPilotCount] = {};
-											const double tnow = double(tNow) / 1000.0;
-											const bool logIt = to.changed && (to.why != trackLogWhy[idx] || tnow - trackLogAt[idx] >= 1.0 || tnow < trackLogAt[idx]);  // a new reason, or once a second
-											if (logIt) { trackLogAt[idx] = tnow; trackLogWhy[idx] = to.why; }
-											if (logIt) logger::Write("OBS system=drive.tracking pilot=%d cap=%.1f why=%s score=%.2f weave_flips=%d worst_lateral=%.2f worst_heading_deg=%.1f worst_rear_slip=%.1f speed=%.1f reason=plan_vs_car",
-												idx, std::isfinite(to.cap) ? to.cap : -1.0, to.why ? to.why : "", to.score, to.weaveFlips, to.worstLateral, to.worstHeading * 57.29578, to.worstSlip, std::fabs(fwd)); }
-										if (follow.ok) {
-                                        following = true; aim = follow.bearing;
-                                        laneYaw = follow.yawRate;
-                                        const auto yawAt = g_yawAt[idx].load(std::memory_order_acquire);
-                                        if (tyreMode && !o.reverse && fwd > .1 &&
-                                            yawAt && yawAt <= tNow && tNow - yawAt <= 250 &&
-                                            g_yawInstance[idx].load(std::memory_order_relaxed) == g_sh.instance.load(std::memory_order_relaxed)) {
-                                            // The physics spin convention is positive left; the follower is positive right.
-                                            measuredRightYaw = -g_yawMeasured[idx].load(std::memory_order_relaxed);
-                                            yawDamped = std::isfinite(measuredRightYaw);
-                                            laneYaw = pathfollow::DampedLaneYaw(follow, fwd, measuredRightYaw,
-                                                                                g.drvSteer, wheelgrip::kSteerRate);
-                                        }
-											if (tNow - fp.logAt >= 500) { { std::lock_guard lk(g_followLock); g_planPath[idx].logAt = tNow; }
-												logger::Write("OBS system=plan.follow pilot=%d reverse=%d lateral=%.2f heading_err=%.1f curvature=%.3f yaw_rate=%.2f bearing=%.1f heading=%.1f fwd=%.2f reference=%s yaw_damped=%d measured_right_yaw=%.2f applied_yaw_target=%.2f reason=rail_follows_the_plan_path",
-													idx, int(o.reverse), follow.lateral, follow.headingError * 57.29578, follow.curvature, follow.yawRate, follow.bearing * 57.29578, heading * 57.29578,  fwd, fp.laneCentre ? "lane_centre" : "rollout", int(yawDamped), measuredRightYaw, laneYaw); } } }
+								double aim = o.bearing;
+								// The driver's command, whole (g_live): its bend at the car's real speed, eased by the turn the body really makes.
+								const bool tyreMode = RailTyresOn(); bool following = false; double laneYaw = 0;
+								{
+									LiveCommand live; { std::lock_guard lk(g_followLock); live = g_live[idx]; }
+									if (live.at && tNow - live.at < 450 && live.cmd.ok && live.cmd.reverse == o.reverse) {
+										const auto yawAt = g_yawAt[idx].load(std::memory_order_acquire); double turning = std::nan("");
+										if (yawAt && yawAt <= tNow && tNow - yawAt <= 250 && g_yawInstance[idx].load(std::memory_order_relaxed) == g_sh.instance.load(std::memory_order_relaxed)) turning = -g_yawMeasured[idx].load(std::memory_order_relaxed);
+										laneYaw = driver::YawRate(live.cmd, fwd, turning, live.can); following = true; aim = o.reverse ? heading + driveline::kPi : heading + laneYaw * .4;
+									}
 								}
 								const double eRail = Wrap(aim - heading);
-								const double dir = (o.reverse ? heading + 3.14159265358979 : heading) + std::clamp(eRail, -0.6, 0.6) * (o.reverse ? -1.0 : 1.0);
-								const double maxYaw = std::min(1.6, 0.4 + std::fabs(fwd) / 4.0);
+								// Physical wheel alignment (2026-12-25): wheeled vehicles only travel along the direction
+								// their nose/tail is facing (never crabbing +-34 deg sideways), and their max yaw rate is
+								// bounded by Ackermann steering geometry (|fwd| * tan(steerLock) / wheelbase) so they
+								// cannot pivot in place at 0 m/s like a turret.
+								const double dir = o.reverse ? (heading + 3.14159265358979) : heading;
+								// Use the greater of measured speed and commanded rail speed so steering is never locked to 0
+								// while the rail pushes the car forward before physics velocity reads back.
+								const double maxYaw = fvolimits::MaxWheeledYawRate(std::max(std::fabs(fwd), std::fabs(want)));
 								railCourse = dir; railSpeedCmd = want; railVx = std::sin(dir) * want; railVy = std::cos(dir) * want;
 								// Damped turn (jitter pass): lower gain, and the command eases toward its target instead of jumping, so the nose
 								// stops overshooting and swinging back (the +-4 m/s sideways flips at corners).
@@ -7954,7 +7927,7 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
 								  if (ty != (g_sh.move.mover == movecmd::Mover::Physics)) logger::Observe("traffic.tyres", 0, 0x500ull + idx, "event=%s pilot=%d speed=%.1f reason=%s", ty ? "tyres_on" : "tyres_off", idx, fwd, ty ? (o.reverse ? "reverse_on_tyres" : "forward") : (tyOn ? "reverse_on_rail" : "switch_off"));
 								  railTyres = ty; }
 								if (tNow - g_railRoadNAt[idx] < 1000) { for (int k = 0; k < 3; ++k) g_sh.move.road[k] = g_railRoadN[idx][k]; g_sh.move.roadAt = g_railRoadNAt[idx]; }
-								if (tNow - g_railFloorZAt[idx] < 3000) { g_sh.move.roadZ = g_railFloorZ[idx]; g_sh.move.roadZAt = g_railFloorZAt[idx]; }
+								if (tNow - g_railFloorZAt[idx] < 3000) { g_sh.move.roadZ = g_railFloorZ[idx]; g_sh.move.roadZAt = g_railFloorZAt[idx]; g_sh.move.roadX = g_railFloorXY[idx][0]; g_sh.move.roadY = g_railFloorXY[idx][1]; }
 								{ worldroad::Road surface; if (worldroad::At(pos.x, pos.y, pos.z, 2.0, surface) && surface.n[2] > 0.7f) { for (int k = 0; k < 3; ++k) g_sh.move.road[k] = surface.n[k]; g_sh.move.roadAt = tNow; } }  // tilt from World
 								g_sh.move.mode = idx == 0 && keysOn && bindings::Held(bindings::Action::VerticalBoost, VK_SPACE) ? movecmd::Mode::Air : movecmd::Mode::Ground;
 								g_sh.px = float(pos.x); g_sh.py = float(pos.y); g_sh.pz = float(pos.z);
@@ -7965,9 +7938,9 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
 							static ULONGLONG wheelProbeAt[kPilots] = {};
 							if (rail && tNow - wheelProbeAt[idx] >= 3000) {
 								wheelProbeAt[idx] = tNow;
-								logger::Write("OBS system=drive.wheel pilot=%d selected_speed=%.2f rail_target=%.2f fwd=%.2f reverse=%d jump=%d accel_before_rail=%.2f brake_before_rail=%.2f aim_err=%.1f aim_jump=%.2f yaw_cmd=%.2f",
+								logger::Write("OBS system=drive.wheel pilot=%d selected_speed=%.2f rail_target=%.2f fwd=%.2f reverse=%d jump=%d accel_before_rail=%.2f brake_before_rail=%.2f aim_err=%.1f yaw_cmd=%.2f",
 									idx, o.speed, std::hypot(railVx, railVy), fwd, int(o.reverse), int((g_sh.move.mode == movecmd::Mode::Air)), accel, brake,
-									Wrap(g_railBearing[idx] - heading) * 57.29578, g_railAimJump[idx], g_railYawCmd[idx]);
+									Wrap(railAimOut - heading) * 57.29578, g_railYawCmd[idx]);
 								const ULONGLONG age = g_sh.lastStepAt && tNow >= g_sh.lastStepAt ? tNow - g_sh.lastStepAt : 0;
 								if (!g_sh.lastStepAt || age > 300) logger::Write("OBS system=drive.wheel pilot=%d event=%s step_age_ms=%llu active=%d rail_on=%d body=%08X instance=%p motion=%p",
 									idx, g_sh.lastStepAt ? "pilot_step_stale" : "pilot_step_unobserved", (unsigned long long)age, int(g_sh.active), int(g_sh.move.On()), g_sh.bodyId.load(), reinterpret_cast<void*>(g_sh.instance.load()), reinterpret_cast<void*>(g_sh.railMotion.load()));
@@ -8068,24 +8041,6 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
 						} else {
 							g_sh.move.wall.valid = false;
 						}
-						// Path points (2026-12-24): the followed plan path, so the 60 Hz step aims from where the car is now.
-						g_sh.move.look = 0;
-						if (std::cos(railCourse - railAimOut) >= 0 && idx >= 0 && idx < int(sizeof g_planPath / sizeof g_planPath[0])) {
-							FollowPath fp; { std::lock_guard fl(g_followLock); fp = g_planPath[idx]; }
-							if (fp.at && tNow - fp.at < 400 && !fp.reverse && fp.path.count >= 2) {
-								std::vector<FvoFleetRailPoint> pts; pts.reserve(std::size_t(fp.path.count));
-								for (int k = 0; k < fp.path.count; ++k) pts.push_back({ fp.path.x[k], fp.path.y[k], pos.z });  // flat: only the bearing is read
-								if (g_sh.move.points.Set(pts.data(), unsigned(pts.size()))) {
-									const double look = std::clamp(std::fabs(wheelFwd) * 0.8, 4.0, 20.0);
-									const auto p = g_sh.move.points.At(g_sh.move.points.Advance(g_sh.move.points.Project(pos.x, pos.y, pos.z), look));
-									if (std::hypot(p.x - pos.x, p.y - pos.y) >= 1.0) {
-										g_sh.move.look = float(look);
-										g_sh.move.aimCorr = float(Wrap(railAimOut - std::atan2(p.x - pos.x, p.y - pos.y)));
-										logger::Observe("traffic.command", 0, 0xD000ull + idx, "event=path_points pilot=%d points=%d look_m=%.1f aim_correction=%.2f", idx, fp.path.count, look, g_sh.move.aimCorr);
-									}
-								}
-							}
-						}
 						g_sh.move.until = tNow + 800; g_sh.move.mover = railTyres ? movecmd::Mover::Physics : movecmd::Mover::Rail;
 					}
 					const bool driveBoost = fwdBoost || (vert && accel > 0.4);
@@ -8095,7 +8050,7 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
                         g_driveOut[idx].PublishAdmitted(commandVehicle,
                             {pairlease::kHeldDrive.steer,pairlease::kHeldDrive.accel,pairlease::kHeldDrive.brake,pairlease::kHeldDrive.boost,pairlease::kHeldDrive.vertical},wheelAdmission);
                     else g_driveOut[idx].PublishAdmitted(commandVehicle,
-                        {float(steer*g.steerSign),float(accel),float(brake),driveBoost,vert},wheelAdmission);
+                        {float(steer*g.steerSign),float(accel),float(brake),driveBoost,vert,!manual},wheelAdmission);
 					if (tNow - g.drvLog >= 2000) {
 						g.drvLog = tNow;
 						logger::Write("%s: drive: speed %.1f (want %.0f), steer %+.2f accel %.2f brake %.2f boost %d up %d; ahead %d need %.1f m, left %d right %d; %.1f m above ground",
@@ -8149,7 +8104,7 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
                         want=routeguidance::Rules(idx).mode!=travelrules::Legacy?laneWant:g.adOut.mode==drive::Mode::Hover?std::max(want,laneWant):laneWant;
                         g.cruiseExtra=0;
                     }
-					const double goalZ = laneHeight ? g_laneDriver[idx].height : goal.z;
+					const double goalZ = laneHeight || drivehost::Latest(idx).hover ? g_laneDriver[idx].height : goal.z;  // the height of the line it flies
 					const bool haveGoalZ = !std::isnan(goalZ);
 					if (haveGoalZ) want = std::max(want, std::min(goalZ - refGround, kGoalMaxAbove));
 					const double sink = haveGoalZ ? kGoalSink : kCruiseSink;
@@ -8195,7 +8150,7 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
 			bool vzOn = false, rollAimOn = false;
 			if (g.autopilot) {
 				const ULONGLONG nowMs = GetTickCount64();
-				if (nowMs < g.reverseUntil) {  // the energy plan backs up
+				if (nowMs < g.reverseUntil) {  // the driving backs up
 					thrustAcc = -kReverseThrottle * kThrust * kGearThrust[2];
 					thrust = true;
 					braking = false;
@@ -8265,8 +8220,8 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
                     Stop(idx,"arrived; supported touchdown");return;
                 }
             }
-            // The final envelope for a script's direct commands (the energy plan does not vet those): a wall, a person or a vehicle in the
-            // direction the script drives stops the thrust. A car the energy plan drives follows the plan (its World holds them).
+            // The final envelope for a script's direct commands (the driving does not vet those): a wall, a person or a vehicle in the
+            // direction the script drives stops the thrust. A car the driving drives follows the plan (its World holds them).
             if(g.autopilot&&scripted&&((respondStatic&&g.wallAhead)||(respondPeople&&g.personAhead)||scriptTraffic)) {
                 thrustAcc=std::min(thrustAcc,0.0);thrust=thrustAcc!=0;braking=true;
             }
@@ -8285,7 +8240,7 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
 			const bool bankTest = idx == 0 && BankTestFrame(vehicle, g.startedAt, keysOn, g.autopilot, above, freeRoll, firstPerson, bankTarget);
 			if (bankTest) { rollAimOn = true; rollAim = bankTarget; }
 			AskCorridors(idx, pos, (g.autopilot && apSteer) ? apBearing : (sp > 2.0 ? std::atan2(v[0], v[1]) : bodyHeading), std::max(sp, g.autopilot ? 10.0 : 0.0));
-            double fieldClearance=-1;  // (the field's final gate is gone: field boxes are in the energy plan's scene, D12)
+            double fieldClearance=-1;  // (the field's final gate is gone: field boxes are in the driving's scene, D12)
 			bool attitudeActive=false;
 			double cameraPitch=0,cameraRoll=0;
 			// FC-1 traces (taken under the lock, written after it)
@@ -8382,8 +8337,8 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
 				const double zError = pos.z - targetZ;
 				const bool ready = groundOk && matched && (aheadLoaded || sp>3.0 || dist<=goal.stop+2.0);
 				const bool arrived = !goal.cruise && AtDestination(vehicle, goal.x, goal.y, goal.z, goal.stop);
-				const bool rerouting = GetTickCount64() < g.reverseUntil;  // the energy plan backs up
-				const bool blocked = sp < 1.0 && g.adOut.why && std::strcmp(g.adOut.why, "energy plan not ready") == 0;
+				const bool rerouting = GetTickCount64() < g.reverseUntil;  // the driving backs up
+				const bool blocked = sp < 1.0 && drivehost::Latest(idx).cmd.wait == driver::Wait::Solid;
 				g.trip = {true, triplogic::Status(ready, arrived, dist <= goal.stop+2.0, zError, rerouting, blocked),
 					goal.x, goal.y, dist, std::hypot(sp,v[2]), zError, GetTickCount64()};
 			} else g.trip = {};
@@ -8575,7 +8530,7 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
 	{
 		const auto player = Ptr(addr::kPlayerCharacterPtr);
 		if (!player || !g_original) {
-			FirstPersonLookLimits(false);
+			FirstPersonLookLimits(false); FirstPersonTurnLimits(0);
 			g_altInput = {}; g_altDrop = false;
 			hoverui::SetState(false, false, g.gear, false);
 			g_driverVehicle.store(0, std::memory_order_relaxed);g_manualDriverId.store(0);
@@ -8585,7 +8540,7 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
 		// off until a load brings the player back (the dead check is the actor's vtable +0x868, as for NPCs).
 		static bool deadSaid = false;
 		if (PlayerDead(player)) {
-			FirstPersonLookLimits(false);
+			FirstPersonLookLimits(false); FirstPersonTurnLimits(0);
 			g_altInput = {}; g_altDrop = false;
 			if (!deadSaid) {
 				deadSaid = true;
@@ -8612,6 +8567,7 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
 		g.keyDown = h;
 		const auto driven = DrivenBy(player);
 		FirstPersonLookLimits(driven != 0);
+		FirstPersonTurnLimits(passenger::RidingVehicle() != 0 ? 180.0f : driven != 0 ? 8.0f : 0.0f);
 		g_boostRequest.store(driven && focused && !g.playerAuto && (bindings::Held(bindings::Action::Boost, VK_LSHIFT) || (g.active && g.wHold)));
 		if(!driven)g_meterBoost.store(false);
 		hoverui::SetState(driven != 0, g.active && (!g.autopilot || g.playerAuto), g.gear, g.wHold);
@@ -8620,7 +8576,8 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
 		// Saved hover (flightsave.h): what a save made now records; only your own manual hover at the wheel.
 		{
 			const bool manual = driven && g.active && !g.autopilot && !passenger::RidingVehicle() && g_hoverVehicle.load() == driven;
-			flightsave::Publish(manual ? At<std::uint32_t>(driven, off::kFormId) : 0, manual ? At<game::Vec3>(driven, off::kRefPosition).z : 0.f, g.gear);
+			const auto savedAt = driven ? At<game::Vec3>(driven, off::kRefPosition) : game::Vec3{};
+			flightsave::Publish(manual ? At<std::uint32_t>(driven, off::kFormId) : 0, savedAt.x, savedAt.y, manual ? savedAt.z : 0.f, g.gear);
 		}
 		if (driven && priorDriven != driven) {
 			const auto id = At<std::uint32_t>(driven, off::kFormId);
@@ -8671,7 +8628,6 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
 						gentle = npcvehicles::BeginPlayerExit();
 						logger::Write("Rover: your vehicle %08X is wrecked -> %s", At<std::uint32_t>(driven, off::kFormId),
 							gentle ? "getting you out with the game's own exit" : "the game's exit refused; forcing you out");
-						if (gentle) notify::Show("Your vehicle is wrecked: getting out");
 					}
 					if (t - ejectAt >= 500 && (!gentle || t - gentleAt >= 2500)) {
 						ejectAt = t;
@@ -8682,7 +8638,6 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
 						}
 						const bool out = npcvehicles::ExitPlayer(true);
 						if (ejectTries++ < 5) logger::Write("Rover: your vehicle %08X is wrecked -> ejecting you: %s", At<std::uint32_t>(driven, off::kFormId), out ? "out" : "not yet (retrying)");
-						if (out) notify::Show("Your vehicle is wrecked: you were thrown out");
 					}
 				}
 				else { ejectTries = 0; gentleAt = 0; gentle = false; }
@@ -8770,10 +8725,13 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
 		{
 			static ULONGLONG lastLook = 0;
 			const ULONGLONG nowMs = GetTickCount64();
-			if (!g.autopilot && (!lastLook || nowMs - lastLook >= 5000)) {
+			static unsigned lastPicked = 0;
+			const unsigned picked = trafficpool::GarageSelected();  // a garage car the player chose stands in for the linked one
+			if (!g.autopilot && (!lastLook || picked != lastPicked || nowMs - lastLook >= 5000)) {
 				lastLook = nowMs;
+				lastPicked = picked;
 				static bool quiet = false;
-				const auto id = FindOwnedRover(player, quiet);
+				const auto id = picked ? picked : FindOwnedRover(player, quiet);
 				quiet = true;
 				if (id != g_roverId) {
 					logger::Write("Rover call: own vehicle %08X", id);
@@ -8807,12 +8765,13 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
 			}
 			const bool scanCall = g_scanCall.exchange(false);  // the scanner marker button counts as the call key
 			bool callPressed = (!driven && (nAct.tap || nAct.hold)) || scanCall;
+			if (g_summonAsked) { g_summonAsked = false; callPressed = callPressed || !driven; }
 			const bool coverHand = uAct.hold;  // hand your vehicle to a follower
 			bool followPressed = uAct.tap || uAct.hold;
 			if (nAct.hold) {
 				npcvehicles::Recall(15000);  // escorts drop their fights and come back into formation
 				logger::Write("Rover recall: N held; escorts recalled%s", driven ? " (you are driving)" : " with your vehicle");
-				notify::Show("Escorts summoned");
+				notify::Show("Escorts called back");
 			}
 			if (callPressed && !scanCall) {
 				
@@ -8851,9 +8810,12 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
 					followPressed = false; // the follower covers, not the empty vehicle
 				}
 			}
+			if (callPressed) std::erase_if(g_fetch, [&](const Fetch& f) {  // your call comes first: they take another car
+				if (f.car != g_roverId) return false;
+				npcvehicles::BoardFollower(f.npc, 0); return true; });
 			if (followPressed && coverHand) {
 				logger::Write("Rover crew: no follower free; your vehicle covers you by itself");
-				notify::Show(npcvehicles::IsInCombat(player) ? "No follower free | your vehicle covers you" : "No follower free | your vehicle follows you");
+				notify::Show(npcvehicles::IsInCombat(player) ? "No follower free. Your vehicle covers you" : "No follower free. Your vehicle follows you");
 			}
 			if (followPressed && !driven) {
 				if (g_follow && !g_guard && !coverHand) {
@@ -8887,9 +8849,27 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
 					g_follow = false;  // a recall replaces covering: a flying rover keeps flying, now to the player
 					logger::Write("Rover cover: off (recalled)");
 				}
-				const auto rover = Rover();
-				if (!rover) {
+				auto rover = Rover();
+				if (!rover && g_roverId && g_roverId == trafficpool::GarageSelected()) {
+					// The garage car is gone from the world: remake it behind the player (out of view), then summon it as usual.
+					const auto pp = At<game::Vec3>(player, off::kRefPosition);
+					const double yaw = At<game::Vec3>(player, off::kRefRotation).z;
+					if (const unsigned made = trafficpool::RemakeGarageCar(g_roverId, pp.x - std::sin(yaw) * 12.0, pp.y - std::cos(yaw) * 12.0, pp.z + 1.0, yaw)) {
+						g_roverId = made;
+						rover = Rover();
+						if (rover) AskMove(player, false);
+					}
+				}
+				if (g_move.pending) {
+					// remade just now: FinishMove places it on safe ground
+				}
+				else if (!rover) {
 					logger::Write("Rover call: you own no vehicle (no vehicle link from the player or the home ship)");
+					notify::Show(trafficpool::GarageSelected() ? "That vehicle cannot be found" : "You have no vehicle");
+				}
+				else if (vehiclehits::Wrecked(g_roverId) || IsDisabled(g_roverId)) {
+					logger::Write("Rover call: %08X is wrecked or disabled; not summoned", g_roverId);
+					notify::Show("Your vehicle is wrecked");
 				}
 				else {
 					const auto rp = At<game::Vec3>(rover, off::kRefPosition), pp = At<game::Vec3>(player, off::kRefPosition);
@@ -8921,6 +8901,7 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
 				}
 			}
 			FinishMove(player);
+			FetchTick();
 			// Crew: the vehicle is near and parked -> the follower boards it with the order.
 			if (g_crewPending != npcvehicles::CrewOrder::None) {
 				const auto rover = Rover();
@@ -8994,9 +8975,11 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
 				}
 				const bool playerStill = nowMs - g_followStill >= kFollowStillMs;
 				static ULONGLONG lastMove = 0;
+				// A car just placed in the air is still loading: moving it again ran the whole summon twice (2026-12-26 10:45).
+				const bool justPlaced = nowMs - g_airPlacedAt.load(std::memory_order_relaxed) < 10000;
 				if (!has3D || !sameWorld || !std::isfinite(distP) || distP > kCallFar) {
-					if (g.autopilot) Stop("follow: too far");
-					if (!g_move.pending && nowMs - lastMove > 10000) {
+					if (g.autopilot && !justPlaced) Stop("follow: too far");
+					if (!g_move.pending && !justPlaced && nowMs - lastMove > 10000) {
 						lastMove = nowMs;
 						logger::Write("Rover follow: %.0f m behind or not loaded; moving it next to the player", distP);
 						AskMove(player);
@@ -9371,7 +9354,7 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
 						g.taxiWaitX = pos.x;
 						g.taxiWaitY = pos.y;
 						if (g.taxiMarker) logger::Write("Rover taxi: marker gone; holding at (%.0f, %.0f)", pos.x, pos.y);
-						notify::Show("Auto taxi: open Map and place a custom marker to fly there");
+						notify::Show("Place a marker on the map to fly there");
 					}
 					g.taxiMarker = 0;
 					g.taxiArrived = false;
@@ -9471,7 +9454,7 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
 			Goal goal;
 		} g_jobs[kPilots];
 		// Rail first (2026-12-24): the near physics pilot belongs to the car, not to a person. Slot -> car (0: not ours). Main thread.
-		std::uint32_t g_vehiclePilot[kPilots]{};
+		carpilot::Slots<kPilots> g_carSlots;  // ONECAR part 1: one slot per traffic car, shared with its driver's job
 		bool g_vehiclePilotFlying = false;  // set around our own PilotFly call, so any other caller is an NPC job
 		struct CarShow { std::uintptr_t root = 0; bool shown = true; ULONGLONG since = 0; };
 		std::unordered_map<unsigned, CarShow> g_carShow;  // main thread
@@ -9523,7 +9506,7 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
                     auto& car = kv.second;
                     if(!car.railOwner)continue;
                     if(car.nearVeto||(car.mode==fleetrail::Mode::Reference?!view.Outside(car.position.x,car.position.y,car.position.x,car.position.y,now)
-                        :view.Distance(car.position.x,car.position.y,now)<=fleetrail::kShareNear-fleetrail::kShareSlack)){
+                        :handoffledger::TooNearForFar(view.Distance(car.position.x,car.position.y,now)))){
                         pairpass::Revoke(kv.first);car.nearVeto=false;car.railOwner=false;car.seeded=false;car.vphys.ResetHandoff();car.ForgetStep();
                         car.mode=fleetrail::Mode::Auto;car.railCooldownUntil=now+500;
                         NoteFleetHandoff(kv.first,car.railSpeed,now);
@@ -9546,6 +9529,133 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
             }
         }
 
+        // Health recovery of traffic cars on the far rail (2026-12-26 runs: a car's recorded position stayed behind and jumped 240 m
+        // later; unloaded cars stood still; drivers stayed where the car had been; a car stood tipped for 40 s). This reports each
+        // car's state; health decides; the recovery uses the existing ways of moving it. Only out of your view. Main thread.
+        void FleetHealthTick()
+        {
+            static ULONGLONG last=0;
+            struct Seen { double x=0,y=0,z=0; ULONGLONG movedAt=0; };
+            static std::unordered_map<unsigned,Seen> seen;
+            struct Seat { unsigned driver=0; ULONGLONG at=0; };
+            static std::unordered_map<unsigned,Seat> seatOf,reseat;
+            const ULONGLONG now=GetTickCount64();
+            if(now-last<1000||!g_fleetRailCount.load(std::memory_order_acquire)||!trafficprofile::FleetRailWritesAllowed())return;
+            const bool paused=now-last>3000;  // after a pause or load nothing counts as stood still
+            last=now;
+            const auto view=vehiclekeep::RailView();
+            struct Item { unsigned id,driver; bool owner; double station,end,speed; FvoFleetRailPoint pos; };
+            std::vector<Item> items;
+            {
+                std::lock_guard lk(g_fleetRailLock);
+                for(auto& [id,car]:g_fleetRails)
+                    items.push_back({id,car.driver,car.railOwner&&car.seeded,car.station,car.cmd.points.End(),car.cmd.speed,car.position});
+            }
+            using healthlogic::Ail;
+            const auto Sits=[](std::uintptr_t a,std::uintptr_t v){return npcvehicles::VehicleOf(a)==v&&npcvehicles::SitState(a)==3;};
+            for(const auto& it:items){
+                const auto ref=RefById(it.id);
+                if(!ref)continue;
+                const auto at=At<game::Vec3>(ref,off::kRefPosition);
+                const auto rot=At<game::Vec3>(ref,off::kRefRotation);
+                auto& s=seen[it.id];
+                if(paused||!s.movedAt||std::hypot(std::hypot(at.x-s.x,at.y-s.y),at.z-s.z)>2.0){s={at.x,at.y,at.z,now};}
+                if(!pairlease::MayMove(it.id).allow||vehiclehits::Wrecked(it.id)||PlayerDriving(it.id)||trafficpool::PlayersCar(it.id)||trafficpool::ParkedOnPurpose(it.id)||npcvehicles::CarYields(it.id))continue;
+                const bool hidden=view.Distance(at.x,at.y,now)>handoffledger::kFarM;
+                const bool model=FarHas3D(ref);
+                // The recorded position left behind where the rail has the car.
+                const bool left=it.owner&&std::hypot(at.x-it.pos.x,at.y-it.pos.y)>30.0&&hidden&&view.Distance(it.pos.x,it.pos.y,now)>handoffledger::kFarM;
+                if(vehiclehits::RecoveryDue(it.id,int(Ail::PositionLeft),left,now))
+                    FleetRailWriteRefPose(ref,float(it.pos.x),float(it.pos.y),float(it.pos.z));
+                // Unloaded and standing although it has a path and a speed (2026-12-26 run: two stood 15 s). Moved on by the same step
+                // that moves any unloaded car; a plain move dropped two cars under the map.
+                const bool stopped=!model&&hidden&&it.speed>0.5&&it.end>1.0&&it.station<it.end-1.0&&now-s.movedAt>=1000;
+                if(vehiclehits::RecoveryDue(it.id,int(Ail::StoppedUnloaded),stopped,now)){
+                    std::lock_guard lk(g_fleetRailLock);
+                    const auto c=g_fleetRails.find(it.id);
+                    if(c!=g_fleetRails.end()){
+                        auto& car=c->second;
+                        const double next=car.cmd.points.Advance(car.cmd.points.Project(at.x,at.y,at.z),std::min(it.speed*5.0,40.0));
+                        const auto to=car.cmd.points.At(next);
+                        const int mode=int(car.mode);const unsigned pending=car.stepSerial;const double share=car.share;
+                        std::uint32_t serial=0;
+                        if(std::isfinite(to.x+to.y+to.z)&&view.Distance(to.x,to.y,now)>handoffledger::kFarM)
+                            serial=loadedarea::StepReference(it.id,it.driver,float(to.x),float(to.y),float(to.z));
+                        if(serial){car.station=next;car.position=to;car.ForgetStep();}
+                        logger::Write("OBS system=health.car event=stepped_on vehicle=%08X queued=%d mode=%d share=%.2f pending=%u instance=%d station=%.0f end=%.0f",
+                            it.id,int(serial!=0),mode,share,pending,int(car.instance!=0),next,car.cmd.points.End());
+                    }
+                }
+                // Its driver not in the seat (2026-12-26 run: standing beside the car, then dropped from it): put back in.
+                const unsigned driver=npcvehicles::VehicleDriverId(it.id)?npcvehicles::VehicleDriverId(it.id):it.driver;
+                const auto actor=driver&&driver!=0x14?RefById(driver):0;
+                if(actor&&(!seatOf.count(it.id)||seatOf[it.id].driver!=driver))seatOf[it.id]={driver,0};
+                // A driver with no model and at its car is the normal far state, not a fault (2026-12-26 04:24 run: 30 seat tries, none could work).
+                const bool drawn=actor&&FarHas3D(actor);
+                bool away=false;
+                if(actor&&!drawn){const auto d=At<game::Vec3>(actor,off::kRefPosition);away=std::hypot(std::hypot(d.x-at.x,d.y-at.y),d.z-at.z)>10.0;}
+                const bool apart=actor&&hidden&&!npcvehicles::IsDead(actor)&&(drawn?!Sits(actor,ref):away);
+                if(vehiclehits::RecoveryDue(it.id,int(Ail::DriverApart),apart,now)){
+                    bool moved=false;
+                    if(drawn&&model)npcvehicles::SeatDriver(actor,ref);
+                    else if(model)moved=loadedarea::FollowSeatedDriver(it.id,driver);  // into the car's cell, so its model can load
+                    else moved=loadedarea::StepReference(it.id,driver,at.x,at.y,at.z)!=0;
+                    logger::Write("OBS system=health.car event=driver_brought vehicle=%08X driver=%08X car_model=%d driver_model=%d moved=%d seated=%d",it.id,driver,int(model),int(drawn),int(moved),int(Sits(actor,ref)));
+                }
+                // A move shifts the car alone: whoever sat in it before is put back once it has landed.
+                if(const auto r=reseat.find(it.id);r!=reseat.end()&&now>=r->second.at){
+                    const auto a=RefById(r->second.driver);
+                    if(a&&model&&!npcvehicles::IsDead(a)&&!Sits(a,ref)){npcvehicles::SeatDriver(a,ref);
+                        logger::Write("OBS system=health.car event=reseated vehicle=%08X driver=%08X seated=%d",it.id,r->second.driver,int(Sits(a,ref)));}
+                    reseat.erase(r);
+                }
+                // Tipped over and going nowhere: set upright where it is, heading along its line.
+                const bool tipped=hidden&&(std::fabs(rot.x)>0.7f||std::fabs(rot.y)>0.7f)&&now-s.movedAt>=1000;
+                if(vehiclehits::RecoveryDue(it.id,int(Ail::Tipped),tipped,now)){
+                    if(actor&&Sits(actor,ref))reseat[it.id]={driver,now+2000};
+                    const bool sent=trafficpool::MoveVehicle(it.id,at.x,at.y,at.z+0.6,rot.z);
+                    logger::Write("OBS system=health.car event=set_upright vehicle=%08X confirmed=%d",it.id,int(sent));
+                }
+            }
+        }
+
+        #ifndef FVO_RELEASE
+        // Trace only (2026-12-26 run: cars stood at one recorded spot while their rail ran to its path end, then jumped 240 m):
+        // when a rail-owned car's recorded position is over 20 m from where the rail has it, say which check keeps it there.
+        void FleetRailSyncTrace()
+        {
+            static ULONGLONG last=0;
+            static std::unordered_map<unsigned,const char*> said;
+            const ULONGLONG now=GetTickCount64();
+            if(now-last<1000||!g_fleetRailCount.load(std::memory_order_acquire))return;
+            last=now;
+            const auto view=vehiclekeep::RailView();
+            struct Item { unsigned id,driver; int mode; bool seeded; double share,station,end; FvoFleetRailPoint pos; };
+            std::vector<Item> items;
+            {
+                std::lock_guard lk(g_fleetRailLock);
+                for(auto& [id,car]:g_fleetRails)
+                    if(car.railOwner)items.push_back({id,car.driver,int(car.mode),car.seeded,car.share,car.station,car.cmd.points.End(),car.position});
+            }
+            for(const auto& it:items){
+                const auto ref=RefById(it.id);
+                if(!ref)continue;
+                const auto at=At<game::Vec3>(ref,off::kRefPosition);
+                const double lag=std::hypot(at.x-it.pos.x,at.y-it.pos.y);
+                const char* why=lag<=20.0?"in_step":!trafficprofile::FleetRailWritesAllowed()?"writes_off":
+                    it.mode!=int(fleetrail::Mode::Rail)?"mode":!it.seeded?"not_seeded":it.share>0.0?"shared_with_physics":
+                    !view.Outside(at.x,at.y,it.pos.x,it.pos.y,GetTickCount64())?"near_you_or_camera":
+                    !pairlease::MayMove(it.id).allow?"held":!vehiclekeep::Matches(it.id,it.driver)?"driver_mismatch":"written_but_not_kept";
+                auto& prev=said[it.id];
+                if(prev==why)continue;
+                if(prev||lag>20.0)
+                    logger::Write("OBS system=traffic.fleet_rail event=position vehicle=%08X why=%s lag=%.0f driver=%08X mode=%d share=%.2f station=%.0f end=%.0f ref=%.0f,%.0f,%.1f rail=%.0f,%.0f,%.1f you=%.0f,%.0f camera=%.0f,%.0f",
+                        it.id,why,lag,it.driver,it.mode,it.share,it.station,it.end,at.x,at.y,at.z,it.pos.x,it.pos.y,it.pos.z,view.px,view.py,view.cx,view.cy);
+                prev=why;
+            }
+        }
+        #endif
+
         #ifndef FVO_RELEASE
         bool MeasuredSeat(unsigned driver,std::uintptr_t ref){
             __try{
@@ -9559,8 +9669,8 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
         // Lets a vehicle-owned slot go. settle: a car in the air first descends under this pilot; the slot stays ours until it has.
         void ReleaseVehiclePilot(int slot, const char* why, bool settle)
         {
-		cartrack::Trace(g_vehiclePilot[slot], __func__);
-            const auto id = g_vehiclePilot[slot];
+		cartrack::Trace(g_carSlots.Car(slot), __func__);
+            const auto id = g_carSlots.Car(slot);
             if (!id) return;
             if (g_gs[slot].active && g_jobs[slot].vehicleId == id) {
                 if (!settle) g_gs[slot].settleForce = true;
@@ -9568,33 +9678,39 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
                 Stop(slot, why);
                 if (g_gs[slot].active) return;
             }
-            g_vehiclePilot[slot] = 0;
+            g_carSlots.Leave(slot);
             logger::Write("OBS system=traffic.car_pilot vehicle=%08X pilot=%d event=released reason=%s", id, slot, why);
         }
         void ReleaseGoneVehiclePilots()
         {
             for (int s = 1; s < kPilots; ++s) {
-                const auto id = g_vehiclePilot[s];
+                const auto id = g_carSlots.Car(s);
                 if (!id) continue;
                 bool listed = false;
                 { std::lock_guard lk(g_fleetRailLock); listed = g_fleetRails.count(id) != 0; }
-                if (!listed) ReleaseVehiclePilot(s, "car left the rail", true);
+                if (listed) continue;
+                if (g_carSlots.HasJob(s) && npcvehicles::PilotSlotUsed(s)) g_carSlots.Leave(s);  // its driver drives on, out of traffic
+                else ReleaseVehiclePilot(s, "car left the rail", true);
             }
         }
         // Flies a fleet car along its own path when no job pilot does. Slots are taken from the top; NPC jobs take them from the bottom.
         void FleetPilotTick(unsigned id, std::uintptr_t ref, bool may, const char* refusal, const FvoFleetRailPoint* ahead, double speed)
         {
 		cartrack::Trace(id, __func__);
-            int own = 0;
-            for (int s = 1; s < kPilots; ++s) if (g_vehiclePilot[s] == id) { own = s; break; }
-            if (own && !g_gs[own].active) { g_vehiclePilot[own] = 0; own = 0; }  // the flight ended (model unloaded, flipped): take it again
+            int own = g_carSlots.Of(id);
+            // Its driver's job gives the goal, in this same slot. The job over, or its flight ended, the car follows its route again.
+            if (own && g_carSlots.HasJob(own)) {
+                if (g_gs[own].active && npcvehicles::PilotSlotUsed(own)) return;
+                g_carSlots.ByJob(own, false);
+                logger::Write("OBS system=traffic.car_pilot vehicle=%08X pilot=%d event=route_again flying=%d reason=its_drivers_job_ended", id, own, int(g_gs[own].active));
+            }
             for (int s = 1; s < kPilots; ++s)
                 if (s != own && g_gs[s].active && g_jobs[s].vehicleId == id) { if (own) ReleaseVehiclePilot(own, "a job pilot flies it", false); return; }
             if (!may) { if (own) ReleaseVehiclePilot(own, refusal, false); return; }
-            if (!ref || !ahead) return;
+            if (!ref) return;
             const auto loaded = At<std::uintptr_t>(ref, off::kRefLoadedData);
             if (!loaded || !At<std::uintptr_t>(loaded, 0x08)) return;
-            {   // A ground-route car in the air or under the map (saved that way) is set on the road below its own spot. MoveVehicle
+            if (ahead) {   // A ground-route car in the air or under the map (saved that way) is set on the road below its own spot. MoveVehicle
                 // refuses while the car is in view.
                 const auto at = At<game::Vec3>(ref, off::kRefPosition);
                 const auto line = navmap::At(ahead->x, ahead->y, ahead->z + 2.0);
@@ -9604,39 +9720,32 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
                 static std::unordered_map<unsigned, ULONGLONG> setAt;
                 if (groundRoute && (off > 4.0 || off < -8.0) && GetTickCount64() - setAt[id] > 5000) {
                     setAt[id] = GetTickCount64();
-                    const bool sent = trafficpool::MoveVehicle(id, at.x, at.y, double(below.ground) + 0.5, At<game::Vec3>(ref, off::kRefRotation).z);
-                    logger::Write("OBS system=traffic.car_pilot vehicle=%08X event=set_down sent=%d from=%.1f,%.1f,%.1f road_z=%.1f", id, int(sent), at.x, at.y, at.z, double(below.ground));
+                    // 2026-12-25: what lies under a car that left its lane can be a lower level (cars 5/6: -145 m). The line is road.
+                    const bool sent = trafficpool::MoveVehicle(id, ahead->x, ahead->y, double(line.ground) + 0.5, At<game::Vec3>(ref, off::kRefRotation).z);
+                    logger::Write("OBS system=traffic.car_pilot vehicle=%08X event=set_down sent=%d from=%.1f,%.1f,%.1f road_z=%.1f", id, int(sent), at.x, at.y, at.z, double(line.ground));
                 }
             }
-            const bool fresh = !own;
-            for (int s = kPilots - 1; fresh && !own && s >= 1; --s)
-                if (!g_vehiclePilot[s] && !g_gs[s].active && !npcvehicles::PilotSlotUsed(s)) own = s;
+            const bool fresh = !own || !g_gs[own].active;
+            for (int s = kPilots - 1; !own && s >= 1; --s)
+                if (!g_carSlots.Car(s) && !g_gs[s].active && !npcvehicles::PilotSlotUsed(s)) own = s;
             if (!own) { logger::Observe("traffic.car_pilot", id, 1, "event=wait reason=no_free_pilot_slot"); return; }
-            // Ground route or flying route: check worldroad (Ray -> Shape -> Saved) first, then navmap.
-            // Default to Drive (never Auto) unless ahead->z is clearly an air route (> 4 m above ground),
-            // so a ground car never hops into hover mode over a bump or unmeasured navmap cell.
-            worldroad::Road wr{};
-            const bool haveRoad = worldroad::At(ahead->x, ahead->y, ahead->z, 12.0, wr);
-            const auto floor = haveRoad ? navmap::Sample{} : navmap::At(ahead->x, ahead->y, ahead->z + 2.0);
-            const bool known = haveRoad || (floor.haveGround && std::isfinite(floor.ground));
-            const double groundZ = haveRoad ? wr.z : double(floor.ground);
-            const bool air = known && ahead->z - groundZ > 4.0;
+            // Its road and its goal come from its own trip, asked the way its driver's job asks (carroad.h).
+            const auto here = At<game::Vec3>(ref, off::kRefPosition); const auto now = GetTickCount64();
+            static carroad::Trip trips[kPilots]; static vcontract::NavParams navs[kPilots];
+            FvoTripClaim trip{}; const bool have = g_tripOf && g_tripOf(id, &trip) != 0;
+            const auto road = trips[own].Update(id, have ? &trip : nullptr, now, FleetRailActive(id), here.x, here.y, here.z, [&](void* user, const FvoTripGoal& g) {
+                auto& nav = navs[own]; nav = {}; nav.travel = travelmode::Default::Drive; RouteNav(own, user, g, nav); nav.trafficLane = true; if (g.speed > 0) nav.speedLimit = g.speed; });
             vcontract::Goal goal;
-            goal.x = ahead->x; goal.y = ahead->y;
-            goal.z = air ? ahead->z : std::numeric_limits<double>::quiet_NaN();
-            goal.stop = 3.0;
-            goal.nav.passThrough = speed > 0.5;
-            goal.hold = !goal.nav.passThrough;
-            goal.nav.speedLimit = float(std::max(0.1, speed));  // 0 would mean the controller's own speed
-            goal.nav.priority = 10;
-            goal.nav.travel = air ? travelmode::Default::Hover : travelmode::Default::Drive;
-            goal.nav.trafficLane = true;
-            g_vehiclePilot[own] = id;
+            if (road.go) { goal.x = road.goal.x; goal.y = road.goal.y; goal.z = road.goal.z; goal.stop = road.goal.stop > 0 ? road.goal.stop : 6.0; goal.nav = navs[own]; goal.nav.passThrough = road.goal.passThrough != 0; }
+            else {  // no trip, or it ended: it stands on the ground where it is until it gets one
+                logger::Observe("traffic.car_pilot", id, 3, "event=stands reason=%s pilot=%d", road.why, own);
+                goal.x = here.x; goal.y = here.y; goal.z = std::numeric_limits<double>::quiet_NaN(); goal.stop = 3.0; goal.hold = true; goal.nav.travel = travelmode::Default::Drive; goal.nav.trafficLane = true; }
+            g_carSlots.Take(own, id);
             g_vehiclePilotFlying = true;
             const bool flying = PilotFly(own, ref, goal);
             g_vehiclePilotFlying = false;
-            if (!flying) { g_vehiclePilot[own] = 0; logger::Observe("traffic.car_pilot", id, 2, "event=wait reason=pilot_refused pilot=%d", own); }
-            else if (fresh) logger::Write("OBS system=traffic.car_pilot vehicle=%08X pilot=%d event=claimed speed=%.1f floor_known=%d air=%d", id, own, speed, int(known), int(air));
+            if (!flying) { logger::Observe("traffic.car_pilot", id, 2, "event=wait reason=pilot_refused pilot=%d", own); }
+            else if (fresh) logger::Write("OBS system=traffic.car_pilot vehicle=%08X pilot=%d event=claimed speed=%.1f road=%d reason=%s", id, own, speed, int(routeguidance::Get(own, now) != nullptr), road.why);
         }
         // A fleet car whose model has just been built is drawn once it is on solid ground or its line (3 s at most). One already
         // drawn is never hidden. Main thread, every frame.
@@ -9675,12 +9784,12 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
                 const bool hasGround = floor.haveGround && std::isfinite(floor.ground);
                 const double offGroundZ = hasGround ? std::fabs(p.z - double(floor.ground)) : 999.0;
                 const bool ready = !continuousrail::ShouldHideNewModel(PlayerDriving(id), onRail, offLineXY, offLineZ, hasGround, offGroundZ, now - show.since);
-                loadedarea::ShowModel(id, ready);
+                handoffstage::CarModel(id, ready);
                 if (ready) { show.shown = true; logger::Observe("traffic.visibility", id, 0x40, "event=car_shown after_ms=%llu", static_cast<unsigned long long>(now - show.since)); }
             }
             for (auto it = g_carShow.begin(); it != g_carShow.end();) {
                 if (std::find(ids.begin(), ids.begin() + count, it->first) != ids.begin() + count) { ++it; continue; }
-                if (!it->second.shown) loadedarea::ShowModel(it->first, true);
+                if (!it->second.shown) handoffstage::CarModel(it->first, true);
                 it = g_carShow.erase(it);
             }
         }
@@ -9722,16 +9831,12 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
                 g_railPlValid.store(false, std::memory_order_release);
             }
             const double managerRadius = PhysicsRadius();
-            constexpr double kManagerBandM = 20.0;  // inside radius - band: physical; beyond the radius: virtual; between: as it was
             std::array<unsigned, fvolimits::kVehicles> vehicles{};
             std::size_t count = 0;
             {
                 std::lock_guard lk(g_fleetRailLock);
                 for (const auto& entry : g_fleetRails) vehicles[count++] = entry.first;
             }
-#ifndef FVO_RELEASE
-            roadtrial::Select(unsigned(count));
-#endif
             int railBoostOut = 0;
             for (std::size_t i = 0; i < count; ++i) {
                 const auto id = vehicles[i];
@@ -9755,11 +9860,18 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
                 if (!std::isfinite(position.x) || !std::isfinite(position.y) || !std::isfinite(position.z)) continue;
                 const auto seatDriver = ref ? npcvehicles::VehicleDriverId(id) : 0;
                 // The player taking a car releases it: at its wheel, or in its driver's seat (except a car traffic holds on Cruise).
-                const bool playerTook = PlayerDriving(id) || (seatDriver == 0x14 && !trafficpool::AdoptionPilotAllowed(id, seatDriver));
+                const bool playerTook = PlayerDriving(id) || trafficpool::PlayersCar(id) || (seatDriver == 0x14 && !trafficpool::AdoptionPilotAllowed(id, seatDriver));
                 // A real person still comes first: getting out, parked, dead in the seat, or a wreck.
                 const bool yields = npcvehicles::CarYields(id) || (ref && vehiclehits::Wrecked(id));
                 {
-                    const bool may = !playerTook && !yields && pairlease::MayMove(id).allow;
+                    // 2026-12-27 (the user's car was claimed 6 times): the takeover asks the owner ladder, not only its own checks. A car you
+                    // ride in with its own driver keeps driving.
+                    bool higher = false;
+                    {
+                        std::lock_guard<std::mutex> owners(g_ownersLock);
+                        higher = !g_owners.TrafficMayTake(id, double(GetTickCount64()) / 1000.0) && !(passenger::RidingVehicle() == id && seatDriver && seatDriver != 0x14 && !passenger::ExitPending());
+                    }
+                    const bool may = !playerTook && !yields && !higher && pairlease::MayMove(id).allow;
                     FvoFleetRailPoint goalPoint{};
                     bool haveGoal = false;
                     double goalSpeed = 0.0;
@@ -9774,7 +9886,7 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
                             haveGoal = true;
                         }
                     }
-                    FleetPilotTick(id, ref, may, playerTook ? "the player took the car" : yields ? "a person at the car comes first" : "car held",
+                    FleetPilotTick(id, ref, may, playerTook ? "the player took the car" : yields ? "a person at the car comes first" : higher ? "a higher rank holds it" : "car held",
                         haveGoal ? &goalPoint : nullptr, goalSpeed);
                 }
                 int pilot = 0;
@@ -9797,26 +9909,13 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
                     if (binding.lastStepInstance == instance && binding.lastStepAt > driveStep)
                         driveStep = binding.lastStepAt;
                 }
-#ifndef FVO_RELEASE
-                const auto currentDriver = playerTook ? 0u : seatDriver;  // road trial evidence only
-#endif
                 double station = 0.0;
-#ifndef FVO_RELEASE
-                auto observedInstance=instance;auto observedBody=body;bool healthy=false;
-#endif
                 {
                     std::lock_guard lk(g_fleetRailLock);
                     const auto it = g_fleetRails.find(id);
                     if (it == g_fleetRails.end()) continue;
                     const auto& car = it->second;
                     station = car.railOwner && car.seeded ? car.station : car.cmd.points.Project(position.x, position.y, position.z);
-#ifndef FVO_RELEASE
-                    healthy=!*car.fault;
-                    if(car.railOwner&&car.instance){
-                        if(!instance){observedInstance=car.instance;observedBody=car.body;}
-                        else if(instance!=car.instance||body!=car.body)observedInstance=0;
-                    }
-#endif
                     const double look = fleetrail::ExitAhead(std::max(car.cmd.speed, car.railSpeed));
                     ahead = car.cmd.points.At(car.cmd.points.Advance(station, look));
                 }
@@ -9847,24 +9946,6 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
                         }
                     }
                 }
-#ifndef FVO_RELEASE
-                bool physicalTrial=false;
-                if(driver&&ref&&vehiclekeep::Matches(id,driver)){
-                    const auto pos=At<game::Vec3>(ref,off::kRefPosition);
-                    const bool identity=At<unsigned>(ref,off::kFormId)==id;
-                    const bool seated=identity&&currentDriver==driver&&MeasuredSeat(driver,ref);
-                    const auto lease=pairlease::MayMove(id);
-                    const auto scene=passscene::Inspect(ref);
-                    const auto view=vehiclekeep::RailView();
-                    const bool approach=view.Outside(pos.x,pos.y,ahead.x,ahead.y,GetTickCount64())&&
-                        !vehiclekeep::InCameraView(pos.x,pos.y,pos.z);
-                    physicalTrial=roadtrial::Evaluate({id,driver,observedBody,observedInstance,{pos.x,pos.y,pos.z},{ahead.x,ahead.y,ahead.z},
-                        identity&&std::hypot(pos.x-position.x,pos.y-position.y)<4&&std::abs(pos.z-position.z)<2,
-                        seated,identity&&scene.root,pilot&&healthy&&!playerTook&&lease.allow&&vehiclekeep::RoadPair(id,driver),FleetRailOwns(id),
-                        hereKnown&&here.cellAttached,nextKnown&&next.cellAttached,unsigned(i),managerHavePlayer?std::hypot(pos.x-managerPlayer.x,pos.y-managerPlayer.y):-1.,scene,approach,pairlease::PlacementGen(id),
-                        view.observed?std::hypot(view.cx-pos.x,view.cy-pos.y):-1.,vehiclekeep::InCameraView(pos.x,pos.y,pos.z)});
-                }
-#endif
                 std::lock_guard lk(g_fleetRailLock);
                 const auto it = g_fleetRails.find(id);
                 if (it == g_fleetRails.end() || !trafficprofile::FleetRailWritesAllowed()) continue;
@@ -9874,6 +9955,9 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
                 const bool sameBody = instance && body && instance == car.instance && body == car.body;
                 const bool railFresh = sameBody && car.lastStep && now - car.lastStep < 1500;
                 const bool driveFresh = driveStep && now - driveStep < 1500;
+                if(car.mode==fleetrail::Mode::Reference && car.stepSerial)SettleStep(id,car,"handoff");
+                if(!car.railOwner)car.wakeTrail.Reset();
+                else if(car.wakeTrail.syncing && (!sameBody || !railFresh))car.wakeTrail.syncing=false;
                 const bool chassisReady = ref && pilot && instance && body && (railFresh || driveFresh) && !*car.fault;
                 // A car with nobody in it can have a sleeping body that gets no steps: the game's own body wake, so it is driven.
                 if (!chassisReady && !playerTook && !yields && pilot && instance && body && pairlease::MayMove(id).allow) WakeBody(instance);
@@ -9882,43 +9966,31 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
                     if (railLease.why == pairlease::Why::BirthHold) archproof::State().railBlockedBirthHold.fetch_add(1, std::memory_order_relaxed);
                     car.railOwner = false;
                     car.mode = fleetrail::Mode::Awaiting;
+                    handoffledger::Facts held; held.nearOnly = true; handoffstage::TheEngine().Decide(id, held, now);
                 } else {
-                    // Authoritative SimTier from once-per-frame FrameContext (semantic loadedColliderMetres <= 160 m).
+                    // The distance from the once-per-frame context.
                     const auto* ctxEntry = simtier::Context().Find(id);
                     const double farRadius = double(game::ClampLoadedColliderMetres(float(managerRadius)));
                     const double d = ctxEntry ? ctxEntry->distM
                         : (managerHavePlayer && ref ? std::hypot(double(position.x) - managerPlayer.x, double(position.y) - managerPlayer.y) : 0.0);
-                    const simtier::Tier tier = ctxEntry ? ctxEntry->tier
-                        : simtier::Decide(car.railOwner ? simtier::Tier::FarRail : simtier::Tier::NearPhysical, d, ref != 0, farRadius, kManagerBandM);
                     const auto measured=ref?At<game::Vec3>(ref,off::kRefPosition):game::Vec3{};
                     const bool outside=ref&&managerHavePlayer&&g_railView.Outside(measured.x,measured.y,
                         position.x,position.y,now,!car.railOwner);
                     // The physics share by distance from player and camera (140..160 m): native Havok drives near you,
                     // ground-accurate rail drives far away, and both blend smoothly in between.
                     const double viewed = g_railView.Distance(measured.x, measured.y, now);
-                    car.shareMetres = fleetrail::Slacked(car.shareMetres, ref ? viewed : d);
-                    double wanted = fleetrail::PhysicsShare(car.shareMetres);
-                    if (!chassisReady && wanted < 1.0) wanted = 0.0;  // no body out here: the rail. Near you it stays physics' car.
-                    car.loadShare = chassisReady ? fleetrail::LoadShare(trafficpool::LastLoadingAt(), now) : 1.0;
-                    wanted = std::min(wanted, car.loadShare);
                     if (ref) flightsave::Track(id, measured.x, measured.y);
-                    const double since = car.shareAt ? std::min(0.5, double(now - car.shareAt) / 1000.0) : 0.0;
                     const double was = car.railOwner ? car.share : 1.0;
-                    // With no body out of physics reach there is nothing to blend with: the rail has all of it at once.
-                    car.share = car.loadShare <= 0.0 || (!chassisReady && wanted <= 0.0) ? 0.0 : fleetrail::ShareToward(was, wanted, car.shareAt ? since : 1.0);
-                    car.shareAt = now;
+                    // The handoff engine chooses; this only carries it out.
+                    const auto choice = handoffstage::TheEngine().Decide(id, { ref ? viewed : d, managerHavePlayer ? d : 0.0, farRadius, chassisReady, car.railOwner, false, trafficpool::LastLoadingAt() }, now);
+                    car.share = choice.share; car.loadShare = choice.loadShare;
                     if ((was >= 1.0) != (car.share >= 1.0) || (was <= 0.0) != (car.share <= 0.0))
                         logger::Write("OBS system=traffic.fleet_rail event=share vehicle=%08X physics=%.2f was=%.2f distance=%.0f body_ready=%d", id, car.share, was, viewed, int(chassisReady));
-                    bool insidePhysics = car.share >= 1.0;
+                    const bool insidePhysics = car.share >= 1.0;
                     const bool beyondPhysics = !insidePhysics;
                     if (car.railOwner && was <= 0.0 && car.share > 0.0) {  // the pilot joins a car the rail had alone
                         car.nearVeto = false; NoteFleetHandoff(id, car.railSpeed, now); if (car.instance) WakeBody(car.instance);
                     }
-#ifndef FVO_RELEASE
-                    if(physicalTrial&&car.driver==driver&&driver&&ref&&pilot&&currentDriver==driver&&
-                       (!car.railOwner||(car.instance==observedInstance&&car.body==observedBody&&!car.stepSerial)))
-                        insidePhysics=true;
-#endif
                     if (insidePhysics) {
                         if (car.railOwner) {
                             NoteFleetHandoff(id, car.railSpeed, now);
@@ -9935,9 +10007,11 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
                         car.mode = chassisReady ? fleetrail::Mode::Auto : fleetrail::Mode::Awaiting;
                         if (chassisReady && car.instance) { const int was = WakeBody(car.instance); if (was == 0) logger::Observe("traffic.handover", 0, 0xE000ull + id, "event=woken vehicle=%08X reason=rail_to_physics", id); }
                     } else if (beyondPhysics || car.railOwner) {
-                        if (chassisReady && car.cmd.points.End() >= 8.0 && now >= car.railCooldownUntil) {
+                        if(car.mode==fleetrail::Mode::Reference && car.stepSerial && car.railOwner){
+                            // The next refresh settles the outstanding move before transfer.
+                        }else if (chassisReady && (fleetrail::HasLine(car.cmd.points.End()) || car.wakeTrail.syncing) && now >= car.railCooldownUntil) {
                             if (!car.railOwner || !car.seeded) {
-                                if (driver && car.share <= 0.0 && car.loadShare >= 1.0) loadedarea::PreCullDriver(driver);  // never hidden where it can be seen
+                                if (driver && car.share <= 0.0 && car.loadShare >= 1.0) handoffstage::DriverMade(driver);  // never hidden where it can be seen
                                 car.station = station;
                                 car.position = position;
                                 car.seeded = true;
@@ -9997,7 +10071,7 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
                             car.mode = fleetrail::Mode::Reference;
                             // Feedback batch 1 R: progress is committed when the queued move's receipt lands, never on queueing alone.
                             const int settled = SettleStep(id, car, "reference");
-                            if (settled != 1 && now - car.refStepAt >= fleetrail::rules::kReferenceStepMs) {
+                            if (!car.wakeTrail.syncing && settled != 1 && now - car.refStepAt >= fleetrail::rules::kReferenceStepMs) {
                                 const double dt = std::min(1.0, double(now - car.refStepAt) / 1000.0);
                                 const double want = std::min(car.cmd.speed, car.cmd.points.CornerSpeed(car.station));
                                 const double v = fleetrail::Approach(car.railSpeed, want, dt);
@@ -10006,19 +10080,32 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
                                 car.stepEase = fleetrail::Eased(car.ease, dt);
                                 target = {target.x + car.stepEase.x, target.y + car.stepEase.y, target.z + car.stepEase.z};
                                 // Reference mode subscribers also resolve height onto VirtualWorld's floor via VirtualPhysics.
-                                target.z = continuousrail::ResolveHeight(target.z, vfloor.haveRoad, vfloor.roadZ,
+                                target.z = continuousrail::ResolveHeight(target.z, vfloor.haveRoad && continuousrail::SameDeck(target.z,vfloor.roadZ), vfloor.roadZ,
                                     vfloor.airRoute || car.vphys.airborne, car.vphys.lastFloorZ, car.vphys.hasLastFloorZ, dt);
-                                car.vphys.lastFloorZ = target.z;
-                                car.vphys.hasLastFloorZ = true;
                                 if (g_railView.Outside(measured.x,measured.y,target.x,target.y,now))
                                 if (const auto serial = loadedarea::StepReference(id, driver, float(target.x), float(target.y), float(target.z))) {
                                     car.stepSerial = serial; car.stepStation = s; car.stepSpeed = v; car.stepTarget = target; car.stepAt = now; car.stepYawDue = false;
                                 }
                             }
+#ifndef FVO_RELEASE
+                            {   // Trace only (2026-12-26: an unloaded car stayed put in this mode and no move was ever queued): what stops it, once per change.
+                                static std::unordered_map<unsigned,const char*> said;
+                                const char* stop = car.wakeTrail.syncing ? "wake_syncing" : settled == 1 ? "move_pending" :
+                                    !g_railView.Outside(measured.x,measured.y,measured.x,measured.y,now) ? "near_view" :
+                                    !(car.cmd.speed > 0.0) ? "speed_zero" : car.stepSerial ? "queued" : "not_queued";
+                                auto& prev = said[id];
+                                if (prev != stop) {
+                                    prev = stop;
+                                    logger::Write("OBS system=traffic.fleet_rail event=reference vehicle=%08X stop=%s speed=%.1f rail_speed=%.1f station=%.0f end=%.0f pose_generation=%llu",
+                                        id, stop, car.cmd.speed, car.railSpeed, car.station, car.cmd.points.End(), static_cast<unsigned long long>(npcvehicles::PoseGeneration(id)));
+                                }
+                            }
+#endif
                         } else {
                             if (!(car.cmd.points.End() > 1.0)) archproof::State().railBlockedNoPath.fetch_add(1, std::memory_order_relaxed);
                             else if (!chassisReady) archproof::State().railBlockedNoChassis.fetch_add(1, std::memory_order_relaxed);
-                            car.railOwner = false;
+                            if (fleetrail::StaysFar(car.railOwner, car.seeded, car.share, car.cmd.points.End())) { car.blendReady = false; car.carried = {}; }  // far, and waits for its body
+                            else car.railOwner = false;
                             car.mode = fleetrail::Mode::Awaiting;
                         }
                     } else {
@@ -10050,7 +10137,7 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
                 }
                 // Off-viaduct rescue: if a ground-route car fell > 4 m below its measured road deck for > 3 s,
                 // schedule an out-of-view MoveVehicle recovery back onto the deck (MoveVehicle refuses while in view).
-                if (ref && !playerTook && !yields && !car.railOwner && deckHaveRoad && (deckZ - position.z) > continuousrail::kFallenBelowDeckM) {
+                if (ref && !playerTook && !yields && railLease.allow && !car.railOwner && deckHaveRoad && (deckZ - position.z) > continuousrail::kFallenBelowDeckM) {
                     if (!car.belowDeckSince) car.belowDeckSince = now;
                     if (continuousrail::FallenBelowDeck(deckHaveRoad, deckZ, position.z, now - car.belowDeckSince) && now - car.deckRescueAt >= 5000) {
                         car.deckRescueAt = now;
@@ -10126,6 +10213,12 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
 		void SettleTick(int idx, std::uintptr_t vehicle)
 		{
 			State& g = g_gs[idx];
+			{
+				static ULONGLONG seen[kPilots] = {};
+				const ULONGLONG t = GetTickCount64();
+				if (seen[idx] && !playclock::Running()) holdrules::Skip(g.settleAt, t - seen[idx], t);
+				seen[idx] = t;
+			}
 			const double above = PilotAboveGround(idx, vehicle);
 			const bool down = std::isfinite(above) && above <= kDropMaxAbove;
 			if (down || GetTickCount64() - g.settleAt > kSettleBaseMs + ULONGLONG(g.settleFrom * 200.0)) {
@@ -10160,7 +10253,7 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
 			// Fly measures its own dt (clamped to 0.1 s) and the physics hook keeps applying the last targets, so 20 Hz is
 			// enough. A vehicle with no physics instance cannot move at all: plan it at 3 Hz until its body binds.
 			static ULONGLONG flownAt[kPilots] = {}, unboundSince[kPilots] = {};
-			static unsigned slowed = 0, flown = 0, tierCount[3] = {}; static ULONGLONG reportAt = 0;
+			++g_pilotFrames; static unsigned slowed = 0, flown = 0, tierCount[3] = {}; static ULONGLONG reportAt = 0;
 			const ULONGLONG now = GetTickCount64();
 			// Planning tiers (2026-10-29, the user: 64 vehicles, "find a way for it to work and still be performant"): the kNearPilots
 			// nearest pilots within kNearM plan at 20 Hz as before; others within kMidM at 10 Hz, the rest at 5 Hz. Planning and its probes
@@ -10299,6 +10392,7 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
 						continue;
 					}
 					if (flownAt[idx] && now - flownAt[idx] < every) continue;
+					if (step < nearCount && flownAt[idx] && !unbound && fleetrail::NearPilotMayWait(pilotsRunThisFrame - overflowRunThisFrame, now - flownAt[idx] - every)) continue;
 					// Never budget-cap near-tier physical pilots right beside the player (prevents stale energy plans
 					// and airborne actual_stall freezes); only cap far/overflow pilots beyond kNearPilots.
 					if (step >= nearCount && fleetrail::PilotBudgetMayYield(pilotsRunThisFrame,overflowRunThisFrame)) {
@@ -10357,9 +10451,15 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
 			const auto loaded = At<std::uintptr_t>(vehicle, off::kRefLoadedData);
 			if (!loaded || !At<std::uintptr_t>(loaded, 0x08)) return false;
 		}
-		if (!g_vehiclePilotFlying) {  // an NPC job: the slot is its own, and it takes the car over from the car's pilot
-			g_vehiclePilot[pilot] = 0;
-			for (int i = 1; i < kPilots; ++i) if (i != pilot && g_vehiclePilot[i] == id) ReleaseVehiclePilot(i, "an NPC job takes the car", false);
+		if (!g_vehiclePilotFlying) {
+			if (g_carSlots.Car(pilot) == id) {  // the car's own slot: its driver gives the goal from here on, the flight goes on
+				if (!g_carSlots.HasJob(pilot)) logger::Write("OBS system=traffic.car_pilot vehicle=%08X pilot=%d event=driver_gives_the_goal flying=%d speed=%.1f reason=same_pilot", id, pilot, int(g_gs[pilot].active), std::hypot(double(g_shs[pilot].v[0]), double(g_shs[pilot].v[1])));
+				g_carSlots.ByJob(pilot, true);
+			}
+			else {  // somebody from outside traffic takes the car (a hijacker, a follower): it leaves the slot it had
+				if (g_carSlots.Car(pilot)) g_carSlots.Leave(pilot);
+				if (const int had = g_carSlots.Of(id)) ReleaseVehiclePilot(had, "somebody else takes the car", false);
+			}
 		}
 		for (int i = 1; i < kPilots; ++i) {
 			if (i != pilot && g_gs[i].active && g_jobs[i].vehicleId == id) return false;  // one pilot per vehicle
@@ -10407,8 +10507,11 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
 	}
 
 	bool PilotActive(int pilot) { return pilot >= 1 && pilot < kPilots && g_gs[pilot].active; }
-	std::uint32_t VehicleOwnedPilot(int pilot) { return pilot >= 1 && pilot < kPilots ? g_vehiclePilot[pilot] : 0; }
+	std::uint32_t CarOnItsRoute(int pilot) { return g_carSlots.Itself(pilot) && g_gs[pilot].active ? g_carSlots.Car(pilot) : 0; }
+	bool PilotSlotFor(int pilot, std::uint32_t vehicle) { return g_carSlots.FreeFor(pilot, vehicle); }
 	bool PilotHeldFar(int pilot) { return pilot >= 1 && pilot < kPilots && g_gs[pilot].active && g_farHold[pilot]; }
+	void PilotGroundOnly(int pilot, bool on) { if (pilot >= 0 && pilot < drivehost::kSlots) g_groundOnly[pilot] = on; }
+
 	double PilotAboveGround(int pilot, std::uintptr_t vehicle)
 	{
 		if (pilot < 0 || pilot >= kPilots || !vehicle) return std::numeric_limits<double>::quiet_NaN();
@@ -10448,9 +10551,6 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
             const bool sameBody=bodybinding::Contains({s.sceneBodies,s.sceneCount},s.handoffStepBody)&&
                 (!instance||s.handoffStepInstance==instance);
             bool live=sameBody&&s.handoffStepAt&&now-s.handoffStepAt<1500;
-#ifndef FVO_RELEASE
-            live=live&&roadtrial::DynamicStep(s.handoffStepInstance,s.handoffStepBody,now);
-#endif
             return {bound,live,s.handoffSteps};
         }
         return {};
@@ -10519,10 +10619,18 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
                 r.p = farrail::RailParams{}; r.p.x0 = x0; r.p.y0 = y0; r.p.dirX = dirX / len; r.p.dirY = dirY / len; r.p.speed = speed; r.p.ride = ride;
                 r.st = farrail::RailState{}; r.st.s = s0; r.st.z = z0;
                 r.facts = RailFacts{}; r.facts.active = true; r.facts.s = s0; r.facts.z = z0;
+                r.from = r.to = r.elapsed = r.seconds = 0;
                 r.active.store(true, std::memory_order_release);
                 return nullptr;
             }
             return "no_pilot_slot";
+        }
+        // Only a car the rail moves alone: while shared, the real driver shows (the copy comes last going far, goes first coming near).
+        bool OnRail(std::uint32_t vehicleId) { return FleetRailOwns(vehicleId) || reloc::RailAlone(vehicleId); }
+        void RailBlend(double from, double to, double seconds)
+        {
+            auto& r = reloc::g_rail; std::lock_guard lock(r.lock);
+            r.from = from; r.to = to; r.elapsed = 0; r.seconds = seconds; r.facts.share = from;
         }
         void RailStop()
         {
@@ -10575,7 +10683,6 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
             g_spot[pilot]={};
             g_spotMotion[pilot].Reset();
             g_factoryTest[pilot]={};
-            g_testActive[pilot]=false;
             if(g_stockPulseOwner==lease)g_stockPulseOwner=g_stockPulseAt=0;
         }
         {
@@ -10633,7 +10740,8 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
     bool BirthControlReady(std::uint32_t id){
         // Rail-first (2026-12-24): a car with a rail path is controlled; it needs no pilot job or driver to be let go.
         {std::lock_guard lk(g_fleetRailLock);if(g_fleetRails.count(id))return true;}
-        for(int i=1;i<kPilots;++i)if(g_jobs[i].vehicleId==id&&g_gs[i].autopilot&&(g_gs[i].active||g_driveOut[i].Active())){
+        // Your own car is pilot 0 (a summon flies it): leaving it out held a summoned car frozen in the air for good (2026-12-26).
+        for(int i=0;i<kPilots;++i)if((i?g_jobs[i].vehicleId:g_roverId)==id&&g_gs[i].autopilot&&(g_gs[i].active||g_driveOut[i].Active())){
             auto& shared=g_shs[i];std::lock_guard lock(shared.lock);
             // Scene ownership is established before the keyframed chassis can
             // take its first dynamic step; waiting for that step would deadlock.
@@ -11016,7 +11124,7 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
 		if (pilot < 1 || pilot >= kPilots || pilot >= int(sizeof g_combatAim / sizeof g_combatAim[0])) return false;
 		const ULONGLONG now = GetTickCount64();
 		auto& a = g_combatAim[pilot]; a.x = x; a.y = y; a.z = z; a.aim = aim; a.onPlan = onPlan; a.at = now;
-		return onPlan && CombatLinesOn() && CombatLineNow(pilot, now);
+		return onPlan && CombatLineNow(pilot, now);
 	}
 
 	bool CensusBroken(std::uint32_t vehicle)
@@ -11028,6 +11136,13 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
 
 	const char* PilotEndReason(int pilot) { return pilot >= 1 && pilot < kPilots ? g_endWhy[pilot] : ""; }
 
+	// A driver that is let go takes nothing from its car: a traffic car keeps this slot, its flight and its path (ONECAR.md part 1).
+	void PilotDriverLost(int pilot, std::uint32_t vehicle)
+	{
+		if (PilotActive(pilot) && g_carSlots.DrivesOn(pilot, vehicle)) logger::Write("OBS system=traffic.car_pilot vehicle=%08X pilot=%d event=drives_on reason=its_driver_was_let_go", vehicle, pilot);
+		else PilotStop(pilot, "driver lost");
+	}
+
 	void PilotStop(int pilot, const char* why)
 	{
         routeguidance::Clear(pilot);
@@ -11036,6 +11151,11 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
 	}
 
 	std::uint32_t OwnRoverId() { return g_roverId; }
+	// The same car by the game's own vehicle link, known right after a load, before g_roverId is.
+	std::uint32_t LinkedOwnRoverId() {
+		const auto player = Ptr(addr::kPlayerCharacterPtr);
+		return player ? FindOwnedRover(player, true) : 0;
+	}
 
     fleetownershipstore::PlayerControl PlayerControlForSave() {
         std::lock_guard lock(g_saveControlLock);
@@ -11119,6 +11239,14 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
         }
         ReportStepCost();
 		{costparts::Scope c(costparts::FlightSnapshot);g_vsnapOk = world::VehiclesAndHeld(g_vsnap);}
+#ifndef FVO_RELEASE
+		for (const auto& p : g_push.Take()) {  // a car's speed jumped: which part of its step, and what was next to it
+			const int slot = SlotOfBody(p.body); const auto id = slot < 0 ? 0u : slot ? g_jobs[slot].vehicleId : g_roverId; std::uint32_t other = 0; double closest = 1e9; const float* at = nullptr;
+			if (g_vsnapOk) { for (unsigned k = 0; k < g_vsnap.count && k < world::kMaxVehicles; ++k) if (g_vsnap.v[k].formId == id) at = g_vsnap.v[k].pos;
+				for (unsigned k = 0; at && k < g_vsnap.count && k < world::kMaxVehicles; ++k) if (const auto& w = g_vsnap.v[k]; w.formId != id) if (const double d = std::hypot(double(w.pos[0]) - at[0], double(w.pos[1]) - at[1], double(w.pos[2]) - at[2]); d < closest) { closest = d; other = w.formId; } }
+			logger::Write("OBS system=car.push vehicle=%08X pilot=%d where=%s from=%.1f,%.1f,%.1f to=%.1f,%.1f,%.1f since_last_step_ms=%llu nearest_car=%08X nearest_m=%.1f pos=%.1f,%.1f,%.1f", id, slot, p.where, p.from.x, p.from.y, p.from.z, p.to.x, p.to.y, p.to.z, p.sinceMs, other, closest < 1e8 ? closest : -1.0, at ? at[0] : 0.f, at ? at[1] : 0.f, at ? at[2] : 0.f);
+		}
+#endif
 		{costparts::Scope c(costparts::FlightEnv);EnvTick();}
 		{costparts::Scope c(costparts::FlightPlayer);
 			if (const auto player = Ptr(addr::kPlayerCharacterPtr)) {
@@ -11143,6 +11271,18 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
                     }
                 }
             }
+            // At the wheel (not as a passenger) for 1.5 s: the car is the player's from now on, whoever it belonged to.
+            {
+                static std::uint32_t wheelCar = 0; static ULONGLONG wheelSince = 0;
+                const auto wheel = driven ? At<std::uint32_t>(driven, off::kFormId) : 0u;
+                const ULONGLONG nowWheel = GetTickCount64();
+                if (wheel != wheelCar) { wheelCar = wheel; wheelSince = nowWheel; }
+                else if (wheel && nowWheel - wheelSince >= 1500 && !Cruising() && !passenger::RidePending(wheel) &&
+                         !trafficpool::PlayerOwnsHandoff(wheel)) {
+                    trafficpool::NotePlayerTook(wheel, "player_drives_it");
+                    npcvehicles::LetGoForPlayer(wheel);
+                }
+            }
             // The player's own Auto or Cruise only (not a guard or summon flight without the player).
             const auto flown = g_gs[0].active && g_gs[0].autopilot && g_gs[0].playerAuto ? g_hoverVehicle.load() : 0;
             const auto rover = RefById(g_roverId);
@@ -11160,7 +11300,11 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
             }
             ResumeTick();
         }
-        {costparts::Scope c(costparts::FlightRails);FleetRailSyncPose();FleetShowTick();RefreshFleetRails();}
+        {costparts::Scope c(costparts::FlightRails);FleetRailSyncPose();FleetHealthTick();
+#ifndef FVO_RELEASE
+        FleetRailSyncTrace();
+#endif
+        FleetShowTick();RefreshFleetRails();}
 		{costparts::Scope c(costparts::FlightPilots);PilotsTick();}
 		// Unified vehicle management + Core Fall Guard (2026-11-23):
 		// Every loaded vehicle in the world is registered in g_owners (no unmanaged vehicles fall through the cracks).
@@ -11210,10 +11354,14 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
 				const bool playerManualSeat = (v.who == world::VehicleInfo::Who::Player) && !playerAutoActive;
 				bool hasActivePilot = false;
 				planowner::Owner curOwner = planowner::Owner::None;
+				const bool playerAlone = passenger::RidingVehicle() == v.formId && (!npcvehicles::VehicleDriverId(v.formId) || passenger::ExitPending());
+				const bool followerOrder = npcvehicles::CrewOrderOf(v.formId) != npcvehicles::CrewOrder::None;
 				{
 					std::lock_guard<std::mutex> ownersGuard(g_ownersLock);
-					if (playerManualSeat) {
+					if (playerManualSeat || playerAlone) {
 						g_owners.Claim(v.formId, planowner::Owner::Player, trafficrank::Rank::Player, -1, nowSec, "player_manual");
+					} else if (followerOrder) {
+						g_owners.Claim(v.formId, planowner::Owner::Job, trafficrank::Rank::Scripted, -1, nowSec, "follower_order");
 					} else if (!g_owners.Of(v.formId, nowSec)) {
 						g_owners.Claim(v.formId, planowner::Owner::Parked, trafficrank::Rank::Parked, -1, nowSec,
 							v.formId == roverId ? "player_rover_parked" : "world_managed_parked");
@@ -11267,7 +11415,7 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
     {
         if (!trafficprofile::FleetRailWritesAllowed() || !request || !request->vehicle ||  // driver 0: a car with nobody in it
             !std::isfinite(request->speed) || request->speed < 0.0 || request->speed > 150.0 ||
-            PlayerDriving(request->vehicle)) return 0;
+            PlayerDriving(request->vehicle) || trafficpool::PlayersCar(request->vehicle) || trafficpool::ParkedOnPurpose(request->vehicle)) return 0;
         fleetrail::Path path;
         if (!path.Set(request->points, request->count)) return 0;
         std::lock_guard lk(g_fleetRailLock);
@@ -11278,6 +11426,9 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
         car.driver = request->driver;  // decoration: a change of occupant changes nothing about the car's motion
         car.cmd.speed = request->speed;
         car.cmd.mover = movecmd::Mover::Rail;
+        // A refreshed window must not invalidate an outstanding receipt.
+        // The next refresh reprojects the confirmed pose on the latest window.
+        if (car.stepSerial && car.railOwner) return int(car.mode);
         if (!car.cmd.points.Same(path)) {
             const bool hadOld = car.seeded && car.cmd.points.End() > 1.0;
             const double newStation = path.Project(car.position.x, car.position.y, car.position.z);
@@ -11344,11 +11495,11 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
 	void LoadReset()
 	{
         FleetRailRelease(0);
-        for (auto& owned : g_vehiclePilot) owned = 0;
-        for (const auto& [id, show] : g_carShow) if (!show.shown) loadedarea::ShowModel(id, true);
+        g_carSlots = {};
+        for (const auto& [id, show] : g_carShow) if (!show.shown) handoffstage::CarModel(id, true);
         g_carShow.clear();
         { std::lock_guard lock(g_floorProofLock); g_floorProofs = {}; g_nextFloorProof = 0; }
-        (void)planenergy::TakeFloorProbe();
+        (void)drivehost::TakeFloorProbe();
         for(int i=0;i<257;++i)routeguidance::Clear(i);
         {std::lock_guard cl(g_cleanLock);g_clean.Clear();}  // T1: no clean rays from another save
         {std::lock_guard sl(g_spotLock);g_spotResult.clear();g_selfReport.clear();g_healthSample.clear();g_spotRequest.clear();
@@ -11367,7 +11518,7 @@ bool FarAlignPose(std::uintptr_t vehicle, double yaw, double pitch) { __try { fl
         for(auto& t:g_navWantAt)t=0;
 		for (auto& s : g_shs) { s.physOn.store(false); PhysicalRelease(s); }
 		vehiclecamera::Reset();
-		FirstPersonLookLimits(false);
+		FirstPersonLookLimits(false); FirstPersonTurnLimits(0);
 		TrailClear();
 		// An in-game save load can keep the same player and rover addresses while
 		// replacing their native bodies. Never carry thrust, contact or body
@@ -11475,39 +11626,39 @@ extern "C" __declspec(dllexport) int FVO_RegisterRoadSurfaceV1(FvoRoadSurfaceV1 
     fieldgate::surfaceProvider=provider;return 1;
 }
 // The whole road's lanes at a point (roadlanes.h, 2026-11-05): optional; without it the planner keeps to the car's own lane.
+extern "C" __declspec(dllexport) int FVO_RegisterTripOfV1(int (*tripOf)(unsigned, FvoTripClaim*)){vehicleflight::SetTripOf(tripOf);return 1;}
 extern "C" __declspec(dllexport) int FVO_RegisterRoadLanesV1(FvoRoadLanesProviderV1 provider){
     if(fieldgate::roadLanesProvider&&fieldgate::roadLanesProvider!=provider)return 0;
     fieldgate::roadLanesProvider=provider;return 1;
 }
 namespace vehicleflight {
-// HV-2 (removal 2026-11-14): the energy plan's chosen path of its newest result, as one picked branch (planview.h). Read-only.
+// HV-2: the line the car follows now, as one picked branch (planview.h). Read-only.
 int PlanBranchesView(std::uint32_t v, PlanBranchView* out, int max){
     if(!out||max<=0)return 0;
-    const auto it=g_planPilot.find(v);if(it==g_planPilot.end()||it->second<0||it->second>=planenergy::kSlots)return 0;
-    const auto r=planenergy::Latest(it->second);if(!r.at||r.vehicle!=v||GetTickCount64()-r.at>2000||!r.ok)return 0;
-    auto& b=out[0];b=PlanBranchView{};b.family=r.hover?"energy plan (hover)":"energy plan";b.picked=true;b.feasible=true;b.reverse=r.reverse;b.cost=float(r.energy);
+    const auto it=g_planPilot.find(v);if(it==g_planPilot.end()||it->second<0||it->second>=drivehost::kSlots)return 0;
+    const auto r=drivehost::Latest(it->second);if(!r.at||r.vehicle!=v||GetTickCount64()-r.at>2000||!r.ok)return 0;
+    auto& b=out[0];b=PlanBranchView{};b.family=r.hover?"flies its line":r.ownLine?"its own line":"the road's line";b.picked=true;b.feasible=true;b.reverse=r.reverse;
     std::snprintf(b.speedWhy,sizeof b.speedWhy,"%s",r.why?r.why:"");
-    const auto c=routeguidance::frames[it->second].lane.count>0?routeguidance::frames[it->second].lane.points[0].z:0.0;
     const int step=std::max(1,r.path.count/kPlanBranchPoints);
-    for(int k=0;k<r.path.count&&b.points<kPlanBranchPoints;k+=step){b.x[b.points]=float(r.path.x[k]);b.y[b.points]=float(r.path.y[k]);b.z[b.points]=float(c);++b.points;}
+    for(int k=0;k<r.path.count&&b.points<kPlanBranchPoints;k+=step){b.x[b.points]=float(r.path.x[k]);b.y[b.points]=float(r.path.y[k]);b.z[b.points]=float(r.cmd.z);++b.points;}
     return 1;
 }
 bool PlanLedgerLine(std::uint32_t v, char* out, int n){
     if(!out||n<=0)return false;out[0]=0;
-    const auto it=g_planPilot.find(v);if(it==g_planPilot.end()||it->second<0||it->second>=planenergy::kSlots)return false;
-    const auto r=planenergy::Latest(it->second);if(!r.at||r.vehicle!=v)return false;
+    const auto it=g_planPilot.find(v);if(it==g_planPilot.end()||it->second<0||it->second>=drivehost::kSlots)return false;
+    const auto r=drivehost::Latest(it->second);if(!r.at||r.vehicle!=v)return false;
     const double now=double(GetTickCount64())/1000.0;
     std::lock_guard<std::mutex> ownersGuard(g_ownersLock);
     const auto* o=g_owners.Of(v,now);const auto* door=g_door.Of(it->second);
-    std::snprintf(out,size_t(n),"energy plan %s: %s %.1f m/s%s, clearance %.2f m, %d/%d feasible, %llu ms old; owner %s/%s; goal %s",
-        r.ok?"ok":"no way",r.why&&*r.why?r.why:"-",r.speed,r.reverse?" back":"",r.clearance,r.feasible,r.candidates,
-        static_cast<unsigned long long>(GetTickCount64()-r.at),o?planowner::Name(o->owner):"none",o?trafficrank::Name(o->rank):"-",door?goaldoor::Name(door->source):"none");
+    std::snprintf(out,size_t(n),"%s: %s %.1f m/s, %.2f m off its line; owner %s/%s; goal %s",
+        r.ownLine?"own line":"road",r.why&&*r.why?r.why:"-",r.speed,r.cmd.d,o?planowner::Name(o->owner):"none",o?trafficrank::Name(o->rank):"-",door?goaldoor::Name(door->source):"none");
     return true;
 }
 }
 // Spawn Census -> Owner Record (trafficcensusapi.h). The Census is the traffic part of this one record, never a second registry:
 // it claims Owner::Traffic (a stronger owner keeps the car: answer 2) and writes the traffic metadata. Optional both ways.
 namespace { std::unordered_map<std::uint32_t,std::string> g_censusWhy; }  // reasons must outlive the record (node-based: c_str stays put); under g_ownersLock
+int vehicleflight::TrafficCars(std::uint32_t* vehicles, int max) { std::lock_guard ownersGuard(g_ownersLock); return vehicles && max > 0 ? g_owners.TrafficCars(vehicles, max) : 0; }
 // ST-B (Pair Facts): the spot test result of a vehicle: 0 none, 1 passed, 2 suspect, 3 failed, 4 running. Optional export (an older core
 // has none: the addon then has no such fact and behaves as before).
 // C1 (coordinator data): a read-only copy of the one owner and rank record, rows with a position only. Optional export.
@@ -11540,6 +11691,8 @@ extern "C" __declspec(dllexport) int FVO_CorridorSnapshotV1(lanecoord::RowV1* ou
         for(int k=0;k<lanecoord::kLanes;++k)o.freeLength[k]=r.corridorFree[k];
         o.measured=r.corridorMeasured;o.blockedAt=r.blockedAt;o.stoppedFor=r.stoppedFor;o.family=r.family;o.reverse=r.reverse?1:0;o.age=float(now-r.corridorAt);}
     return n;}
+// Who is held behind whom, as the drivers have it (roadbook.h): pairs of car, the car in front of it (0: nobody). Optional export.
+extern "C" __declspec(dllexport) int FVO_FollowSnapshotV1(unsigned* pairs,int maxPairs){return pairs&&maxPairs>0?vehicleflight::HeldBehind(pairs,maxPairs):0;}
 // C3 / C4 (lanecoord.h): the coordinator's lane permissions provider. Optional; one provider, as the road lanes.
 extern "C" __declspec(dllexport) int FVO_RegisterLanePermitV1(lanecoord::PermitProviderV1 provider){
     if(fieldgate::lanePermitProvider&&fieldgate::lanePermitProvider!=provider)return 0;

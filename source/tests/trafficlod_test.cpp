@@ -21,6 +21,9 @@ int main(){
     Pressure pressure;pressure.Sample(50,1024,0);
     Check(!pressure.Allow(2049,351));Check(pressure.Allow(2050,351));Check(pressure.Allow(51,300));
     pressure.Sample(2050,2048,16);Check(!pressure.Allow(2051,500));Check(pressure.Allow(4050,500));
+    // From the logs: the crash (1197 MB of commit) still refuses far cars; the drive with 1025 MB free RAM had about 20 GB of commit.
+    Pressure crash,drive;crash.Sample(100,1197,0);drive.Sample(100,20195,0);
+    Check(!crash.Allow(101,600));Check(drive.Allow(101,600));
     std::vector<Demand> wait{{3,500},{2,220,false},{1,250},{4,NAN}};
     Reserve(wait,0);Check(wait.size()==2&&Admitted(wait,1)&&!Admitted(wait,2)&&!Admitted(wait,3));
     Reserve(wait,Capacity-1);Check(wait.empty());

@@ -25,18 +25,16 @@ struct Command {
     float aim = 0, maxYaw = 1.6f; bool aimValid = false;  // the nose's target, closed at 60 Hz
     corridorwall::Barrier wall{};                  // the road's side edges
     float road[3] = { 0, 0, 1 }; std::uint64_t roadAt = 0;  // the road's up vector
-    double roadZ = 0; std::uint64_t roadZAt = 0;   // the road's height under the car
-    fleetrail::Path points;                        // the path ahead
-    float look = 0, aimCorr = 0;                   // near movers: how far down `points` to aim, and the follower's correction
-    bool On() const { return mover != Mover::None; }
-    // The nose target from where the car is now: down the path points, plus what the follower added at plan time, never more than
-    // 0.3 rad from the plan's own aim. No points (reverse, no follower): the plan's aim.
-    float AimAt(double x, double y) const {
-        if (look <= 0 || points.End() < 1.0) return aim;
-        const auto p = points.At(points.Advance(points.Project(x, y, 0), look));
-        if (std::hypot(p.x - x, p.y - y) < 1.0) return aim;
-        const double want = std::atan2(p.x - x, p.y - y) + aimCorr;
-        return float(aim + std::clamp(std::remainder(want - aim, 6.283185307179586), -0.3, 0.3));
+    double roadZ = 0; std::uint64_t roadZAt = 0;   // the road's height where it was measured
+    double roadX = 0, roadY = 0;                   // where that was: the car has moved on since (up to 3 s)
+    // The road's height under (x, y) now: that height carried along the road's slope, at most 6 m. On a ramp the height alone was old, so a
+    // car going down read as sunk in the road and was thrown up (2026-12-26 21:31: 473 times).
+    double RoadUnder(double x, double y, bool slopeKnown) const {
+        double dx = x - roadX, dy = y - roadY; if (!slopeKnown || !(road[2] > 0.5f)) return roadZ;
+        if (const double d = std::sqrt(dx * dx + dy * dy); d > 6) { dx *= 6 / d; dy *= 6 / d; }
+        return roadZ - (road[0] * dx + road[1] * dy) / road[2];
     }
+    fleetrail::Path points;                        // the path ahead
+    bool On() const { return mover != Mover::None; }
 };
 }

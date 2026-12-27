@@ -74,6 +74,15 @@ int main()
         Vec p{ 50, 40, 0 };
         const auto anchor = At(rl,0,0);
         Check(InitialLap(rl,0,anchor).leg == Leg::Follow, "initial slot already on lane retains immediate following");
+        {
+            auto t=InitialLap(rl,0,anchor);
+            t.travelled=rl.Span()*0.41;
+            const auto prior=t;
+            Check(RejoinIfDisplaced(rl,t,{anchor.x,anchor.y,anchor.z-10},3.0),"active recovery joins within old 25 m threshold");
+            Step(rl,t,anchor.x,anchor.y,anchor.z,3.0);
+            Check(t.leg==Leg::Follow && t.lane==prior.lane && t.travelled==prior.travelled && t.targetU==prior.targetU,
+                  "recovery continues original lane, lap and destination");
+        }
         auto displaced = InitialLap(rl,0,{0,0,anchor.z});
         Check(displaced.leg == Leg::Join && !displaced.uKnown, "distant initial slot cannot claim lane progress");
         Step(rl,displaced,anchor.x,anchor.y,anchor.z);

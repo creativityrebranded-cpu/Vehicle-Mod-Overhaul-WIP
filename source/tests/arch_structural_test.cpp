@@ -1,5 +1,5 @@
 // Structural architecture tests (2026-11-23):
-// Verifies semantic collider radius clamp, SimTier hysteresis, FrameContext O(1) lookup,
+// Verifies semantic collider radius clamp, FrameContext O(1) lookup,
 // FrameBudget governor with starvation prevention, and pre-baked uniform-arclength lane tables.
 
 #include "citypolish.h"
@@ -38,17 +38,6 @@ int main() {
 	Check(std::fabs(game::ClampLoadedColliderMetres(30.0f) - 80.0f) < 1e-4f,
 		"semantic clamp floors tiny radius to 80 m");
 
-	// 2. SimTier hysteresis: < 140 m NearPhysical, > 160 m FarRail, 140..160 m holds previous, !hasModel Unloaded.
-	Check(simtier::Decide(simtier::Tier::Unloaded, 50.0, false) == simtier::Tier::Unloaded,
-		"SimTier: no model is always Unloaded");
-	Check(simtier::Decide(simtier::Tier::FarRail, 130.0, true) == simtier::Tier::NearPhysical,
-		"SimTier: inside 140 m enters NearPhysical");
-	Check(simtier::Decide(simtier::Tier::NearPhysical, 170.0, true) == simtier::Tier::FarRail,
-		"SimTier: beyond 160 m enters FarRail");
-	Check(simtier::Decide(simtier::Tier::NearPhysical, 150.0, true) == simtier::Tier::NearPhysical,
-		"SimTier: hysteresis band holds NearPhysical");
-	Check(simtier::Decide(simtier::Tier::FarRail, 150.0, true) == simtier::Tier::FarRail,
-		"SimTier: hysteresis band holds FarRail");
 
 	// 3. FrameContext once-per-frame O(1) lookup + proof counters.
 	simtier::FrameContext ctx;
@@ -57,14 +46,14 @@ int main() {
 	ctx.Add(0x1001, 0xAAAA, nearP, zeroV, true, false);
 	ctx.Add(0x1002, 0xBBBB, farP, zeroV, true, false);
 	ctx.Add(0x1003, 0xCCCC, farP, zeroV, false, false);
-	ctx.Add(0x1004, 0xDDDD, farP, zeroV, true, true);  // player-owned stays NearPhysical
+	ctx.Add(0x1004, 0xDDDD, farP, zeroV, true, true);  // whose it is makes no difference to its distance
 	ctx.Finish();
-	Check(ctx.tierNear.load() == 2 && ctx.tierRail.load() == 1 && ctx.tierUnloaded.load() == 1,
-		"FrameContext classifies near=2, rail=1, unloaded=1 with 6400 m input clamped");
+	Check(ctx.tierNear.load() == 1 && ctx.tierRail.load() == 2 && ctx.tierUnloaded.load() == 1,
+		"FrameContext counts by distance near=1, far=2, no model=1 with 6400 m input clamped");
 	const auto* eNear = ctx.Find(0x1001);
 	const auto* eRail = ctx.Find(0x1002);
 	const auto* eMiss = ctx.Find(0x9999);
-	Check(eNear && eNear->tier == simtier::Tier::NearPhysical && eRail && eRail->tier == simtier::Tier::FarRail && !eMiss,
+	Check(eNear && eNear->distM < 160.0 && eRail && eRail->distM > 160.0 && !eMiss,
 		"FrameContext Find returns exact tier and nullptr on miss");
 	Check(ctx.lookups.load() == 3 && ctx.hits.load() == 2,
 		"FrameContext proof counters track lookups=3, hits=2");
@@ -295,7 +284,7 @@ int main() {
 		fc2d.Finish();
 		const auto* eBelow = fc2d.Find(0xFF100001u);
 		const auto* eFar = fc2d.Find(0xFF100002u);
-		Check(eBelow && eBelow->tier == simtier::Tier::NearPhysical && eFar && eFar->tier == simtier::Tier::FarRail,
+		Check(eBelow && eBelow->distM < 160.0 && eFar && eFar->distM > 160.0,
 			"FrameContext uses 2D horizontal distance so flying above the city never flips visible cars below to FarRail");
 	}
 

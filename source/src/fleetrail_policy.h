@@ -16,6 +16,9 @@ inline double VisualStep(double distance,double speed,double dt) {
     if (!std::isfinite(distance)||!std::isfinite(speed)||!std::isfinite(dt)||dt<=0||speed<=0||distance<=0) return 0.0;
     return std::min(1.0,std::min(2.0,speed*std::min(dt,0.10))/distance);
 }
+// The nearest cars are never dropped by the frame budget, but they came due together: about 11 plans in one frame in every slow one (logs to
+// 2026-12-26). After three in a frame the next may wait, never more than 20 ms past its time, so they spread out and none goes stale.
+inline constexpr bool NearPilotMayWait(int nearThisFrame, unsigned long long lateMs) { return nearThisFrame >= 3 && lateMs < 20; }
 inline constexpr bool PilotBudgetMayYield(int served,int overflowServed) {
     return served>=2 && overflowServed>0;
 }
@@ -31,7 +34,7 @@ inline constexpr bool MayCarryVirtual(bool npc, bool birthHeld, bool proving, bo
 enum class Mode { Auto = 1, Rail = 2, Awaiting = 3, Reference = 4 };
 
 // Soft switching between autopilot and the rail.
-//  - The manager uses simtier::Decide for distance hysteresis. ExitAhead is diagnostic.
+//  - The handoff engine chooses near or far (handoffledger.h). ExitAhead is diagnostic.
 //  - Entry blend: the rail starts from the car's actual offset and speed and eases onto its line over kBlendSeconds.
 //  - Exit ramp: for kRampMs after the rail hands back, autopilot's commanded speed may rise only kRampAccel m/s^2
 //    above the rail's last speed. Braking is never limited.
@@ -45,6 +48,25 @@ constexpr unsigned long long kRampMs = 1500;
 constexpr double kRampAccel = 2.5;
 constexpr unsigned long long kReferenceStepMs = 250;  // how often a reference-mode car is moved
 }
+
+// A far body is placed and given its speed in one step, and the game's own step then carries it on by that speed: it moved twice, the car model
+// that steers it did not know, and far cars swung up to 7 m each side of their line (run of 2026-12-26 23:02). So it is placed short by what the
+// game will add. Whether the game does carry this body is measured from the last step (one it does not step stays where it was put).
+struct Carried {
+    FvoFleetRailPoint put{}, speed{}; double dt = 0; bool on = false, known = false;
+    void See(const FvoFleetRailPoint& now) {
+        const double vv = speed.x * speed.x + speed.y * speed.y; if (!(dt > 0) || vv < .25) return;
+        const double share = ((now.x - put.x) * speed.x + (now.y - put.y) * speed.y) / (vv * dt); if (share > -.5 && share < 2.5) { on = share > .5; known = true; }
+    }
+    FvoFleetRailPoint Place(const FvoFleetRailPoint& target, const FvoFleetRailPoint& v, double step) {
+        const double k = on ? step : 0; put = { target.x - v.x * k, target.y - v.y * k, target.z - v.z * k }; speed = v; dt = step; return put;
+    }
+};
+// Who holds a car the engine chose as far (share 0). The far rail takes any line there is, also the last metres of a turn: at least 8 m was asked,
+// and a car with 3 m left to go was refused 9 times a second for 5 minutes (FF10225C). A far car whose body is away for a moment (the game rebuilds
+// it when the player changes cell, .1 s) stays far and waits: it was given to game physics a kilometre out (63 times in 4 minutes).
+inline bool HasLine(double end) { return end > 1.0; }
+inline bool StaysFar(bool owner, bool seeded, double share, double end) { return owner && seeded && share <= 0.0 && HasLine(end); }
 
 inline double ExitAhead(double speed)
 {
@@ -65,36 +87,11 @@ inline FvoFleetRailPoint Eased(const FvoFleetRailPoint& offset, double dt)
 
 // One actuator with a distance share (2026-12-24, the user: where both are possible both work toward the same result, and one's
 // part scales with distance to zero, so no switching point is ever seen). Share is the physics part: 1 pure physics, 0 pure rail.
-// After any loading screen the rail has every car with a body for this long, then hands to distance's share over the ramp.
-inline constexpr unsigned long long kLoadHoldMs = 3000, kLoadRampMs = 3000;
-inline double LoadShare(unsigned long long loadedAt, unsigned long long now) {
-    if (!loadedAt || now >= loadedAt + kLoadHoldMs + kLoadRampMs) return 1.0;
-    return now <= loadedAt + kLoadHoldMs ? 0.0 : double(now - loadedAt - kLoadHoldMs) / double(kLoadRampMs);
-}
-constexpr double kShareNear = 140.0, kShareFar = 160.0;  // m; kShareFar is as far as colliders are counted on
-constexpr double kShareRate = 1.0;                       // per second: the fastest the share changes, when a side drops out
-inline double PhysicsShare(double metres)
-{
-    if (!std::isfinite(metres)) return 1.0;
-    return std::clamp((kShareFar - metres) / (kShareFar - kShareNear), 0.0, 1.0);
-}
-inline double ShareToward(double share, double want, double dt)
-{
-    const double step = kShareRate * std::max(0.0, dt);
-    return std::clamp(want, share - step, share + step);
-}
-
 // Output hysteresis (2026-12-24, the user): small differences are left to physics. A correction starts past `on` and stops once
-// back within `off`; the distance that sets the share only moves after the car has moved past its slack.
+// back within `off`.
 constexpr double kMissOn = 0.5, kMissOff = 0.2;    // m off the line
 constexpr double kSpeedOn = 1.0, kSpeedOff = 0.3;  // m/s from the line's speed
-constexpr double kShareSlack = 2.5;                // m each way
 inline bool Correcting(bool was, double miss, double on, double off) { return std::abs(miss) > (was ? off : on); }
-inline double Slacked(double held, double metres)
-{
-    if (!std::isfinite(metres)) return held;
-    return held < 0.0 ? metres : std::clamp(held, metres - kShareSlack, metres + kShareSlack);
-}
 
 // 1 at the start of the entry blend, 0 once it is over (smoothstep).
 inline double BlendWeight(double seconds, double total = rules::kBlendSeconds)

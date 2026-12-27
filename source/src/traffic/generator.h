@@ -18,6 +18,7 @@
 
 namespace generator
 {
+    bool Frozen();  // photo mode, menus or a cover: nothing can move, so no stall clock runs
     void SetLodWindow(double (*read)(unsigned*));
 	void Attach(const FvoTrafficApi* api, FvoLog_t log);
     void SetStorage(const wchar_t* registry); // bind a stable playthrough path before starting a frame
@@ -46,6 +47,9 @@ namespace generator
     using SiteGate=int (*)(int slot,int attempt,unsigned base,double radius,double halfHeight,FvoPoolSpot& at,bool occupied,bool spotRejected,RoadSite& road,const char** why);  // simple traffic step 1: the spot at the slot's flow station, height from the route
     using RoadSpacingGate=bool (*)(int slot,const RoadSite& road,const FvoPoolSpot& other,double& gap);
     void SetSiteGate(SiteGate gate,RoadSpacingGate spacing);
+    // The road book (roadbook.h): is a spot free of every other claim; keep it for this slot (null: give it back).
+    using SpotFreeFn=bool (*)(int slot,const FvoPoolSpot& at,double radius);using SpotKeepFn=void (*)(int slot,const FvoPoolSpot* at,double radius);
+    void SetSpotBook(SpotFreeFn free,SpotKeepFn keep);
     // Background flow (2026-11-21): the pose of a route position's car now. car: the real car of that position (its station follows it),
     // or null while the position is only simulated (it moves along its route). Returns false when the position has no route geometry.
     using FlowPose=bool (*)(int slot,const FvoPoolSpot* car,FvoPoolSpot& out);
@@ -67,12 +71,13 @@ namespace generator
     int OutOfTraffic(unsigned* vehicles, int max);
     void SetHealthSources(int (*sample)(unsigned,FvoPairHealthSampleV1*),void (*spot)(unsigned));  // CH-1/CH-4: core exports, optional
     void SetPlayClock(unsigned (*fn)());  // W1: core FVO_PlayClockV1, optional
-    using FleetPath = bool (*)(unsigned vehicle, const FvoTrafficRef&, std::vector<FvoFleetRailPoint>&, double& speed);
+    using FleetPath = bool (*)(unsigned vehicle, const FvoTrafficRef&, std::vector<FvoFleetRailPoint>&, double& speed, bool recovering);
     void SetPhysicalFleet(FvoFleetRailAssignV1Fn assign, FvoFleetRailReleaseV1Fn release,
                           FvoFleetRailStateV1Fn state, FleetPath path);
     bool PhysicalFleetActive();
     unsigned FleetPriority(double distance);
     void SetDriverSeen(int (*fn)(unsigned id));  // simple traffic step 2 (E2): core FVO_TrafficDriverSeenV1 (null: an older core, rays only)
+    void SetSpotLoaded(FvoSpotLoadedFnV1 loaded);  // core FVO_SpotLoadedV1: is the ground under a car loaded, asked before its driver is
     void SetBirthRefusal(FvoBirthRefusalFnV1 refusal);  // core FVO_TrafficBirthRefusalV1: the core's own reason for a refused birth
     void SetBirthHidden(int (*fn)(unsigned base, double x, double y, double z));  // core FVO_TrafficBirthHiddenV1: 0 in play (births closed), -1 covered
     void SetBirthInSpotCell(bool yes);  // simple traffic K6: the core exports FVO_TrafficBirthInSpotCellV1 (cars made in their own spot's cell)
@@ -88,9 +93,10 @@ namespace generator
     void SetInitialScene(const FvoPoolSpot* spots,int count); // active, distributed lane positions; covered initialization only
     void SetInitialAlternatives(int slot,const FvoPoolSpot* spots,int count);
     void WaitForInitialClock(bool pending);
+    void SetNewChassis(void (*created)(unsigned));
     bool InitialVehicle(int spot); // callback binding may select the authored initial route/lane
 	void Tick();          // full update frames
-	void SetTripReaders(const char* (*refusal)(unsigned vehicle,int* on,int* want),int (*routeRoom)(int slot,int* on,int* want,const char** route));  // SR-1/SR-3: the route side's facts
+	void SetTripReaders(const char* (*refusal)(unsigned vehicle,int* on,int* want),int (*routeRoom)(int slot,int* on,int* want,const char** route),bool (*holdsTrip)(unsigned));  // SR-1/SR-3: the route side's facts
 	int CoverClosingNow(int kind);  // CC-1: the core's cover owner reports the close frame; -1 when traffic does not run here
 	void Housekeeping();  // paused frames: reconcile and safely admit pending capacity
 	void Reset();         // a save load
@@ -99,6 +105,9 @@ namespace generator
     void SetLandingSpots(const FvoPoolSpot* spots,const char* const* names,int count); // the world's landing spots (kept in trafficpool.ini per world)
     using SavedLaneFn=bool(*)(unsigned,unsigned,const char*,double,double,double,double&,double&);
     void SetSavedLane(SavedLaneFn);
+    // Pairs are saved on the core's vehicle records, never in a file of the add-on's own (api_traffic.cpp).
+    using SpotSave=void (*)(const char* world,const char* key,const char* row);using SpotRows=int (*)(const char* world,char* out,int size);
+    void SetSpotRecord(SpotSave save,SpotRows rows);
     void SetSavedFleetJourney(bool (*matches)(unsigned vehicle,unsigned base,const char* world));
     void SetPanelCover(int (*covered)());
 }

@@ -1,6 +1,7 @@
 #pragma once
 #include <cstdint>
 #include <vector>
+#include <string>
 #include "fleetownershipstore.h"
 #ifndef FVO_RELEASE
 #include <optional>
@@ -26,7 +27,7 @@ namespace trafficpool
 	int LinkedTrafficDrivers(std::uint32_t* vehicles, std::uint32_t* drivers, int max);  // snapshot of the sticky set
 #ifndef FVO_RELEASE
     std::optional<std::uint64_t> FastSeatBirth(unsigned vehicle, std::uint64_t trial,
-        const trafficpair::SeatPose& offset, std::uint64_t requestedAt);
+        const trafficpair::SeatPose& offset, std::uint64_t requestedAt, bool wreck = false);
 #endif
     void WorldActionsAllowed(bool allowed); // main scheduler: false during save loads and world teardown
     void ArrivalChecks(int& rayChecked,int& mapOnly,bool reset); // arrival placements since the last reset, by clearance check
@@ -45,7 +46,25 @@ namespace trafficpool
 	// KO-1 (2026-11-08): the player took this vehicle (pull-out, hand-over, hijack); traffic lets go of it and its birth hold releases to the player.
 	void NotePlayerTook(unsigned vehicle, const char* why);
     bool PlayerOwnsHandoff(unsigned vehicle);
-    std::vector<unsigned> SavePlayerTakeovers();
+    // The car is the player's (2026-12-26, notes/INTERACTION_CASES_20261226.md): nothing of FVO moves, hides, takes or re-seats it.
+    bool PlayersCar(unsigned vehicle);
+	// The garage list, per save: every car the player has taken. The read / select interface for the UI.
+	struct GarageCar { unsigned vehicle = 0, base = 0; std::string name; bool selected = false; };
+	std::vector<GarageCar> Garage();                 // any thread
+	bool SelectGarage(unsigned vehicle);             // Summon, cover and the rest then call this car; 0 = the game's own vehicle
+	unsigned GarageSelected();
+	bool RemoveFromGarage(unsigned vehicle);         // theft: the car is no longer the player's
+	// Name of the game's own vehicle (garage choice 0): the name it already carries if it differs from its type's, else one picked
+	// once and kept with the save. "" when you have none. Main thread.
+	std::string OwnVehicleName();
+	// Gives loaded cars a name the game shows and saves ("Kestrel (REV-8)"); cars already named are left alone. Main thread.
+	void NameRoadCars();
+	// Random paint on the cars this mod named, never on your own. Startup only.
+	void InstallCarPaint();
+	void ForgetPlayerCars();                         // main menu: the next world starts with its own record
+	// Summon of a garage car the game no longer has: a new one of the same type, same name. 0 = not remade.
+	unsigned RemakeGarageCar(unsigned old, double x, double y, double z, double heading);
+	bool ParkedOnPurpose(unsigned vehicle);  // left empty by choice: not recovered or reused as traffic
     void RestorePlayerTakeovers(const std::vector<unsigned>& vehicles);
     void RestorePlayerControl(fleetownershipstore::PlayerControl control);
     bool MoveVehicle(unsigned vehicle, double x, double y, double z, double heading);  // only while not in view

@@ -365,7 +365,7 @@ namespace scantarget
 		{
 			DropRoute();
 			vehicleflight::CancelScannerTrip();
-			notify::Show("Route cleared | holding position");
+			notify::Show("Route cleared");
 		}
 
 		std::string RouteName(const std::string& name, const char* fallback)
@@ -456,17 +456,16 @@ namespace scantarget
 			logger::Write("Target selection (tap): native form %08X handle %08X actor %08X combat %d", pick.form, pick.handle, g_pressedActor,
 				npcvehicles::IsInCombat(player) ? 1 : 0);
 			const auto& selected = g_pressedTarget;
-			if (!selected.valid) { notify::Show("Scanner marker: nothing to mark"); return; }
+			if (!selected.valid) { notify::Show("Nothing to mark. Aim at a place"); return; }
 			const Point q{selected.x, selected.y, selected.z, selected.name};
 			double left = 0, eta = 0;
 			if (g_haveCurrent && vehicleflight::ProgressFor(vehicleflight::OwnRoverId()).active && TripState(now, left, eta) && left > kArrivedNear && !g_routeCleared) {
 				g_chain.push_back(q);
 				logger::Write("Scanner marker: queued stop %zu at (%.0f, %.0f, %.0f)", g_chain.size()+1, q.x, q.y, q.z);
-				notify::Show("Marker queued (%zu stops)", g_chain.size()+1);
+				notify::Show("Stop added (%zu stops)", g_chain.size()+1);
 			} else if (PlaceMarker(q, "set at")) {
 				vehicleflight::RequestScannerTrip();
-				notify::Show(selected.name.empty() ? "Target selected | navigation started" : "Target: %s | navigation started", selected.name.c_str());
-			} else { notify::Show("Target could not be set"); return; }
+			} else { notify::Show("Could not set the target. Try again"); return; }
 			g_setAt = now; g_setDist = selected.dist; g_setEstimated = selected.estimated; g_setName = selected.name;
 		}
 
@@ -475,29 +474,28 @@ namespace scantarget
 		// on foot your vehicle guards it and defends from it, driving you fly there and hold (the route is replaced).
 		void Hold(bool driving, ULONGLONG now)
 		{
-			if (!g_pressedInScanner) { notify::Show("Aim with the scanner, then hold %s", bindings::Label(bindings::Action::Scanner, g_key).c_str()); return; }
+			if (!g_pressedInScanner) { notify::Show("Open the scanner, aim, then hold %s", bindings::Label(bindings::Action::Scanner, g_key).c_str()); return; }
 			const auto actor = RefById(g_pressedActor);
 			const auto pick = hoverui::ScannerPickContext();
 			logger::Write("Target selection (hold): native form %08X handle %08X actor %08X driving %d", pick.form, pick.handle, g_pressedActor, driving ? 1 : 0);
 			const bool aimedVehicle = g_pressedFocus && npcvehicles::IsVehicleRef(RefById(g_pressedFocus));
 			if (actor || aimedVehicle) {
-				const bool vehicle = aimedVehicle || npcvehicles::VehicleOf(actor);
-				if (npcvehicles::SetCombatFocus(actor ? g_pressedActor : g_pressedFocus)) { notify::Show(vehicle ? "Focus fire: that vehicle" : "Focus fire set"); return; }
+				if (npcvehicles::SetCombatFocus(actor ? g_pressedActor : g_pressedFocus)) { notify::Show("Focus fire set"); return; }
 				// A person who is not hostile: say so. A parked or friendly vehicle: the place it stands is held / guarded as before.
-				if (actor) { notify::Show("Focus fire: aim at a hostile person or a vehicle with a hostile driver"); return; }
+				if (actor) { notify::Show("No hostile target"); return; }
 			}
 			const auto& selected = g_pressedTarget;
-			if (!selected.valid) { notify::Show("Scanner marker: nothing to mark"); return; }
+			if (!selected.valid) { notify::Show("Nothing to mark. Aim at a place"); return; }
 			if (!driving) {
 				if (vehicleflight::SetGuardPoint(selected.x, selected.y)) notify::Show("Guard point set");
-				else notify::Show("Guard point unavailable");
+				else notify::Show("Can't guard there. Try another spot");
 				return;
 			}
 			g_chain.clear(); g_haveCurrent = false; g_routeCleared = false;
 			const Point q{selected.x, selected.y, selected.z, selected.name};
-			if (!PlaceMarker(q, "hold at")) { notify::Show("Target could not be set"); return; }
+			if (!PlaceMarker(q, "hold at")) { notify::Show("Could not set the target. Try again"); return; }
 			vehicleflight::RequestScannerTrip();
-			notify::Show("Route replaced | holding at the target");
+			notify::Show("New route: hold at that spot");
 			g_setAt = now; g_setDist = selected.dist; g_setEstimated = selected.estimated; g_setName = selected.name;
 		}
 	}
@@ -542,8 +540,7 @@ namespace scantarget
             else if(command==bindings::Action::GuardPoint){
                 Hold(driving,now);
             }else if(command==bindings::Action::FocusTarget){
-                const bool vehicle=saved.focus&&(npcvehicles::IsVehicleRef(RefById(saved.focus))||npcvehicles::VehicleOf(RefById(saved.focus)));
-                notify::Show(saved.focus&&npcvehicles::SetCombatFocus(saved.focus)?(vehicle?"Focus fire: that vehicle":"Focus fire set"):"Aim at a hostile person or a vehicle with a hostile driver");
+                notify::Show(saved.focus&&npcvehicles::SetCombatFocus(saved.focus)?"Focus fire set":"No hostile target");
             }else if(!driving&&scanner&&realvehicles::RecordingPlacements()){
                 const auto& point=saved.target;
                 if(command==bindings::Action::SavePlacement){
@@ -566,7 +563,7 @@ namespace scantarget
             if(cruiseKey&&driving){vehicleflight::ToggleCruise();if(vehicleflight::Cruising()){DropRoute();g_clearedAt=0;}}
         }
         if(bindings::Triggered(bindings::Action::ClearRoute))ClearRoute();
-        if(bindings::Triggered(bindings::Action::ClearFocus)){npcvehicles::SetCombatFocus(0);notify::Show("Focus cleared | automatic targeting");}
+        if(bindings::Triggered(bindings::Action::ClearFocus)){npcvehicles::SetCombatFocus(0);notify::Show("Focus fire off");}
 
 		if (!scanner) { hoverui::SetScan(""); return; }
 		char buf[256];
@@ -623,5 +620,14 @@ namespace scantarget
 		g_pois.clear();
 		g_poiHave = false;
 		g_poiAt = 0;
+	}
+	bool AimedPoint(double& x, double& y, double& z)
+	{
+		const uptr player = *reinterpret_cast<uptr*>(game::Base() + addr::kPlayerCharacterPtr);
+		if (!player) return false;
+		const Target t = Look(player, GetTickCount64());
+		if (!t.valid) return false;
+		x = t.x; y = t.y; z = t.z;
+		return true;
 	}
 }

@@ -1,7 +1,7 @@
 #pragma once
 // PF-1 (2026-11-21, user: "systems work but they're not performance grade"): the update's cost per part, measured in player
 // builds too. main_vehicle.cpp writes one "Performance:" line a minute through logger::Important (release builds keep those).
-// Parts are timed on the main thread (Scope); the energy plan's world gathering adds its time through the atomics.
+// Parts are timed on the main thread (Scope); the driving's world gathering adds its time through the atomics.
 #include <windows.h>
 #include <atomic>
 
@@ -12,7 +12,7 @@ enum Part : int { FlightSnapshot, FlightEnv, FlightPlayer, FlightRails, FlightPi
 
 inline double g_frame[kParts] = {};  // this update, ms (main thread only)
 
-// World gathering for the energy plan, ms since the last read (gather total; surface and its three pieces).
+// World gathering for the driving, ms since the last read (gather total; surface and its three pieces).
 inline std::atomic<double> g_gatherMs{0}, g_surfaceMs{0}, g_surfProvMs{0}, g_surfBoxMs{0}, g_surfReachMs{0};
 inline std::atomic<unsigned> g_gathers{0}, g_surfaceReused{0};
 // Planning passes this minute (main thread): by interval (<=50 ms, <=100 ms, slower), near cars out of view slowed to 10 Hz,

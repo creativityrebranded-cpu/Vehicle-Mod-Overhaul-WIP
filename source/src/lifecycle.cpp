@@ -27,11 +27,6 @@ thread_local std::uint64_t drainEpoch=0;
 thread_local bool retryCell=false,submitting=false;
 thread_local cellstream::Coordinator stream;
 thread_local cellstream::Schedule schedule;
-#ifdef FVO_STREAM_TRIAL
-constexpr bool nativeTrial=true;
-#else
-constexpr bool nativeTrial=false;
-#endif
 thread_local const char* tCurrentKey=nullptr;  // the request being submitted, for crash::Action
 std::atomic<unsigned long> coverThread{0};
 struct CoverStats { std::atomic<unsigned> ran{0},steps{0},busy{0},handed{0};std::atomic<long long> longestUs{0}; } stats;
@@ -113,8 +108,7 @@ bool EndTicket(const Ticket& ticket){
     schedule.Bind(ticket);
     return !ScreenUp()||streamEpoch.load()!=drainEpoch;
 }
-#ifdef FVO_STREAM_TRIAL
-// Boundary proposal only. Mode 1 as in PreloadExteriorCell 14207D460, after lock release.
+// Mode 1 as in PreloadExteriorCell 14207D460, after lock release.
 // Registration can contend. Do not submit from a service callback or a detached thread.
 bool Preload(cellstream::Key key){
     __try{
@@ -133,7 +127,6 @@ bool Preload(cellstream::Key key){
         return true;
     }__except(EXCEPTION_EXECUTE_HANDLER){return false;}
 }
-#endif
 bool CanProbe(){
     return !inCover&&GetCurrentThreadId()==coverThread.load()&&ScreenUp()&&
         drainEpoch==streamEpoch.load()&&*reinterpret_cast<volatile unsigned*>(game::Base()+kOwner)==0;
@@ -164,24 +157,23 @@ cellstream::Probe ProbeCell(const cellstream::Demand& d){
     }
 }
 bool SubmitCell(cellstream::Key key){
-#ifdef FVO_STREAM_TRIAL
     const auto start=SteadyMs();
     crash::Crumb("preload begin",int((unsigned(key.x)<<16)|(unsigned(key.y)&65535)));
+#ifndef FVO_RELEASE
     cellwatch::pending.store(cellwatch::Pack(cellwatch::Stage::Submit,key.x,key.y,GetTickCount64()));
+#endif
     const bool sent=Preload(key);
+#ifndef FVO_RELEASE
     cellwatch::pending.store(0);
+#endif
     crash::Crumb("preload end",sent);
     logger::Write("OBS system=world.cell event=%s grid=%d,%d world=%08X ms=%llu",sent?"submitted":"skipped",key.x,key.y,key.world,SteadyMs()-start);
     return sent;
-#else
-    (void)key;
-    return false;
-#endif
 }
 void DispatchCells(){
     submitting=true;
     const auto start=SteadyMs();
-    const auto probes=schedule.Drain(stream,nativeTrial,SteadyMs,CanProbe,ProbeCell,SubmitCell);
+    const auto probes=schedule.Drain(stream,true,SteadyMs,CanProbe,ProbeCell,SubmitCell);
     submitting=false;
     if(probes)logger::Write("OBS system=world.cell event=probe_batch count=%u ms=%llu paused=%d",probes,SteadyMs()-start,stream.Paused());
 }
@@ -220,7 +212,7 @@ std::uint64_t ReducedStepDetour(std::uintptr_t a,std::uintptr_t b,std::uintptr_t
 }
 }
 void InstallCover() {
-    logger::Write("OBS system=world.cell event=scheduler_init active_offgrid=%d probe_limit=8 budget_ms=2",nativeTrial);
+    logger::Write("OBS system=world.cell event=scheduler_init active_offgrid=1 probe_limit=8 budget_ms=2");
     static const std::uint8_t kPrologue[15]={0x48,0x89,0x5C,0x24,0x18,0x48,0x89,0x74,0x24,0x20,0x48,0x89,0x4C,0x24,0x08};
     void* original=nullptr;
     if(hook::Install(game::Base()+kReducedStep,kPrologue,sizeof(kPrologue),reinterpret_cast<void*>(&ReducedStepDetour),&original)) {
@@ -230,34 +222,6 @@ void InstallCover() {
 }
 bool InCover() {return inCover;}
 bool CoverOpen(){return inCover&&ScreenUp()&&streamEpoch.load()==drainEpoch;}
-#ifndef FVO_RELEASE
-void PrepareApproach(unsigned world,unsigned vehicle,float x,float y){
-    static thread_local std::uint64_t generation=0;
-    static thread_local std::array<cellstream::Key,3> offered{};
-    static thread_local unsigned count=0;
-    if(!CoverOpen()||!world||!nativeTrial||stream.Paused()||!cellgrid::Valid(x,y))return;
-    if(generation!=drainEpoch){generation=drainEpoch;count=0;}
-    const cellstream::Key key{world,cellgrid::Of(x),cellgrid::Of(y)};
-    for(unsigned i=0;i<count;i++)if(offered[i]==key)return;
-    if(count>=offered.size())return;
-    const auto issued=SteadyMs(),startEpoch=drainEpoch;
-    // Cover-only owner independent of the birth request. Never submitted to native service.
-    auto t=std::make_shared<Request>();
-    t->epoch=std::make_shared<Epoch>();t->generation=t->epoch->value.load();
-    t->deferred=true;
-    t->work=[=]()->std::uint64_t{
-        if(!CoverOpen()||startEpoch!=drainEpoch||stream.Paused()||SteadyMs()-issued>=1200)return 0;
-        const auto gate=ScheduleCell(world,x,y);
-        if(gate==CellGate::Deferred)return 0;
-        logger::Write("OBS system=traffic.road event=preparation vehicle=%08X world=%08X grid=%d,%d lookup_hint=%d elapsed_ms=%llu",
-            vehicle,world,key.x,key.y,gate==CellGate::Check,SteadyMs()-issued);
-        return 1;
-    };
-    t->state=Request::Queued;
-    cover.Add(t);offered[count++]=key;
-    logger::Write("OBS system=traffic.road event=approach vehicle=%08X world=%08X grid=%d,%d",vehicle,world,key.x,key.y);
-}
-#endif
 CellGate ScheduleCell(unsigned world,float x,float y,bool evicted){
     if(!CoverOpen())return CellGate::Refuse;
     const auto hint=schedule.Ask(world,x,y,evicted);

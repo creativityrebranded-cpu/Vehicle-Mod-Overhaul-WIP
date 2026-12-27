@@ -230,7 +230,7 @@ int main() {
         // Stage F: the thresholds are the car's own (Spec brake / hoverClear / climbRate / hoverAccel, wheelguard::reaction), not fixed metres.
         {
             const auto& k = a.car; const double tr = wheelguard::reaction;
-            Check(std::fabs(flightgear::HoldBelow(k) - k.brake * energyplan::kDt) < 1e-12, "stageF_hold_below_is_brake_times_plan_step");
+            Check(std::fabs(flightgear::HoldBelow(k) - k.brake * .2) < 1e-12, "stageF_hold_below_is_brake_times_plan_step");
             Check(std::fabs(flightgear::NearFloor(k) - (k.hoverClear + k.climbRate * k.climbRate / (2 * k.hoverAccel))) < 1e-12, "stageF_near_floor_from_hover_clear_and_climb");
             Check(std::fabs(flightgear::StopDistance(20, k.brake) - (400 / (2 * k.brake) + 20 * tr)) < 1e-12, "stageF_stop_distance_v2_over_2b_plus_v_tr");
             Check(std::fabs(flightgear::kDownHold - 2 * tr) < 1e-12, "stageF_down_hold_is_two_reactions");
@@ -244,8 +244,6 @@ int main() {
             f = a; f.floorGap = 6; Check(std::string_view(flightgear::Target(f).reason) != "near_floor", "stageF_6m_over_floor_clear_at_default_climb");
             f.car.climbRate = 9; Check(std::string_view(flightgear::Target(f).reason) == "near_floor", "stageF_faster_climb_widens_floor_zone");
         }
-        hoverfollow::Path path; path.count = 3; path.p[0] = { 0, 0, 0, 0, 0 }; path.p[1] = { .2, 0, 0, 0, .1 }; path.p[2] = { .4, 0, 0, 0, .3 };
-        Check(std::fabs(flightgear::PeakTurn(path) - 1.0) < 1e-9, "peak_turn_of_a_plan");
     }
     // ---- 9) standard rows are distinct per gear ----
     {

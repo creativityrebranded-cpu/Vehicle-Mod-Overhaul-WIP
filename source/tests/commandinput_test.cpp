@@ -14,6 +14,24 @@ int main(){
     }
     pads[std::size_t(Action::Boost)]=kLS;pads[std::size_t(Action::VerticalBoost)]=kY;
     pads[std::size_t(Action::DriverExit)]=kB;pads[std::size_t(Action::BoardPassenger)]=kA;pads[std::size_t(Action::PullDriver)]=kA;
+    // Double N opens the garage (2026-12-26): its first press must never also summon.
+    {
+        constexpr auto summon=std::size_t(Action::Summon),garage=std::size_t(Action::Garage);
+        const auto run=[&](std::initializer_list<std::pair<int,int>> presses,int& summons,int& garages,int& summonedAt){
+            commandinput::Frame f;summons=garages=0;summonedAt=-1;
+            for(int t=0;t<=2000;t+=10){
+                commandinput::Sample s;s.context=kCtxFoot;s.allowed=true;
+                for(const auto& p:presses)if(t>=p.first&&t<p.second)s.keys['N']=true;
+                f.Update(map,keys,pads,s,std::uint64_t(t)+1000);
+                if(f.triggered[summon]){++summons;summonedAt=t;}
+                if(f.triggered[garage])++garages;
+            }
+        };
+        int n=0,g=0,at=0;
+        run({{100,180},{300,380}},n,g,at);check(n==0&&g==1,"double N opens the garage and never summons");
+        run({{100,180},{470,900}},n,g,at);check(n==0&&g==1,"a held second press still only opens the garage");
+        run({{100,180}},n,g,at);check(n==1&&g==0&&at>=480,"single N summons only after the double-tap window");
+    }
     {
         check(keys[std::size_t(Action::NpcProfile)]==0x6F,"NPC profile default uses Numpad Divide");
         for(int key:keys)check(key!=0x78,"no command takes quickload by default");
@@ -99,7 +117,11 @@ int main(){
     check(clean,"complete default map has no conflicting commands");
     for(std::size_t i=0;i<commandinput::Count;++i)for(bool controller:{false,true}){
         const auto slots=DeviceSlots(map[i],controller,keys[i],pads[i]);
-        check(!slots.empty(),std::string("complete device: ")+kDefs[i].what+(controller?" pad":" keyboard"));
+        // Their keyboard jobs moved to the one follower key (2026-12-26); the follower key has no pad default yet.
+        const auto a=Action(i);
+        const bool retired=!controller&&(a==Action::Stance||a==Action::RecallEscorts||a==Action::CrewDrive||a==Action::ClearFocus);
+        const bool noPad=controller&&(a==Action::Garage||a==Action::FollowerOrder||a==Action::FollowerStance||a==Action::FollowerCome);
+        check(!slots.empty()||retired||noPad,std::string("complete device: ")+kDefs[i].what+(controller?" pad":" keyboard"));
         for(const auto& slot:slots){
             const auto& alt=map[i][slot.index];
             for(unsigned c=1;c<=kCtxEditor;c<<=1){

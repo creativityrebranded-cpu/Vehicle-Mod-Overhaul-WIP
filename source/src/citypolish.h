@@ -1,7 +1,7 @@
 #pragma once
 // Production City Polish, Time-of-Day Rhythm, Lights Intent, Gap-Aware Lift-Off & Self-Heal Watchdog (2026-11-24):
 // Pure, zero-dependency helpers that keep ambient traffic calm, readable, and self-healing over multi-hour sessions.
-// Single-arbiter safe: every helper only produces intents/timings; never writes vehicle physics or bypasses energyplan.h.
+// Single-arbiter safe: every helper only produces intents/timings; never writes vehicle physics or bypasses drivedesk.h.
 #include <algorithm>
 #include <cmath>
 #include <cstdint>

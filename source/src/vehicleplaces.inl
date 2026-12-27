@@ -32,7 +32,7 @@ void KeepPlaces(const game::Vec3& me) {
 				g_drivenSpots[(llround(x / 10.0) << 40) ^ (llround(y / 10.0) << 16) ^ (llround(z / 10.0) & 0xFFFF)] = { float(x), float(y), float(z) };
 			continue;
 		}
-		if (npcvehicles::UsesVehicle(id) || FleetRailListed(id)) continue;  // a routed car is never parked, restored or moved to a place
+		if (npcvehicles::UsesVehicle(id) || FleetRailListed(id) || trafficpool::PlayersCar(id)) continue;  // the player's car stays where it is left  // a routed car is never parked, restored or moved to a place
 		const auto ref = reinterpret_cast<std::uintptr_t (*)(std::uint32_t)>(game::Base() + addr::kLookupFormById)(id);
 		if (!ref) continue;
 		const bool held = vehiclediag::BirthHeld(id);
@@ -44,7 +44,13 @@ void KeepPlaces(const game::Vec3& me) {
 			if (!environment::GroundAt(id, x, y, z + 2.0, z - 60.0, under) || !environment::GroundAt(id, x, y, z + 30.0, z + 0.5, over)) continue;  // pending
 			wet = (over.hit && over.water) || (under.hit && under.water && under.z > z - 1.5);
 			floating = under.hit && z - under.z > 4.0;
-			grounded = under.hit && !under.water && std::fabs(z - under.z) < 2.5;
+			// A car rests with its origin 0.07 to 0.3 m over the ground, whatever its size (fieldgate::kOriginAbove). 2.5 m took a hanging car for a parked one.
+			const double up = under.hit ? z - under.z - fieldgate::kOriginAbove : 0.0;
+			grounded = under.hit && !under.water && up > -0.8 && up < 0.5;
+			static std::map<std::uint32_t, bool> hanging;
+			const bool hangs = under.hit && !under.water && speed < 0.5 && up >= 0.5;
+			if (hangs && !hanging[id]) logger::Write("OBS system=vehicle.place vehicle=%08X event=hanging above=%.2f z=%.2f ground=%.2f held=%d away=%.0f", id, up, z, under.z, int(held), away);
+			hanging[id] = hangs;
 		}
 		if (grounded && !wet && !sunk && speed < 0.5) {
 			flightsave::SetPlace(id, x, y, z, At<game::Vec3>(ref, off::kRefRotation).z);

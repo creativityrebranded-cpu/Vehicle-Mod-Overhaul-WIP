@@ -21,6 +21,8 @@ namespace inputgate
     // Ordered fresh native button presses; low bit pad, upper bits sequence.
     std::uint64_t LastDevicePress();
 	unsigned TakeBlockedCount();             // events blocked since the last call (for the log)
+	// Follower orders (2026-12-26): while armed, the game's scanner button opens the scanner on a short press (at release);
+	// a longer hold never reaches the game. HeldMs = how long it is down now; TakeRelease = the length of a finished hold.
 	// The map route editor (routeedit.cpp, 2026-10-29, the user: "during f7 normal map interactions should be disallowed"):
 	// call every frame while it is open on the local map; for the next 300 ms the map gets no left mouse button and no keys
 	// but Tab / Esc (leave the map) and W A S D / arrows (pan), nor the D-pad (the editor's height levels). The wheel, right and

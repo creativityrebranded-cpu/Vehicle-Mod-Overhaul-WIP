@@ -1,5 +1,7 @@
 #pragma once
 #include <cstdint>
+#include <string>
+#include <vector>
 
 // Saved hover (2026-11-17): a save made while the player hovers keeps a small record, FlightStates\<save>.txt next to
 // FVO's settings, and loading that save turns the hover back on at the same spot instead of letting the vehicle drop.
@@ -7,7 +9,16 @@
 // installed only with the addon since 1.2.1) load exactly as before.
 namespace flightsave {
 // vehicleflight::PlayerTick, main thread: the player's own manual hover now (vehicle 0 = not hovering).
-void Publish(std::uint32_t vehicle, float z, int gear);
+void Publish(std::uint32_t vehicle, float x, float y, float z, int gear);
+// Continuity (2026-12-26, the user: "all things that would need saving to ensure continuity"): other modules keep their
+// own lines ("tag=...") in the same per-save record. Section: main thread, what is true now ("" = nothing). Loaded: the
+// loaded save's lines of that tag, once the load has finished; `generation` tells one load from the next.
+void Section(const char* tag, const std::string& lines);
+bool Loaded(const char* tag, unsigned& generation, std::vector<std::string>& values);
+bool Ready();  // false while a save is loading: the record is the save's then, not yet anybody's to write
+void OnLoaded();  // the game's load routine returned
+// Back at the main menu: nothing of the world just left is true for the next one. A new game then starts with no record.
+void Forget();
 // SaveGame hook, before the game writes the save: record (or remove) this save's hover.
 void OnSave(const char* saveName);
 // LoadGame hook, before the game loads: forget the old world's hover and read this save's record as a request.

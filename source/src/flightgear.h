@@ -9,8 +9,6 @@
 // The row itself is carcap::Flight (the one car record). Pure: no game calls, no globals, no logging. Tests: tests/flightgear_test.cpp.
 #include "bicycle.h"
 #include "carcap.h"
-#include "energyplan.h"
-#include "hoverfollow.h"
 #include "wheelguard.h"
 #include <algorithm>
 #include <cmath>
@@ -26,24 +24,14 @@ inline double SideLeak(const carcap::FlightRow& r, double side, double hSpeed) {
     return past * r.sideGain;
 }
 
-// ---- The committed plan's sharpest turn (rad/s): the largest heading change per second between its points ----
-inline double PeakTurn(const hoverfollow::Path& p) {
-    double peak = 0;
-    for (int i = 1; i < p.count; ++i) {
-        const double dt = p.p[i].t - p.p[i - 1].t;
-        if (dt > 1e-6) peak = std::max(peak, std::fabs(hoverfollow::Wrap(p.p[i].heading - p.p[i - 1].heading)) / dt);
-    }
-    return peak;
-}
-
 // ---- FG-1: the autopilot's flight gear ----
 // Gear thresholds, generated from the car (bicycle::Spec: brake, hoverClear, climbRate, hoverAccel) and the controller reaction t_r
 // (wheelguard::reaction). Replaces kNearFloor 3 m, kNearArrival 15 m, kNearObstacle 20 m, kHoldBelow 1 m/s, kLongLeg 200 m, kDownHold .4 s.
 constexpr double kReaction = wheelguard::reaction;
 // Distance the car needs to stop from speed v: braking v^2 / (2 b) plus the distance covered while the controller replaces its command.
 inline double StopDistance(double v, double brake) { v = std::fabs(v); return v * v / (2.0 * std::max(.1, brake)) + v * kReaction; }
-// A plan this slow holds its spot: the speed the brakes stop within one plan step (the same bottom rung as energyplan::SpeedRungs).
-inline double HoldBelow(const bicycle::Spec& k) { return k.brake * energyplan::kDt; }
+// A car this slow holds its spot: the speed the brakes stop within .2 s.
+inline double HoldBelow(const bicycle::Spec& k) { return k.brake * .2; }
 // Near the floor: the hover height plus the height the climb still carries it while the lift answers (climbRate^2 / (2 accel)).
 inline double NearFloor(const bicycle::Spec& k) { return k.hoverClear + k.climbRate * k.climbRate / (2.0 * std::max(.1, k.hoverAccel)); }
 // Straight share: CHOSEN RESOLUTION, no physical derivation. A plan whose sharpest turn asks under this share of the gear's lateral is
@@ -65,7 +53,7 @@ struct Ask {
     double speed = 0;            // m/s now
     double peakTurn = 0;         // rad/s: the committed plan's sharpest turn
     double lateral[5] = { 0, 0, 0, 0, 0 };  // m/s^2 the hull holds in gears 1-4 (hulllogic::Flight per gear)
-    bicycle::Spec car;           // the car's own numbers (the spec the energy plan plans with): brake, hoverClear, climbRate, hoverAccel
+    bicycle::Spec car;           // the car's own numbers (the spec the driving plans with): brake, hoverClear, climbRate, hoverAccel
 };
 struct Pick { int gear = 1; const char* reason = ""; double need = 0; };
 inline Pick Target(const Ask& a) {

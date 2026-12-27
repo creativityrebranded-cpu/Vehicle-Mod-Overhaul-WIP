@@ -101,7 +101,7 @@ int main()
         Input in = Base(60); in.foe.heading = 1.6; Mind m;
         check(Run(in, m, s) == State::Circle, "stage 2, close and side-on: circle");
         Plan p = Steer(in, m, s);
-        check(p.aim && !std::isnan(p.strafe) && m.radius >= kCircleMin && m.radius <= kCircleMax, "the circle keeps the nose on it at 40-80 m");
+        check(p.aim && m.radius >= kCircleMin && m.radius <= kCircleMax, "the circle keeps the nose on it at 40-80 m");
         const int side = m.side;
         in.now = m.nextFlip; Steer(in, m, s);
         check(m.side == -side, "the circle changes direction after 3-6 s");

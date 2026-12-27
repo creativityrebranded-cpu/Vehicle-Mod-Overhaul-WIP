@@ -164,6 +164,8 @@ namespace addr
 	// 141E8A9F0..141E8AA01: primary vptr at state+0 is 4C28740; 4C28728 is secondary at state+0x58.
 	inline constexpr std::uint32_t kVehicleCameraStateVtbl = 0x04C28740;
 	inline constexpr std::uint32_t kVehicleFirstPersonMinPitch = 0x05F07540; // degrees; registered by 140153F20, clamped in 140FB4D80
+	inline constexpr std::uint32_t kVehicleFirstPersonMaxAbsYaw = 0x05F07500; // degrees to each side; read by 140FB4D80
+	inline constexpr std::uint32_t kVehicleFirstPersonAimMaxAbsYaw = 0x05F07520; // the same while aiming
 	inline constexpr std::uint32_t kVehicleFirstPersonMaxPitch = 0x05F07560; // degrees; registered by 140153F50 (stock +15 downward)
 	inline constexpr std::uint32_t kForceThirdPerson = 0x01E8C840;  // (camera): Papyrus Game.ForceThirdPerson
 	inline constexpr std::uint32_t kLookHandlerVtbl = 0x04C41F28;    // PlayerControls::LookHandler::vftable; [6] +0x30 = mouse
@@ -181,6 +183,9 @@ namespace addr
 	inline constexpr std::uint32_t kRefRelease = 0x00384600;          // (ref): drop one reference
 	inline constexpr std::uint32_t kExitPilotSeat = 0x0155C7A0;       // console ExitPilotSeat executor (no arguments used)
 	inline constexpr std::uint32_t kCloneCopyType = 0x05E7A424;       // uint32 global: default copy type for NiCloningProcess (set at runtime)
+	// NiNode* (TESObjectREFR* vehicle, BGSKeyword* seat): the vehicle's seat marker node, built under its 3D from the base form's
+	// seat entry if it is not there yet; the game calls it (FUN_1412B37D0) to place a real driver (decompile + disasm 2026-12-26).
+	inline constexpr std::uint32_t kSeatMarkerNode = 0x012B2510;
 	inline constexpr std::uint32_t kCloneScale = 0x04F044E8;          // float constant 1.0 used as the cloning scale
 
 	inline constexpr std::uint32_t kCachedTerrainHeight = 0x0057E840;  // (unused, float* xy, float* height) -> byte: the active terrain's cached heightfield, false outside its window

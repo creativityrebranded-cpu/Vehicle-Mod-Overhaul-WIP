@@ -2,21 +2,22 @@
 // One car (D2, 2026-11-19, design rule "one car"): every number about what THIS car can do comes from this one record. Before it, the
 // sensors and the plan each kept their own: the step/climb height was 0.25 (World surface Judge), 0.35 (Plan bicycle), 0.4 (radar floor
 // rule) and 0.5 (lane volume pass height), so a 0.25-0.5 m lip blocked or passed by which sensor saw it; the steepest grade was 0.7 (surface)
-// and 1.0 (energy plan); the sideways grip was 3.0 x grip (energy plan), 3.5 (bend cap BC-1, tracking TK-1) and 6 (steering cap ST-1, corner
+// and 1.0 (driving); the sideways grip was 3.0 x grip (driving), 3.5 (bend cap BC-1, tracking TK-1) and 6 (steering cap ST-1, corner
 // forces CF-1, the latter without the gear's grip).
 //
 //   climb       - the highest edge a wheel rolls over: half a tyre (0.35 m, the planner's own number). Over it the car meets a face.
 //   MaxGrade    - the steepest grade (rise / run) the wheels climb: the lower of the friction limit (mu x the gear's grip x the planner's
 //                 safety share) and the grade the engine pulls (SR-1). Gravity's strength cancels out of the friction limit.
 //   PlanLat     - the sideways acceleration the PLAN counts on in a turn (comfort, with margin under the tyres): 3.0 m/s^2 x the gear's grip
-//                 (clamped 0.5-3). 3.0 is the energy plan's own number (the sole decider since 2026-11-14): its rollouts already turn within
+//                 (clamped 0.5-3). 3.0 is the driving's own number (the sole decider since 2026-11-14): its rollouts already turn within
 //                 it, so a speed cap above it (BC-1's 3.5) never limited anything the plan asked, and a tracking cap (TK-1) at the same number
 //                 flags exactly the turns the plan would not have asked for.
 //   TyreLat     - the physical tyre limit: 6 m/s^2 x the gear's grip (at least a quarter): the steering cap (ST-1) and the corner forces'
 //                 turning target (CF-1) never ask for more.
 // grip: the gear's tyre grip multiplier (wheelgrip::PlanGrip; 1 = the game's own tyres, gear 3).
-// Pure: no game calls, no globals, no logging. Tests: tests/surface_test.cpp, tests/energyplan_test.cpp.
+// Pure: no game calls, no globals, no logging. Tests: tests/surface_test.cpp.
 #include <algorithm>
+#include <cmath>
 
 namespace carcap {
 struct Car {
@@ -31,6 +32,69 @@ struct Car {
     constexpr double TyreLat(double grip) const { return tyreLat * std::max(.25, grip); }
 };
 inline constexpr Car kCar{};
+
+// What the GAME says this car can do, read from its own vehicle data (engine, gearbox, brakes, wheels, mass), so any vehicle with any
+// values is covered. Engine formula from the game's step FUN_1430A24A0; brake per wheel FUN_1430A1870.
+struct Drive {
+    static constexpr int kGears = 10;
+    double mass = 0, radius = 0, friction = 1;                       // kg, m (driven wheels), tyre friction
+    double minRpm = 0, optRpm = 0, maxRpm = 0, maxTorque = 0;
+    double torqueAtMin = 1, torqueAtMax = 1, dragAtMin = 0, dragAtOpt = 0, dragAtMax = 0;
+    double primary = 0, reverse = 0, share = 0, brakeTorque = 0;     // share: sum of the wheels' torque ratios
+    double gear[kGears] = {}; int gears = 0;
+    double shiftDown = 0, shiftUp = 0, shiftDelay = 0;              // gearbox: rpm to change down / up, s without drive
+    bool Valid() const {
+        return mass > 1 && radius > .05 && radius < 5 && maxTorque >= 1 && maxTorque < 1e6 && minRpm >= 0 && optRpm > minRpm &&
+               maxRpm > optRpm && primary > 0 && shiftUp > shiftDown && shiftDown >= 0 && shiftDelay >= 0 && share > 0 && share <= 16 && gears > 0 && gears <= kGears && brakeTorque > 0;
+    }
+    double Rpm(double speed, double ratio) const { return std::fabs(speed) / (6.283185307 * radius) * 60.0 * ratio * primary; }
+    // N at the wheels from the engine in this ratio with the pedal at [0, 1]: torque x pedal less the engine's own drag (FUN_1430A24A0).
+    double Drive_(double speed, double ratio, double pedal) const {
+        double rpm = Rpm(speed, ratio);
+        if (rpm > maxRpm) pedal = 0;
+        rpm = std::clamp(rpm, minRpm, maxRpm);
+        const bool low = rpm < optRpm;
+        const double x = (rpm - optRpm) / ((low ? minRpm : maxRpm) - optRpm);
+        const double torque = ((low ? torqueAtMin : torqueAtMax) - 1.0) * x * x + 1.0;
+        const double drag = ((low ? dragAtMin : dragAtMax) - dragAtOpt) * x + dragAtOpt;
+        return (torque * pedal - drag) * maxTorque * ratio * primary * share / radius;
+    }
+    // One step of the car's speed (signed m/s) toward `target`, as the game does it: the gearbox changes on rpm and gives no drive while
+    // it does (FUN_1430A5850), the pedal is proportional to the speed missing, brakes and engine drag act together, the tyres limit the
+    // whole. `along`: gravity pulling backward along the nose (m/s^2). gear < 0: not known yet, take the one the speed calls for.
+    double Advance(double speed, double target, int& gearNow, double& wait, double dt, double along = 0, double g = 9.81) const {
+        const double dir = speed < -.01 || (speed <= .01 && target < 0) ? -1.0 : 1.0, s = std::max(0.0, dir * speed);
+        const double pedal = std::clamp(dir * target - s, -1.0, 1.0);
+        double ratio = std::fabs(reverse);
+        if (dir > 0) {
+            if (gearNow < 0 || gearNow >= gears) { gearNow = 0; wait = 0; while (gearNow + 1 < gears && Rpm(s, gear[gearNow]) > shiftUp) ++gearNow; }
+            else {
+                wait = std::max(0.0, wait - dt);
+                if (Rpm(s, gear[gearNow]) < shiftDown && gearNow > 0) { --gearNow; wait = shiftDelay; }
+                if (Rpm(s, gear[gearNow]) > shiftUp && gearNow + 1 < gears) { ++gearNow; wait = shiftDelay; }
+            }
+            ratio = gear[gearNow];
+        }
+        double force = wait > 0 ? 0.0 : Drive_(s, ratio, std::max(0.0, pedal));
+        force += std::min(0.0, pedal) * brakeTorque / radius;
+        force = std::clamp(force, -friction * mass * g, friction * mass * g);
+        return dir * std::max(0.0, s + (force / mass - dir * along) * dt);
+    }
+    // m/s^2 flat out at this speed: the best gear (the game's automatic box changes near there), never more than the tyres put down.
+    double Accel(double speed, double g = 9.81) const {
+        if (!Valid()) return 0;
+        double best = 0;
+        for (int i = 0; i < gears; ++i) {
+            if (!(gear[i] > 0) || Rpm(speed, gear[i]) > maxRpm) continue;  // over the limiter in this gear
+            best = std::max(best, Drive_(speed, gear[i], 1.0) / mass);
+        }
+        return std::min(best, friction * g);
+    }
+    double Brake(double g = 9.81) const { return Valid() ? std::min(brakeTorque / radius / mass, friction * g) : 0; }
+    double SpeedAt(double ratio) const { return Valid() && ratio > 0 ? maxRpm / (ratio * primary) * 6.283185307 * radius / 60.0 : 0; }
+    double Top() const { double k = 0; for (int i = 0; i < gears; ++i) if (gear[i] > 0 && (k == 0 || gear[i] < k)) k = gear[i]; return SpeedAt(k); }
+    double ReverseTop() const { return SpeedAt(std::fabs(reverse)); }
+};
 
 // ---- Flight (FC-1, 2026-11-19, work/flight-gears/DESIGN.md; the user's decisions: body-axis thrusters, both hover models, build) ----
 // The craft's per-gear flight handling: the ONE row the physical VTOL (vtol::Solve), the standard hover (its spin and velocity write),

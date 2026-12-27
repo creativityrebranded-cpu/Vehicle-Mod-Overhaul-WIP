@@ -1,4 +1,7 @@
 #include "passenger.h"
+#include "trafficpool.h"
+#include "flightsave.h"
+#include "vehiclerecord.h"
 #include "extralock.h"
 #include "inputgate.h"
 #include "bindings.h"
@@ -210,7 +213,7 @@ namespace passenger
                     logger::Write("Passenger: you asked to get out of %08X while it moves: %s; out once it is at rest", id, ended ? "its trip ended" : "no trip to end");
                     notify::Show("Stopping to let you out");
                 }
-                else if (!asked) notify::Show("Waiting for a safe drop-off site");
+                else if (!asked) notify::Show("No safe spot to get out yet. Wait");
                 return;
             }
             g_exitPending = false;
@@ -220,7 +223,6 @@ namespace passenger
 			const bool out = EndSeat(player);
 			const bool placed = vehicle && PlaceBeside(player, vehicle, !safe);
 			logger::Write("Passenger: out of %08X (%s) -> %s, %s", id, why, out ? "seat ended" : "seat end FAILED", placed ? (safe ? "set beside it" : "no free side: set on its roof") : "not moved");
-			notify::Show("Passenger: out");
 		}
 
 		void ControlOff(const char* why)
@@ -228,7 +230,6 @@ namespace passenger
 			if (!g_ctrl.on) return;
 			g_ctrl = Control{};
 			logger::Write("Passenger: your control of the vehicle ended (%s)", why);
-			notify::Show("The driver has control");
 		}
 		// One command a frame while you drive from the passenger seat (the command lasts 250 ms: if this stops, the autopilot resumes).
 		void ControlTick(uptr vehicle, std::uint32_t id)
@@ -302,7 +303,7 @@ namespace passenger
 			}
 			const uptr vehicle = NpcVehicleNear(player);
 			if (!vehicle) {
-				notify::Show("No NPC vehicle near you");
+				notify::Show("No vehicle near you");
 				logger::Write("Passenger: no vehicle an NPC is flying within %.0f m", kReach);
 				return;
 			}
@@ -312,10 +313,11 @@ namespace passenger
 		// The companion seat of `vehicle` (any occupied vehicle: a gang driver, a job, a hijacker).
 		void BoardTo(uptr player, uptr vehicle)
 		{
-			if (!npcvehicles::RequestPassengerBoard(player, vehicle)) notify::Show("Passenger: could not start boarding");
+			if (!npcvehicles::RequestPassengerBoard(player, vehicle)) notify::Show("Could not get in. Try again");
 		}
 	}
 	std::uint32_t RidingVehicle() { return g_riding.load(); }
+	bool ExitPending() { return g_exitPending; }  // asked to get out while it moves
 	bool Controlling() { return g_riding.load() && g_ctrl.on; }
 	std::uintptr_t PassengerSeatKeyword(std::uintptr_t vehicle) { return vehicle ? PassengerSeat(vehicle) : 0; }
 	bool FinishPassengerSeat(std::uintptr_t player, std::uintptr_t vehicle)
@@ -338,7 +340,6 @@ namespace passenger
 		if (!link || VehicleOf(player) != vehicle || SeatOf(player) != static_cast<std::intptr_t>(seat)) { g_riding = 0; return false; }
 		g_arrived = false; g_nearSince = 0;
 		g_lead = 50.0;
-		notify::Show("Passenger");
 		npcvehicles::AdoptDriver(vehicle);
 		return true;
 	}
@@ -393,10 +394,69 @@ namespace passenger
 		}
 	}
 
+	// Continuity (2026-12-26, the user saved as a passenger and came back at the wheel, the car stopped): the ride is kept in
+	// the save's record and put back: your seat, the driver at the wheel, and your control of it if you had it.
+	namespace {
+		struct Ride { std::uint32_t vehicle = 0, driver = 0; int on = 0, travel = 0, gear = 2; ULONGLONG since = 0, step = 0; int phase = 0; } g_resume;
+		unsigned g_rideLoad = 0;
+		std::string RideLine(std::uint32_t driver, int on, int travel, int gear) {
+			char line[96]; std::snprintf(line, sizeof line, "%08X,%d,%d,%d", driver, on, travel, gear); return line;
+		}
+		void RideContinuity(uptr player) {
+			if (!flightsave::Ready()) return;
+			std::vector<std::string> saved;
+			if (flightsave::Loaded("ride", g_rideLoad, saved)) {
+				g_resume = {};
+				unsigned v = 0, d = 0; int on = 0, travel = 0, gear = 2;
+				std::string how;
+				{ std::lock_guard record(vehiclerecord::Lock()); v = vehiclerecord::Records().Ridden(how); }
+				if (v && std::sscanf(how.c_str(), "%X,%d,%d,%d", &d, &on, &travel, &gear) == 4 && gear >= 1 && gear <= 4 && travel >= 0 && travel <= 2)
+					g_resume = { v, d, on, travel, gear, GetTickCount64(), 0, 0 };
+			}
+			if (g_resume.vehicle) {
+				{   // the record moves with a car the load renumbered
+					std::string how; std::lock_guard record(vehiclerecord::Lock());
+					if (const auto v = vehiclerecord::Records().Ridden(how)) g_resume.vehicle = v;
+				}
+				const ULONGLONG now = GetTickCount64();
+				const uptr vehicle = RefById(g_resume.vehicle);
+				auto end = [&](const char* how) {
+					logger::Write("OBS system=continuity.ride vehicle=%08X event=%s control=%d travel=%d gear=%d", g_resume.vehicle, how, g_resume.on, g_resume.travel, g_resume.gear);
+					g_resume = {};
+				};
+				if (now - g_resume.since > 30000) end("gave_up");
+				else if (vehicle && now - g_resume.step >= 500) {
+					g_resume.step = now;
+					const uptr in = VehicleOf(player);
+					if (g_riding.load() == g_resume.vehicle && in == vehicle) {
+						if (!npcvehicles::PilotFor(g_resume.vehicle)) npcvehicles::AdoptDriver(vehicle);
+						if (g_resume.on) { g_ctrl = Control{}; g_ctrl.on = true; g_ctrl.travel = g_resume.travel; g_ctrl.gear = g_resume.gear; }
+						end("restored");
+					}
+					else if (in == vehicle) EndSeat(player);        // out of the driver's seat first
+					else if (in) end("skipped_you_are_elsewhere");
+					else {
+						const uptr driver = RefById(g_resume.driver);
+						if (driver && VehicleOf(driver) != vehicle && g_resume.phase++ < 4) npcvehicles::SeatDriver(driver, vehicle);
+						else FinishPassengerSeat(player, vehicle);
+					}
+				}
+			}
+			const std::uint32_t riding = g_riding.load();
+			const std::uint32_t in = g_resume.vehicle ? g_resume.vehicle : riding;
+			const std::string how = g_resume.vehicle ? RideLine(g_resume.driver, g_resume.on, g_resume.travel, g_resume.gear)
+				: riding ? RideLine(npcvehicles::VehicleDriverId(riding), g_ctrl.on ? 1 : 0, g_ctrl.travel, g_ctrl.gear) : std::string();
+			std::lock_guard record(vehiclerecord::Lock()); vehiclerecord::Records().Ride(in, how);
+		}
+	}
+
+	bool RidePending(std::uint32_t vehicle) { return vehicle && g_resume.vehicle && (g_resume.vehicle == vehicle || !RefById(g_resume.vehicle)); }
+
 	void Tick()
 	{
 		const uptr player = Ptr(addr::kPlayerCharacterPtr);
 		if (!player) return;
+		RideContinuity(player);
 
         const bool press=bindings::Triggered(bindings::Action::RideAlong);
         const bool toggle=bindings::Triggered(bindings::Action::PassengerExit);  // G in the passenger seat: take / give back control
@@ -430,7 +490,7 @@ namespace passenger
             // One binding in both directions. The passenger never changes seats.
             if(toggle&&Focused()){
                 if(g_ctrl.on)ControlOff("control back to the driver");
-                else if(npcvehicles::PilotFor(riding)||npcvehicles::HasDriver(riding)){g_ctrl=Control{};g_ctrl.on=true;logger::Write("Passenger: you take control of %08X",riding);notify::Show("You have control");}
+                else if(npcvehicles::PilotFor(riding)||npcvehicles::HasDriver(riding)){g_ctrl=Control{};g_ctrl.on=true;logger::Write("Passenger: you take control of %08X",riding);}
                 else logger::Write("Passenger: nobody drives %08X; nothing to take",riding);
             }
             if (g_exitPending) {

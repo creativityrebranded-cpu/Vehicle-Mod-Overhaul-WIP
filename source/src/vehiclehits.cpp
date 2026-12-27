@@ -1,4 +1,6 @@
 #include "vehiclehits.h"
+#include "vehiclerecord.h"
+#include "flightsave.h"
 #include "features.h"
 
 #include "addresses.h"
@@ -12,7 +14,10 @@
 #include "weapondamage.h"
 #include "combat_relations.h"
 #include "environment.h"
+#include <unordered_map>
+#include <utility>
 #include "healthlogic.h"
+namespace vehiclehits { namespace { std::unordered_map<std::uint32_t, healthlogic::ChassisCare> g_chassisCare; std::unordered_map<std::uint64_t, healthlogic::AilCare> g_ailCare; } }  // main thread only
 
 #include <Windows.h>
 #include <ShlObj.h>
@@ -87,9 +92,7 @@ namespace vehiclehits
         Proj g_live[kMax];                                  // main thread
 		int g_liveCount = 0;
 
-		struct Damage { std::uint32_t id = 0, lastDriver = 0; float damage = 0, wreckZ=0; ULONGLONG lastHit = 0, lastHeal = 0, quietSince = 0, wreckRenew = 0, wreckAt=0; unsigned hits = 0,fallSamples=0; bool wrecked = false;
-			int lastSide = 0; std::uint32_t lastShooter = 0; };
-		std::unordered_map<std::uint32_t, Damage> g_dmg;
+		using Damage = vehiclerecord::Hurt;  // a vehicle's damage is on its record
 
 		bool g_iniRead = false;
 		float g_hitDamage = 20.0f, g_weaponScale = 1.0f, g_limitIni = 0.0f, g_playerHealth = 0.0f, g_vehicleHealth = 300.0f, g_driverShare = 0.25f, g_ramCap = 0.35f, g_shotCap = 0.20f;
@@ -434,11 +437,18 @@ namespace vehiclehits
 		Damage* DamageFor(std::uint32_t id, bool create)
 		{
 			if (!id) return nullptr;
-			const auto found = g_dmg.find(id);
-			if (found != g_dmg.end()) return &found->second;
-			if (!create) return nullptr;
-			auto& record = g_dmg[id]; record.id = id;
-			return &record;
+			std::lock_guard record(vehiclerecord::Lock());
+			if (create) return &vehiclerecord::Records().At(id).hurt;
+			auto* car = vehiclerecord::Records().Find(id);
+			return car && (car->hurt.amount > 0 || car->hurt.lastHit) ? &car->hurt : nullptr;  // never hit: nothing to tell
+		}
+
+		std::vector<std::uint32_t> Hurting()
+		{
+			std::lock_guard record(vehiclerecord::Lock());
+			std::vector<std::uint32_t> ids;
+			for (const auto& [id, car] : vehiclerecord::Records().cars) if (car.hurt.amount > 0) ids.push_back(id);
+			return ids;
 		}
 
 		int ShooterSide(const Proj& pr)
@@ -465,8 +475,8 @@ namespace vehiclehits
 			if (npcvehicles::VehicleFriendlyToShooter(v.ref, by ? by : attacker)) return;
 			Damage* d = DamageFor(v.formId, true);
 			const float limit = Limit();
-			const float dealt = std::min(amount, std::max(0.0f, limit - d->damage));
-			d->damage += dealt;
+			const float dealt = std::min(amount, std::max(0.0f, limit - d->amount));
+			d->amount += dealt;
 			d->lastHit = now;
 			d->quietSince = now;
 			d->lastHeal = now;
@@ -475,9 +485,9 @@ namespace vehiclehits
 			d->lastShooter = by;
 			++d->hits;
 			++g_hitsTotal;
-			logger::Write("Vehicle hits: %08X hit by %s from %08X: damage %.3f (health %.3f / %.0f), driver %08X", v.formId, what, by, dealt, limit - d->damage, limit, d->lastDriver);
+			logger::Write("Vehicle hits: %08X hit by %s from %08X: damage %.3f (health %.3f / %.0f), driver %08X", v.formId, what, by, dealt, limit - d->amount, limit, d->lastDriver);
 			if (dealt > 0.0f) DriverShare(v,dealt,attacker?attacker:ShooterActorId(by));
-			if (d->damage < limit || d->wrecked) return;
+			if (d->amount < limit || d->wrecked) return;
 			const bool own = v.formId == vehicleflight::OwnRoverId();
 			d->wrecked = true;
 			d->wreckAt=now;d->wreckZ=v.pos[2];d->fallSamples=0;
@@ -487,9 +497,8 @@ namespace vehiclehits
 			vehicleflight::DisableAutopilot(v.formId, unsigned(kWreckRenewMs + 5000), "wrecked");
 			vcontract::ExitRequest eject;
 			eject.mode = vcontract::ExitMode::Eject; eject.waitLanded = true; eject.timeoutMs = 12000;  // ride the wreck down, out at rest
-			npcvehicles::UnloadVehicle(v.ref, eject, true);
+			if (v.ref) npcvehicles::UnloadVehicle(v.ref, eject, true);  // a copy has no one to eject yet
 			npcvehicles::WitnessCrash(v.pos[0], v.pos[1], v.pos[2], "a vehicle wrecked");
-			if (own) notify::Show("Your vehicle is wrecked: it repairs itself slowly");
 		}
 
 		void Hit(const world::VehicleInfo& v, const Proj& pr, ULONGLONG now)
@@ -558,6 +567,7 @@ namespace vehiclehits
 
 	namespace { void EnemyBarTick(const world::Snapshot& snap, bool haveVehicles); }  // below, with the enemy bar hook
 
+
 	void Tick()
 	{
 		ReadIni();
@@ -599,7 +609,7 @@ namespace vehiclehits
 			}
 			if(struck&&!npcvehicles::VehicleFriendlyToShooter(struck->ref,shot.shooter)) {
 				// Provocation is independent of health settings and whether a numerical damage amount is available.
-				npcvehicles::VehicleAggression(struck->ref,shot.attackerId);Hit(*struck,shot,now);
+				if(struck->ref)npcvehicles::VehicleAggression(struck->ref,shot.attackerId);Hit(*struck,shot,now);
 			}
 		}
 		for (int i = 0; i < g_liveCount;) {
@@ -638,7 +648,7 @@ namespace vehiclehits
 						struck ? "passes through " : "misses every vehicle", struck ? "a vehicle" : "");
 				}
 				if (struck && !npcvehicles::VehicleFriendlyToShooter(struck->ref, pr.shooter)) {
-					npcvehicles::VehicleAggression(struck->ref, pr.attackerId);
+					if (struck->ref) npcvehicles::VehicleAggression(struck->ref, pr.attackerId);
 					Hit(*struck, pr, now);
 				}
 			}
@@ -659,7 +669,7 @@ namespace vehiclehits
 				}
 				if(struck){
 					if(!npcvehicles::VehicleFriendlyToShooter(struck->ref,pr.shooter)) {
-						npcvehicles::VehicleAggression(struck->ref,pr.attackerId);
+						if(struck->ref)npcvehicles::VehicleAggression(struck->ref,pr.attackerId);
 						Hit(*struck,pr,now);
 					}
 					else {
@@ -710,30 +720,30 @@ namespace vehiclehits
 		}
 		// Healing after a quiet spell (a wreck: later and slower); a wreck's autopilot ban is renewed until it is repaired.
 		const float limit = Limit();
-		for (auto& [id, d] : g_dmg) {
-			if (!d.id || d.damage <= 0) continue;
+		for (const auto id : Hurting()) {
+			auto& d = *DamageFor(id, true);
 			if(d.wrecked && d.fallSamples<2 && now-d.wreckAt>=(d.fallSamples?1500:250)) {
 				if(const auto vehicle=RefById(id))logger::Write("Vehicle fall: %08X height %.2f -> %.2f after %.3f s",id,d.wreckZ,At<game::Vec3>(vehicle,off::kRefPosition).z,(now-d.wreckAt)/1000.0);
 				++d.fallSamples;
 			}
 			if (d.wrecked && now - d.wreckRenew >= kWreckRenewMs) {
 				d.wreckRenew = now;
-				vehicleflight::DisableAutopilot(d.id, unsigned(kWreckRenewMs + 5000), "wrecked");
+				vehicleflight::DisableAutopilot(id, unsigned(kWreckRenewMs + 5000), "wrecked");
 			}
-			const bool busy = npcvehicles::VehicleInCombat(d.id, d.lastDriver);
-			logger::Observe("health",d.id,unsigned(d.wrecked)|(std::uint64_t(d.hits)<<8)|(std::uint64_t(busy)<<48),"driver=%08X damage=%.2f limit=%.2f wrecked=%d combat=%d hits=%u attacker=%08X last_hit_tick=%llu",d.lastDriver,d.damage,limit,d.wrecked,busy,d.hits,d.lastShooter,static_cast<unsigned long long>(d.lastHit));
+			const bool busy = npcvehicles::VehicleInCombat(id, d.lastDriver);
+			logger::Observe("health",id,unsigned(d.wrecked)|(std::uint64_t(d.hits)<<8)|(std::uint64_t(busy)<<48),"driver=%08X damage=%.2f limit=%.2f wrecked=%d combat=%d hits=%u attacker=%08X last_hit_tick=%llu",d.lastDriver,d.amount,limit,d.wrecked,busy,d.hits,d.lastShooter,static_cast<unsigned long long>(d.lastHit));
 			if (busy) d.quietSince = now;
 			const double dt = healthlogic::RepairSeconds(now, d.lastHeal, d.quietSince,
 				d.wrecked ? kWreckHealAfterMs : kHealAfterMs, busy);
 			d.lastHeal = now;
-			d.damage = std::max(0.0f, d.damage - float(limit * (d.wrecked ? kWreckHealShare : kHealShare) * dt));
-			if (d.wrecked && d.damage < limit * (1.0f - kRepairedShare)) {
+			d.amount = std::max(0.0f, d.amount - float(limit * (d.wrecked ? kWreckHealShare : kHealShare) * dt));
+			if (d.wrecked && d.amount < limit * (1.0f - kRepairedShare)) {
 				d.wrecked = false;
-				logger::Write("Vehicle hits: %08X repaired (health %.0f / %.0f)", d.id, limit - d.damage, limit);
-				vehicleflight::DisableAutopilot(d.id, 1, "repaired");
-				if (d.id == vehicleflight::OwnRoverId()) notify::Show("Your vehicle is repaired");
+				logger::Write("Vehicle hits: %08X repaired (health %.0f / %.0f)", id, limit - d.amount, limit);
+				vehicleflight::DisableAutopilot(id, 1, "repaired");
+				if (id == vehicleflight::OwnRoverId()) notify::Show("Vehicle repaired");
 			}
-			if (d.damage <= 0) d.hits = 0;
+			if (d.amount <= 0) d.hits = 0;
 		}
 		static ULONGLONG lastLog = 0;
 		if (logger::Verbose() && now - lastLog >= 30000 && g_launches) {
@@ -750,7 +760,6 @@ namespace vehiclehits
 			g_newImpactCount=0;
 		}
 		g_liveCount=0;g_ballistics.clear();g_projectileHits={};g_playerHealth=0;g_playerHealthNow=NAN;
-		g_dmg.clear();
 	}
 
 	bool ActorHealthShare(std::uintptr_t actor, float& share)
@@ -774,7 +783,7 @@ namespace vehiclehits
 	{
 		const Damage* d = vehicleFormId ? DamageFor(vehicleFormId, false) : nullptr;
 		const float limit = Limit();
-		return d && limit > 0 ? std::clamp(1.0f - d->damage / limit, 0.0f, 1.0f) : 1.0f;
+		return d && limit > 0 ? std::clamp(1.0f - d->amount / limit, 0.0f, 1.0f) : 1.0f;
 	}
 
 	unsigned long long LastHitMs(std::uint32_t vehicleFormId)
@@ -791,13 +800,17 @@ namespace vehiclehits
 
 	bool LastHitByYourSide(std::uint32_t& vehicleFormId, unsigned long long& at)
 	{
-		const Damage* best = nullptr;
-		for (const auto& [id, d] : g_dmg) if (d.id && d.lastSide == 1 && (!best || d.lastHit > best->lastHit)) best = &d;
+		std::lock_guard record(vehiclerecord::Lock());
+		const vehiclerecord::Car* best = nullptr;
+		for (const auto& [id, car] : vehiclerecord::Records().cars) if (car.hurt.lastSide == 1 && (!best || car.hurt.lastHit > best->hurt.lastHit)) best = &car;
 		if (!best) return false;
 		vehicleFormId = best->id;
-		at = best->lastHit;
+		at = best->hurt.lastHit;
 		return true;
 	}
+
+	static std::uint32_t g_viewVehicle = 0;
+	std::uint32_t VehicleInView() { return g_viewVehicle; }
 
 	std::uint32_t CrosshairTarget()
 	{
@@ -888,7 +901,19 @@ namespace vehiclehits
 			const ULONGLONG now = GetTickCount64();
 			double o[3], d[3];
 			std::uint32_t hitId = 0;
+			g_viewVehicle = 0;
 			if (player && haveVehicles && ViewRay(player, o, d)) {
+				double nearest = 80.0;
+				for (std::uint32_t k = 0; k < snap.count && k < world::kMaxVehicles; ++k) {
+					const auto& v = snap.v[k];
+					if (v.who == world::VehicleInfo::Who::Player) continue;
+					const double c[3] = { v.pos[0] - o[0], v.pos[1] - o[1], v.pos[2] + v.half[2] - o[2] };
+					const double t = c[0] * d[0] + c[1] * d[1] + c[2] * d[2];
+					if (t < 1.0 || t >= nearest) continue;
+					const double px = c[0] - t * d[0], py = c[1] - t * d[1], pz = c[2] - t * d[2];
+					const double r = std::max({ double(v.half[0]), double(v.half[1]), double(v.half[2]) }) + 0.5;
+					if (px * px + py * py + pz * pz < r * r) { nearest = t; g_viewVehicle = v.formId; }
+				}
 				double best = kAimRange;
 				const std::uint32_t own = vehicleflight::OwnRoverId();
 				for (std::uint32_t k = 0; k < snap.count && k < world::kMaxVehicles; ++k) {
@@ -996,8 +1021,26 @@ namespace vehiclehits
 	{
 		const Damage* d = DamageFor(vehicleFormId, false);
 		if (!d) return false;
-		damage = d->damage;
+		damage = d->amount;
 		limit = Limit();
 		return true;
 	}
+	bool ChassisDue(std::uint32_t id, bool hasModel, bool hasChassis, unsigned long long now)
+	{
+		if (!id) return false;
+		auto& c = g_chassisCare[id];
+		const bool due = healthlogic::ChassisDue(c, hasModel, hasChassis, now);
+		if (due) logger::Write("OBS system=health.chassis event=recover vehicle=%08X try=%d missing_s=%.1f", id, c.tries, (now - c.missingSince) / 1000.0);
+		return due;
+	}
+	void ForgetChassisCare() { g_chassisCare.clear(); g_ailCare.clear(); }
+	bool RecoveryDue(std::uint32_t id, int ail, bool sick, unsigned long long now)
+	{
+		if (!id || ail < 0 || ail >= int(healthlogic::Ail::Count)) return false;
+		auto& c = g_ailCare[(std::uint64_t(ail) << 32) | id];
+		const bool due = healthlogic::RecoveryDue(c, healthlogic::Ail(ail), sick, now);
+		if (due) logger::Write("OBS system=health.car event=recover vehicle=%08X ail=%s try=%d sick_s=%.1f", id, healthlogic::Name(healthlogic::Ail(ail)), c.tries, (now - c.since) / 1000.0);
+		return due;
+	}
+
 }

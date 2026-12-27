@@ -135,6 +135,18 @@ int main(int argc, char**) {
         Problem u = Road(); FloorBounds(u, [](double, double) { return true; });
         Check(Solve(u).maxOffset < 1e-9, "floor: unknown or flat floor changes nothing");
     }
+    {   // stacked switchback ramp: car on lower deck (z=-71) must project onto lower deck, never upper deck (z=-52)
+        Line ramp;
+        ramp.Add(0.0, 0.0, -52.0);
+        ramp.Add(0.0, 40.0, -52.0);   // upper deck (heading north, z = -52)
+        ramp.Add(2.0, 40.0, -71.0);   // switchback drop
+        ramp.Add(2.0, 0.0, -71.0);    // lower deck (heading south, z = -71, 2 m east)
+        double at = 0, right = 0, heading = 0;
+        // Car is at x=0.5 (horizontally closer to upper deck x=0.0 than lower deck x=2.0), but at z=-71.0 (lower deck)
+        Check(ramp.Project(0.5, 20.0, -71.0, at, right, heading), "stacked ramp: projects in 3D");
+        Check(at > 42.0, "stacked ramp: picks lower deck station even when upper deck is closer in XY");
+        Check(std::fabs(std::fabs(heading) - 3.14159265358979323846) < 0.05, "stacked ramp: keeps lower deck heading");
+    }
     std::printf("centrewell_test: %s (%d failures)\n", failures ? "FAILED" : "passed", failures);
     return failures ? 1 : 0;
 }

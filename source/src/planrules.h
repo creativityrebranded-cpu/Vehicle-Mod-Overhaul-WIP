@@ -1,6 +1,6 @@
 #pragma once
 // The plan's shared types and numbers (removal 2026-11-14): line samples, the road's lanes, a branch (as World and the F7 views record
-// one), and every rule number World, the survey and the energy plan read. No decision lives here. Moved out of the old branch planner
+// one), and every rule number World, the survey and the driving read. No decision lives here. Moved out of the old branch planner
 // (planbranch.h, removed 2026-11-14, kept outside FVO in fvo-removed-20261114/deciders); names kept so logs and settings read the same.
 #include "carcap.h"
 #include "worldclass.h"
@@ -54,7 +54,7 @@ constexpr double crestLift = .6, crestBrake = 3.0, gravity = 9.81, slideLimit = 
 // BC-1 (2026-11-19, 19:57 run: 15-18 m/s asked into the ramp's switchback; only the crest capped speed): a bend of the lane line ahead
 // caps the speed at sqrt(bendLat / curvature) (curvature from the line's heading change over 2 samples), and the car must be able to
 // brake to it by the bend at crestBrake. The sideways acceleration is the plan's own (carcap PlanLat at the gear's grip, D2 2026-11-19;
-// was a separate 3.5 m/s^2 here): a bend is taken as the energy plan's rollouts turn.
+// was a separate 3.5 m/s^2 here): a bend is taken as the driving's rollouts turn.
 constexpr double bendMin = .02;  // 1/m: straighter than a 50 m radius is no bend
 inline double BendCap(double curvature, double distance, double grip = 1.0) {
     if (!(curvature > bendMin)) return 1e9;

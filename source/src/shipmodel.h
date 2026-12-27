@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <vector>
 
 // The ship model for flight (the player becomes the ship). A copy of the home ship's loaded 3D is made with the
 // engine's own scene-graph clone (NiCloningProcess: vtable +0x148 CreateClone, +0x178 ProcessClone, as the
@@ -38,6 +39,24 @@ namespace shipmodel
 
 	// Forget the clone and attachments (loading a save destroys the player's 3D).
 	void Reset();
+
+	// Drawn drivers (2026-12-26, notes/VIRTUAL_DRIVER_DESIGN_20261226.md): what the game tick needs about each traffic car.
+	// Visual only: nothing here writes a vehicle, an actor's state or a save form. Does nothing in player builds.
+	struct DriverCar
+	{
+		std::uint32_t vehicle = 0;
+		std::uint32_t seated = 0;          // the real driver seated with a loaded model, 0 none
+		std::uint32_t dead = 0;            // a dead driver of this car, 0 none
+		std::uint32_t outside = 0;         // its driver loaded near it but not in the seat (getting out): no twin in the seat
+		std::uintptr_t seatKeyword = 0;    // the car's driver seat (a form: never unloaded)
+	};
+	void DriverCars(std::vector<DriverCar> cars);
+	// The handoff engine's driver system: it orders a side, this side of it prepares the copy hidden, swaps, and reports.
+	struct DriverView { bool copyReady = false, copyShown = false, realShown = false, realSeated = false, never = false; };
+	void DriverShow(std::uint32_t vehicleId, bool copy);
+	bool DriverViewOf(std::uint32_t vehicleId, DriverView& out);
+	void DriverCopyWhere(std::uint32_t vehicleId, const char* step);                    // log where the copy and the driver sit against the seat
+
 
 	// Called every frame from the game tick.
 	void OnPlayerUpdate(std::uintptr_t player);

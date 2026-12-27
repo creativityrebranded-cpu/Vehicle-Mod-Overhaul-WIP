@@ -1,6 +1,8 @@
+#include "controlmap.h"
 #include "inputgate.h"
 
 #include "bindlogic.h"
+#include "bindings.h"
 #include "game.h"
 #include "hook.h"
 #include "log.h"
@@ -69,13 +71,14 @@ namespace inputgate
                         g_photoMouseX.fetch_add(*reinterpret_cast<const int*>(event+0x38),std::memory_order_relaxed);
                         g_photoMouseY.fetch_add(*reinterpret_cast<const int*>(event+0x3C),std::memory_order_relaxed);
                     }
-                    if(!nav&&device==1&&kind==kButton&&(code==8||code==9)&&
+                    if(!nav&&device==1&&kind==kButton&&photoeditorinput::WheelStep(code)&&
                        GetTickCount64()<g_wheelUntil.load(std::memory_order_relaxed)&&
                        *reinterpret_cast<float*>(event+0x4C)==0)
-                        g_wheel.fetch_add(code==8?1:-1,std::memory_order_relaxed);
+                        g_wheel.fetch_add(photoeditorinput::WheelStep(code),std::memory_order_relaxed);
                     bool block=photoeditorinput::Block(true,nav,lift,device,kind,code);
                     if(kind==0){
                         auto index=code;
+                        if(device==1&&photoeditorinput::WheelStep(code))index=photoeditorinput::WheelStep(code)>0?8:9;
                         if(device==kGamepad){const auto bit=bindlogic::GamePadBit(code);
                             if(!bit)return;index=0;auto scan=bit;while(scan>>=1)++index;}
                         if(index>=256)return;
@@ -99,11 +102,18 @@ namespace inputgate
                     if(told.fetch_add(1,std::memory_order_relaxed)<16)logger::WriteUnlocked("Input gate: mouse event while the route editor is open: type %u, code %u, value %.2f, held %.2f",
                         unsigned(kind),code,*reinterpret_cast<float*>(event+0x48),*reinterpret_cast<float*>(event+0x4C));
                 }
+                if(device==1&&kind==kButton&&code>1&&GetTickCount64()<g_wheelUntil.load(std::memory_order_relaxed)){
+                    static std::atomic<int> told{0};
+                    if(told.fetch_add(1,std::memory_order_relaxed)<24)logger::WriteUnlocked("Input gate: mouse event while the wheel is claimed: type %u, code %u, value %.2f, held %.2f",
+                        unsigned(kind),code,*reinterpret_cast<float*>(event+0x48),*reinterpret_cast<float*>(event+0x4C));
+                }
                 if(kind!=kButton)return;
                 if(device>2)return;
-                if(device==1&&(code==8||code==9)&&GetTickCount64()<g_wheelUntil.load(std::memory_order_relaxed)){
-                    if(*reinterpret_cast<float*>(event+0x4C)==0)g_wheel.fetch_add(code==8?1:-1,std::memory_order_relaxed);
+                if(device==1&&photoeditorinput::WheelStep(code)&&GetTickCount64()<g_wheelUntil.load(std::memory_order_relaxed)){
+                    if(*reinterpret_cast<float*>(event+0x4C)==0&&*reinterpret_cast<float*>(event+0x48)>0)g_wheel.fetch_add(photoeditorinput::WheelStep(code),std::memory_order_relaxed);
                     if(!*reason){*reason=kBlockedReason;g_count.fetch_add(1,std::memory_order_relaxed);}
+                    // The camera zoom read the notch past the block (2026-12-26): take the value too.
+                    *reinterpret_cast<float*>(event+0x48)=0.0f;
                     return;
                 }
                 if(GetTickCount64()<g_mapEditUntil.load(std::memory_order_relaxed)){
@@ -214,7 +224,7 @@ namespace inputgate
         g_photoNavigating.store(navigating,std::memory_order_relaxed);
         g_photoUntil.store(editing?GetTickCount64()+300:0,std::memory_order_relaxed);
         g_mapEditUntil=0;g_mapAllUntil=0;
-        if(!editing||navigating){g_wheelUntil=0;g_wheel=0;}
+        if((!editing||navigating)&&!bindings::g_panelKeys.load(std::memory_order_relaxed)){g_wheelUntil=0;g_wheel=0;}
         if(!editing||navigating){g_photoMouseX=0;g_photoMouseY=0;}
     }
     void TakePhotoMouse(int& dx,int& dy){dx=g_photoMouseX.exchange(0);dy=g_photoMouseY.exchange(0);}

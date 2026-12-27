@@ -1,7 +1,6 @@
 #include "cartrack.h"
 #include "trafficpair.h"
 #include "pairpass.h"
-#include "roadtrial.h"
 #include "trafficpool.h"
 #include "vehiclediag.h"
 #include "vehiclekeep.h"
@@ -289,9 +288,6 @@ namespace vehiclediag
 		{
 			bool rescued = false;
 			const bool member = g_pending.Member(g_pendingHas(listener, id), static_cast<std::uint32_t>(id), rescued);
-#ifndef FVO_RELEASE
-            roadtrial::Listener(reinterpret_cast<uptr>(_ReturnAddress())-game::Base(),unsigned(id),member);
-#endif
 			logger::Observe("chassis.attach-query",static_cast<unsigned>(id),unsigned(member)|(unsigned(rescued)<<1),"member=%d rescued=%d shadow_count=%zu",member,rescued,g_pending.Size());
 			if (rescued) {
 				g_rescues.fetch_add(1, std::memory_order_relaxed);
@@ -395,9 +391,6 @@ namespace vehiclediag
 			__try { id = At<std::uint32_t>(component, 0x0C); } __except (EXCEPTION_EXECUTE_HANDLER) {}
 			float before[3] = {}, after[3] = {};
 			const bool hadPos = RefPosOf(id, before);
-#ifndef FVO_RELEASE
-            roadtrial::BeginBuild(id);
-#endif
 			logger::Write("OBS system=chassis.build vehicle=%08X event=begin component=%p position_known=%d",id,reinterpret_cast<void*>(component),hadPos);
 			g_builder(component);
 			if (hadPos && RefPosOf(id, after)) NoteBuildMove(id, before, after);
@@ -408,9 +401,6 @@ namespace vehiclediag
 			uptr instance = 0;
 			__try { instance = At<uptr>(component, 0x10); } __except (EXCEPTION_EXECUTE_HANDLER) {}
 			const BuildTrace t = t_build;
-#ifndef FVO_RELEASE
-            roadtrial::EndBuild(id,instance);
-#endif
 			t_build = saved;
 			if (id && instance) { NoteBuilt(id); NoteBuiltComponent(id, component, t.chassis.read, t.chassis.write, t.chassis.id); }
 			if (id && instance) cartrack::Born(id, t.chassis.id);
@@ -833,9 +823,6 @@ namespace vehiclediag
 		void* builder = nullptr;
 		const bool bh = hook::Install(game::Base() + kBuilder, kBuilderPrologue, sizeof(kBuilderPrologue), reinterpret_cast<void*>(&BuilderDetour), &builder);
 		if (bh) g_builder = reinterpret_cast<Builder_t>(builder);
-#ifndef FVO_RELEASE
-        roadtrial::Install(bh&&g_pendingHas!=nullptr);
-#endif
 		logger::Write("Vehicle build trace: %s", bh ? "installed (every native physics-vehicle build is logged with how it ended)" : "FAILED (bytes differ)");
 		g_attachVerified = std::memcmp(reinterpret_cast<const void*>(game::Base() + 0x01314780), kAttachPrologue, sizeof(kAttachPrologue)) == 0;
 		logger::Write("Vehicle physics repair: static-chassis setup %s; deferred full attach %s", g_setupHooked ? "installed" : "OFF (signature mismatch)",
@@ -992,6 +979,10 @@ namespace vehiclediag
         });
     }
     bool ReleaseBirthFor(std::uint32_t id,bool playerTook){
+        // Your own car is released as yours (2026-12-26 10:40-10:48: held as an empty vehicle far away, then the traffic path
+        // never let it go after a summon; boarding, which releases it as yours, worked at once).
+        const bool own=id&&id==vehicleflight::OwnRoverId();
+        playerTook=playerTook||own;
         const bool control=playerTook||vehicleflight::BirthControlReady(id),built=control&&Built(id);
         logger::Observe("chassis.birth-handoff",id,unsigned(control)|(unsigned(built)<<1)|(unsigned(playerTook)<<2),"controller_ready=%d built=%d build_checked=%d reason=%s",control,built,control,playerTook?"player_took":"traffic_pilot");
         if(!control)return false;
@@ -1029,7 +1020,11 @@ namespace vehiclediag
             return [=]()->std::uint64_t {
                 if(!lifecycle::InService())return 0;
                 const auto physics=AcquirePhysics(reinterpret_cast<uptr>(owned.get()));
-                if(!physics||!g_setMotion||playerTook!=trafficpool::PlayerOwnsHandoff(id)||!g_birthHolds.BeginRelease(*held))return 0;
+                const bool mismatch=playerTook!=(own||trafficpool::PlayerOwnsHandoff(id));
+                if(!physics||!g_setMotion||mismatch||!g_birthHolds.BeginRelease(*held)){
+                    logger::Observe("chassis.release-wait",id,unsigned(!physics)+2u*unsigned(mismatch),"physics=%d set_motion=%d mismatch=%d own=%d reason=not_released",physics!=nullptr,g_setMotion!=nullptr,mismatch,own);
+                    return 0;
+                }
                 const bool scene=SetSceneMotion(physics,kSceneDynamic);
                 const bool dynamic=scene&&EnsureBodyDynamic(id);
                 const bool released=scene&&(dynamic||playerTook);
@@ -1091,6 +1086,7 @@ namespace vehiclediag
 		g_retries.clear();
 		g_attaches.clear();
 		g_lastPos.clear();
+		vehiclehits::ForgetChassisCare();
         }
         g_birthHolds.Clear();
         {std::lock_guard lock(g_builtLock);g_built.clear();g_buildWatch.clear();g_birthAt.clear();}
@@ -1281,6 +1277,19 @@ namespace vehiclediag
 				logger::Write("Vehicle physics repair: retry full native attach for %08X (scene body %08X, cell state %d)", v->formId, retry.body, state);
 				reinterpret_cast<void (*)(std::uint32_t)>(game::Base() + 0x01314780)(v->formId);
 				break;
+			}
+		}
+		// Health recovery: every vehicle near you is reported (model, chassis); health decides when a missing one is rebuilt.
+		if (g_setupHooked && g_attachVerified) {
+			for (const auto* v : nearby) {
+				if (!v->ref || BirthHeld(v->formId)) continue;
+				const auto it = comps.find(v->formId);
+				const bool built = it != comps.end() && it->second.component && [&] { const Read r = ReadComponent(it->second.component); return r.ok && r.instance; }();
+				if (!vehiclehits::ChassisDue(v->formId, v->bodyCount != 0, built, now)) continue;
+				int state = -1;
+				const char* why = AttachBlocked(v->formId, v->ref, state);
+				const bool ok = !why && NativeAttach(v->formId);
+				logger::Write("OBS system=health.chassis event=attach vehicle=%08X result=%s cell_state=%d", v->formId, why ? why : ok ? "requested" : "faulted", state);
 			}
 		}
 		// Any other vehicle near you with 3D whose component the game does not update: the native attach once per load.

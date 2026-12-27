@@ -1,4 +1,5 @@
 #pragma once
+#include <atomic>
 #include <cstdint>
 #include <array>
 #include <string>
@@ -15,6 +16,7 @@
 // game itself does with it.
 namespace bindings
 {
+    inline std::atomic<bool> g_panelKeys{false};  // a mod panel is open: its keys are kept from the game
 
 	// Once per frame (the vehicle task): bindings.ini changes, the controller's state.
 	void Tick(bool gameplay=true, bool world=true); // housekeeping samples; gameplay publishes queued events; world=false: no game reads
@@ -60,7 +62,8 @@ namespace bindings
     };
     HudState HudSnapshot(bool controller,bool preview);
     std::string PromptInput(Action action,bool controller,std::uint8_t context);
-	void BeginCapture(Action a);
+	// `shared`: actions on the same settings row; they are rebound together with `a`.
+	void BeginCapture(Action a, std::vector<Action> shared = {});
 	void CancelCapture();
 	bool Capturing(Action* action = nullptr);
 	void CaptureTick(); // settings movie thread, only while Gameplay Options is visible

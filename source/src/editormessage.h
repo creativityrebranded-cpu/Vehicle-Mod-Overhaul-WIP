@@ -13,29 +13,42 @@
 
 namespace editormessage {
 
-// The two texts, as they were in the native box (same words).
+// The popups (2026-12-26, notes/MESSAGES_DESIGN_20261226.md). First time: one line, three keys, Readme / Got it. Readme: the same facts split
+// into topics. Script mode: three short lines. The key rows are data so the panel draws them as key caps.
+struct Key { const char* cap; const char* what; };
+inline constexpr Key kFirstKeys[] = { { "F8", "Open or close" }, { "Right mouse", "Hold to move the camera" }, { "Ctrl S", "Save" } };
+inline constexpr Key kBasicsKeys[] = { { "F8", "Open (in photo mode) or close" }, { "Right mouse", "Move camera (controller: left stick click)" }, { "Ctrl S", "Save route changes" } };
 inline constexpr const char* kFirstTitle = "Traffic Manager";
-inline constexpr const char* kFirstBody =
-    "You can manage traffic routes for this planet from photo mode. The routes you create decide where vehicles fly, and traffic is generated along them.\n\n"
-    "Press F8 to open the Traffic Manager in photo mode, then create or edit a route. F8 again takes you back to the game.\n\n"
-    "Autopilot near a traffic zone will follow the same path.";
+inline constexpr const char* kFirstBody = "Draw routes. Traffic drives and flies along them.";
 inline constexpr const char* kReadmeTitle = "Traffic Manager - Readme";
 inline constexpr const char* kReadmeBody =
-    "Press F8 to open the Traffic Manager (it opens photo mode for you); press F8 again to close it and leave photo mode. Hold right mouse (controller: left stick click) to move the camera. Select a route in the view or in the route list.\n\n"
-    "Use New route to make a route, then the point and shape tools to draw its path. Select an existing route to edit it. Set its height, speed, lanes and vehicle count; use Time rules for its schedule.\n\n"
-    "Save (Ctrl+S) applies route edits; Cancel discards unsaved edits. Red structure warnings do not block routes. Use Test route to check clearance.\n\n"
-    "City controls local traffic and density. Prepare traffic applies the current setup. Finish or cancel your route edits and leave combat first.\n\n"
-    "Save your game to keep its routes, groups and traffic settings. Loading an older game save restores its setup. Other playthroughs start with installed defaults.\n\n"
-    "Autopilot near a traffic zone follows its path. Reopen this Readme whenever you need it.";
-
-// Script mode (2026-11-22, the user): shown every time it is switched on, in the same panel as the first-time message.
-inline constexpr const char* kScriptTitle = "Script mode";
-inline constexpr const char* kScriptBody =
-    "Script mode is on. Vehicles on wheels are not planned: they drive the centre line of the route path, with no object detection, no swerving and no backing up. "
+    "Manage this planet's traffic routes from photo mode. Routes decide where vehicles fly, and traffic is generated along them.\n\n"
+    "Press F8 to create or edit a route; F8 again takes you back to the game.\n\n"
+    "Autopilot near a traffic zone follows the same path. Reopen this Readme whenever you need it.";
+inline constexpr const char* kReadmeRoutes =
+    "Select a route in the view or in the route list. Use New route to make one, then the point and shape tools to draw its path. Select an existing route to edit it.\n\n"
+    "Set its height, speed, lanes and vehicle count.\n\n"
+    "Save (Ctrl+S) applies route edits; Cancel discards unsaved edits. Red structure warnings do not block routes. Use Test route to check clearance.";
+inline constexpr const char* kReadmeCity =
+    "City controls local traffic and density. Prepare traffic applies the current setup. Finish or cancel your route edits and leave combat first.";
+inline constexpr const char* kReadmeSaves =
+    "Save your game to keep its routes, groups and traffic settings. Loading an older game save restores its setup. Other playthroughs start with installed defaults.";
+inline constexpr const char* kReadmeScript =
+    "In Script mode vehicles on wheels are not planned: they drive the centre line of the route path, with no object detection, no swerving and no backing up. "
     "They do not look for walls, railings or objects.\n\n"
     "Hazard boxes are the only thing they drive round: place a Hazard box (Hazards tool) wherever something solid is in the way. "
     "They wait behind other vehicles and people on the line (from their known positions) and never steer round them.\n\n"
     "Use this mode only when a road you built does not work well with the normal autopilot. Press Script mode again to turn it off.";
+struct Topic { const char* name; const char* body; };
+inline constexpr Topic kTopics[] = { { "Basics", kReadmeBody }, { "Routes", kReadmeRoutes }, { "City traffic", kReadmeCity }, { "Saves", kReadmeSaves }, { "Script mode", kReadmeScript } };
+inline constexpr int kTopicCount = int(sizeof kTopics / sizeof kTopics[0]);
+
+// Script mode (2026-11-22, the user): shown every time it is switched on, in the same panel as the first-time message.
+inline constexpr const char* kScriptTitle = "Script mode on";
+inline constexpr const char* kScriptBody =
+    "Wheeled traffic follows the centre line: it does not avoid walls or objects, swerve or back up.\n"
+    "Put a Hazard box on anything solid. It still waits behind vehicles and people.\n"
+    "Use it only when a road works badly with autopilot. Press Script mode again to turn it off.";
 
 // The first-time message appears this many editor frames after the editor opens (as the native box: 30 frames, half a second).
 inline constexpr int kFirstDelayFrames = 30;
@@ -107,20 +120,21 @@ struct Geometry {
     double textX = 0, textY = 0, textW = 0, titleX = 0, titleY = 0;
     int perLine = 40, perPage = 6;
 };
-inline Geometry Layout(double screenW, double screenH, int linesOnPage) {
+// `left`: a column at the left (the readme's topics). `below`: room under the text (key rows). `width`: the widest the panel gets.
+inline Geometry Layout(double screenW, double screenH, int linesOnPage, double left = 0, double below = 0, double width = 660.0) {
     Geometry g;
-    const double pw = std::clamp(screenW - 40.0, 260.0, 660.0);
-    g.perLine = std::max(8, int((pw - 2 * kSide) / kLetterPx));
-    g.perPage = std::max(4, int((std::max(240.0, screenH) * 0.8 - kHeader - kFooter) / kLineH));
+    const double pw = std::clamp(screenW - 40.0, 260.0, width);
+    g.perLine = std::max(8, int((pw - 2 * kSide - left) / kLetterPx));
+    g.perPage = std::max(4, int((std::max(240.0, screenH) * 0.8 - kHeader - kFooter - below) / kLineH));
     const int lines = std::clamp(linesOnPage <= 0 ? g.perPage : linesOnPage, 1, g.perPage);
-    const double ph = kHeader + lines * kLineH + kFooter;
+    const double ph = kHeader + lines * kLineH + below + kFooter;
     g.panel = { std::max(0.0, (screenW - pw) / 2), std::max(0.0, (screenH - ph) / 2), pw, ph };
-    g.titleX = g.panel.x + kSide; g.titleY = g.panel.y + 18;
-    g.textX = g.panel.x + kSide; g.textY = g.panel.y + kHeader; g.textW = pw - 2 * kSide;
+    g.titleX = g.panel.x + kSide + left; g.titleY = g.panel.y + 18;
+    g.textX = g.panel.x + kSide + left; g.textY = g.panel.y + kHeader; g.textW = pw - 2 * kSide - left;
     const double by = g.panel.y + ph - kFooter + 16;
     g.ok = { g.panel.x + pw - kSide - 110, by, 110, 30 };
-    g.prev = { g.panel.x + kSide, by, 84, 30 };
-    g.next = { g.panel.x + kSide + 92, by, 84, 30 };
+    g.prev = { g.panel.x + kSide + left, by, 84, 30 };
+    g.next = { g.panel.x + kSide + left + 92, by, 84, 30 };
     return g;
 }
 
