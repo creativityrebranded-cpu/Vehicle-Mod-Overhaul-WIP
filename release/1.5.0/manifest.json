@@ -1,6 +1,6 @@
 {
   "version": "1.5.0",
-  "dll_sha256": "88c04a6b5242eb78db81445f58974fc9dd1c30b56b75bc8448a3f0ab413fcc68",
+  "dll_sha256": "85351c7fa98bbb32698a19f755ee95daf294b735be83fef2cd855f2958440705",
   "lite_dll_sha256": "a31c695ab566f74430c54cf468376bea94ac8b7d2bdb4ad8408e5e9ccc996aa3",
   "dependencies": {
     "FVO_NPCPilots.esm": [
@@ -251,7 +251,7 @@
     "fomod/features.json": "b46b11fb1440519702f360316fb0c8a79d793ea4f9012668b7dbbf7bc2090260",
     "README.txt": "5156a5f8e5ee38fa4352c6f4998dd96ae2e56c9ac7d96dc071de367b8fbd2945",
     "00 Core/Docs/FlyingVehicleOverhaul-INSTALL.txt": "5156a5f8e5ee38fa4352c6f4998dd96ae2e56c9ac7d96dc071de367b8fbd2945",
-    "00 Core/SFSE/Plugins/FlyingVehicleOverhaul.dll": "88c04a6b5242eb78db81445f58974fc9dd1c30b56b75bc8448a3f0ab413fcc68",
+    "00 Core/SFSE/Plugins/FlyingVehicleOverhaul.dll": "85351c7fa98bbb32698a19f755ee95daf294b735be83fef2cd855f2958440705",
     "00 Core/FVO_NPCPilots.esm": "1174b392f9a53c39ea2e1879489dd0698e3f369597c8f14dcb95e4905e51312a",
     "00 Core/Scripts/FVO_FollowerCmd.pex": "8dc59581c6d6dc5bc58f70dda8cd02b23b9db8a72214a68160ff46eff3ff1222",
     "01 Lite/SFSE/Plugins/FlyingVehicleOverhaul.dll": "a31c695ab566f74430c54cf468376bea94ac8b7d2bdb4ad8408e5e9ccc996aa3",
