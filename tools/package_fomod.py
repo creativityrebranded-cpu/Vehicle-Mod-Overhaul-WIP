@@ -20,6 +20,11 @@ OLD_CITY_DLL = 'SFSE/Plugins/FVO_CityPlacements.dll'  # never install both
 CITY_TRAFFIC = 'SFSE/Plugins/FVO_Traffic/NewAtlantis.ini'
 LIVING_CAPITAL_ESM = 'checker_NewAtlantisLivingCapital.esm'
 LIVING_CAPITAL_ROUTE = 'NewAtlantis-LivingCapital.ini'
+STARS_N_CARS_ESMS = ('StarsNCars.esm', 'DrivingEnemies.esm')
+STARS_N_CARS_INI = 'compat.starsncars.ini'
+STARSNCARS_ESM = 'StarsNCars.esm'
+STARSNCARS_OLD_ESM = 'DrivingEnemies.esm'
+STARSNCARS_PATCH = 'SFSE/Plugins/FlyingVehicleOverhaul.features/compat.starsncars.ini'
 ROUTE_GUIDE = 'SFSE/Plugins/FVO_Traffic/HOW-TO-MAKE-ROUTES.txt'
 TRAFFIC_DIR = 'SFSE/Plugins/FVO_Traffic/'
 HEADER_IMAGE = 'fomod/images/header.png'  # 0.9.0: the banner (docs/images/fomod-header.png)
@@ -320,6 +325,33 @@ def module_config(dependencies, features, route_texts):
     lc_deps = ET.SubElement(lc_pat, 'dependencies', operator='And')
     ET.SubElement(lc_deps, 'fileDependency', file=LIVING_CAPITAL_ESM, state='Active')
     ET.SubElement(lc_pat, 'type', name='Recommended')
+    snc_patch = ET.SubElement(addons, 'plugin', name="Stars N' Cars compatibility patch")
+    ET.SubElement(snc_patch, 'description').text = (
+        "Keeps FVO's NPC and traffic scanners from claiming Stars N' Cars vehicles while still allowing you to hover-fly hijacked vehicles. "
+        "Requires active StarsNCars.esm.")
+    snc_files = ET.SubElement(snc_patch, 'files')
+    ET.SubElement(snc_files, 'file', source='25 Compat/' + STARS_N_CARS_INI, destination=PROFILE + STARS_N_CARS_INI, priority='0')
+    snc_typed = ET.SubElement(ET.SubElement(snc_patch, 'typeDescriptor'), 'dependencyType')
+    ET.SubElement(snc_typed, 'defaultType', name='NotUsable')
+    snc_pat = ET.SubElement(ET.SubElement(snc_typed, 'patterns'), 'pattern')
+    snc_deps = ET.SubElement(snc_pat, 'dependencies', operator='Or')
+    for esm in STARS_N_CARS_ESMS:
+        ET.SubElement(snc_deps, 'fileDependency', file=esm, state='Active')
+    ET.SubElement(snc_pat, 'type', name='Recommended')
+    snc_patch = ET.SubElement(addons, 'plugin', name="Stars N' Cars compatibility patch")
+    ET.SubElement(snc_patch, 'description').text = (
+        "Prevents FVO's NPC and traffic scanners from claiming Stars N' Cars creature-rovers, wrecks, "
+        "or managed vehicles while still allowing you to hover-fly hijacked Stars N' Cars vehicles. "
+        'Requires active ' + STARSNCARS_ESM + ' or ' + STARSNCARS_OLD_ESM + '.')
+    snc_files = ET.SubElement(snc_patch, 'files')
+    ET.SubElement(snc_files, 'file', source='25 Stars N Cars Patch/compat.starsncars.ini', destination=STARSNCARS_PATCH, priority='0')
+    snc_typed = ET.SubElement(ET.SubElement(snc_patch, 'typeDescriptor'), 'dependencyType')
+    ET.SubElement(snc_typed, 'defaultType', name='NotUsable')
+    snc_pat = ET.SubElement(ET.SubElement(snc_typed, 'patterns'), 'pattern')
+    snc_deps = ET.SubElement(snc_pat, 'dependencies', operator='Or')
+    ET.SubElement(snc_deps, 'fileDependency', file=STARSNCARS_ESM, state='Active')
+    ET.SubElement(snc_deps, 'fileDependency', file=STARSNCARS_OLD_ESM, state='Active')
+    ET.SubElement(snc_pat, 'type', name='Recommended')
 
     # Page 3: City traffic routes (Full Edition + Traffic Addon).
     step = ET.SubElement(steps, 'installStep', name='City traffic routes')
@@ -532,6 +564,8 @@ validation.
                '00 Core/'+DLL: inputs[DLL], '00 Core/'+PILOTS: inputs[PILOTS], '00 Core/'+FOLLOWER_PEX: inputs[FOLLOWER_PEX],
                '01 Lite/'+DLL: inputs[LITE_DLL],
                '20 Parked Vehicles Patch/'+PATCH: inputs[PATCH],
+               '25 Compat/'+STARS_N_CARS_INI: b'[compat]\nstarsncars=1\n',
+               '25 Stars N Cars Patch/compat.starsncars.ini': b'[compat]\nstarsNCars=1\n',
                '10 City Placements/'+CITY: inputs[CITY],
                '11 Route Traffic/'+CITY_DLL: inputs[CITY_DLL],
                '11 Route Traffic/'+ROUTE_GUIDE: inputs[ROUTE_GUIDE]}
@@ -542,9 +576,11 @@ validation.
     archive = output/f'FlyingVehicleOverhaul-{version}-FOMOD.zip'
     write_zip(archive, entries)
     sources = {}
-    for folder in ('src', 'tests'):
+    for folder in ('src', 'tests', 'papyrus'):
+        if not (source_dir/folder).is_dir():
+            continue
         for path in (source_dir/folder).rglob('*'):
-            if path.is_file() and path.suffix in ('.cpp', '.h', '.hpp', '.inl', '.esm', '.md'):
+            if path.is_file() and path.suffix in ('.cpp', '.h', '.hpp', '.inl', '.psc', '.md'):
                 sources['plugin/'+path.relative_to(source_dir).as_posix()] = path.read_bytes()
     cmake = (source_dir/'CMakeLists.txt').read_bytes()
     sources['plugin/CMakeLists.txt'] = cmake

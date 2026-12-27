@@ -1,6 +1,6 @@
 #include "shipmodel.h"
-#include "vehiclerecord.h"
-#include "handoffstage.h"
+#include "vehicle_registry.h"
+#include "handoff_coordinator.h"
 #include <string>
 
 #include "addresses.h"
@@ -11,7 +11,7 @@
 
 #if defined(SP_FEATURE_VEHICLE) && !defined(FVO_RELEASE)
 #include "farmover.h"
-#include "virtualdriver.h"
+#include "far_driver_proxy.h"
 #include "trafficprofile.h"
 #include <algorithm>
 #include <filesystem>
@@ -24,7 +24,7 @@
 #include "vehicleflight.h"
 #include "virtualphysics.h"
 #include "virtualworld.h"
-#include "handoffledger.h"
+#include "near_far_handoff.h"
 #include "vehiclekeep.h"
 #include <unordered_set>
 #endif
@@ -919,7 +919,7 @@ namespace shipmodel
 			if (!node) return false;
 			char name[96]{};
 			ReadName(node, name, sizeof(name));
-			const bool made = virtualdriver::Relative(reinterpret_cast<const float*>(root + kWorldRotate), reinterpret_cast<const float*>(node + kWorldRotate), local);
+			const bool made = far_driver_proxy::Relative(reinterpret_cast<const float*>(root + kWorldRotate), reinterpret_cast<const float*>(node + kWorldRotate), local);
 			logger::Write("OBS system=drivercopy event=seat_node vehicle=%08X name=%s ok=%d offset=%.2f,%.2f,%.2f facing=%.3f,%.3f parent_is_root=%d",
 				id, name, int(made), made ? local[12] : 0, made ? local[13] : 0, made ? local[14] : 0, made ? local[0] : 0, made ? local[1] : 0,
 				int(At<std::uintptr_t>(node, kParent) == root));
@@ -942,16 +942,16 @@ namespace shipmodel
 		// Nobody is drawn in this car again: its driver died, or you took it. On the vehicle's record.
 		void MarkDead(std::uint32_t vehicle, std::uint32_t base)
 		{
-			std::lock_guard record(vehiclerecord::Lock());
-			auto& car = vehiclerecord::Records().At(vehicle);
+			std::lock_guard record(vehicle_registry::Lock());
+			auto& car = vehicle_registry::Records().At(vehicle);
 			if (!car.base) car.base = base;
-			if (car.base == base) car.marks |= vehiclerecord::DriverDied;
+			if (car.base == base) car.marks |= vehicle_registry::DriverDied;
 		}
 		bool NobodyDrawn(std::uint32_t vehicle, std::uint32_t base)
 		{
-			std::lock_guard record(vehiclerecord::Lock());
-			const auto* car = vehiclerecord::Records().Find(vehicle);
-			return car && car->Is(vehiclerecord::DriverDied) && car->base == base;
+			std::lock_guard record(vehicle_registry::Lock());
+			const auto* car = vehicle_registry::Records().Find(vehicle);
+			return car && car->Is(vehicle_registry::DriverDied) && car->base == base;
 		}
 
 		// Saves from before the vehicle record listed the cars whose driver died in the traffic folder: read, never written again.
@@ -964,7 +964,7 @@ namespace shipmodel
 			g_neverFile = file;
 			std::ifstream in{ std::filesystem::path(file) };
 			std::uint32_t vehicle = 0, base = 0; int read = 0;
-			std::lock_guard record(vehiclerecord::Lock());
+			std::lock_guard record(vehicle_registry::Lock());
 			while (in >> std::hex >> vehicle >> base) { MarkDead(vehicle, base); ++read; }
 			if (read) logger::Write("OBS system=drivercopy event=old_record_read dead=%d", read);
 		}
@@ -1000,7 +1000,7 @@ namespace shipmodel
 		}
 
 		// The seated real driver, for the engine to swap against the stand-in.
-		handoffstage::Part RealDriver(DrawnCar& car, bool hide)
+		handoff_coordinator::Part RealDriver(DrawnCar& car, bool hide)
 		{
 			const auto driver = CopyRef(hide ? car.seated : car.hiddenDriver);
 			const auto root = driver ? Root3D(driver) : 0;
@@ -1010,7 +1010,7 @@ namespace shipmodel
 		void HideReal(DrawnCar& car, bool hide)
 		{
 			const auto part = RealDriver(car, hide);
-			handoffstage::Swap(0, &part, 1, hide, car.hidden);
+			handoff_coordinator::Swap(0, &part, 1, hide, car.hidden);
 			car.hiddenDriver = hide && part.node ? car.seated : 0;
 		}
 
@@ -1055,8 +1055,8 @@ namespace shipmodel
 			const auto rootWorld = reinterpret_cast<const float*>(root + kWorldRotate);
 			const auto anchorWorld = reinterpret_cast<const float*>(anchor + kWorldRotate);
 			float seatWorld[16]{}, local[16]{};
-			virtualdriver::Compose(rootWorld, seat, seatWorld);
-			if (!virtualdriver::Relative(anchorWorld, seatWorld, local)) { car.retryAt = now + 10000; logger::Write("OBS system=drivercopy event=attach_failed vehicle=%08X reason=bad_hull_transform", vehicle); return; }
+			far_driver_proxy::Compose(rootWorld, seat, seatWorld);
+			if (!far_driver_proxy::Relative(anchorWorld, seatWorld, local)) { car.retryAt = now + 10000; logger::Write("OBS system=drivercopy event=attach_failed vehicle=%08X reason=bad_hull_transform", vehicle); return; }
 			std::memcpy(reinterpret_cast<void*>(car.clone + kLocal), local, sizeof(local));
 			At<std::uint64_t>(car.clone, kFlags) &= ~1ull;
 			VFn<void (*)(std::uintptr_t, std::uintptr_t, char)>(anchor, kVAttachChild)(anchor, car.clone, 0);
@@ -1088,7 +1088,7 @@ namespace shipmodel
 				for (int i = 0; i < 3; ++i) at[i] = w[12 + i];
 				if (up) {
 					float seat[16]{};
-					virtualdriver::Compose(w, car.seatAt, seat);
+					far_driver_proxy::Compose(w, car.seatAt, seat);
 					const auto k = reinterpret_cast<const float*>(car.clone + kWorldRotate);
 					copyOff = std::hypot(k[12] - seat[12], k[13] - seat[13], k[14] - seat[14]);
 					const auto driver = car.seated ? CopyRef(car.seated) : 0;
@@ -1107,7 +1107,7 @@ namespace shipmodel
 		{
 			if (copy == car.shown || (copy && !car.sw.copyUp)) { if (car.shown && car.seated) HideReal(car, true); return; }
 			const auto part = RealDriver(car, copy);
-			handoffstage::Swap(car.clone, &part, 1, copy, car.hidden);  // one step, the engine's
+			handoff_coordinator::Swap(car.clone, &part, 1, copy, car.hidden);  // one step, the engine's
 			car.hiddenDriver = copy && part.node ? car.seated : 0;
 			car.shown = copy;
 			Redraw(car.anchor);
@@ -1127,7 +1127,7 @@ namespace shipmodel
 			const bool copy = car.sw.copyUp && !(At<std::uint64_t>(car.clone, kFlags) & 1);
 			const bool modelled = SeatedModel(car);
 			const bool real = modelled && car.hidden.empty();
-			const char* broken = handoffledger::Broken(false, true, real, copy, modelled);
+			const char* broken = near_far_handoff::Broken(false, true, real, copy, modelled);
 			if (broken != car.broken) {
 				car.broken = broken;
 				logger::Write("OBS system=handoff event=%s vehicle=%08X rule=%s real=%d copy=%d", broken ? "broken" : "mended", vehicle, broken ? broken : "-", int(real), int(copy));
@@ -1196,7 +1196,7 @@ namespace shipmodel
 				}
 				// 2026-12-26 (the user: a drawn driver filled the seat of a car just taken): a car you take stays empty. Same record as a dead driver.
 				bool taken = vehicleflight::PlayerDriving(vehicle);
-				taken = handoffstage::TakeTaken(vehicle) || taken;
+				taken = handoff_coordinator::TakeTaken(vehicle) || taken;
 				if (taken && !NobodyDrawn(vehicle, car.base)) {
 					MarkDead(vehicle, car.base);
 					logger::Write("OBS system=drivercopy event=record_taken vehicle=%08X", vehicle);
@@ -1232,7 +1232,7 @@ namespace shipmodel
 				const bool realThere = car.seated != 0 || car.outside != 0;
 				if (never) Detach(vehicle, car, "no_driver_for_car");
 				else if (!car.sw.copyUp && std::size_t(drawn) < kMaxDrawn) Attach(vehicle, car, ref, root, now, budget);
-				Show(vehicle, car, handoffledger::StandInShows(never, wanted, realThere));
+				Show(vehicle, car, near_far_handoff::StandInShows(never, wanted, realThere));
 				Watch(vehicle, car);
 				{
 					std::lock_guard lk(g_drawLock);
@@ -1254,7 +1254,7 @@ namespace shipmodel
 					farthest = (std::max)(farthest, d);
 				}
 				logger::Write("OBS system=drivercopy event=summary cars=%zu copies=%d real=%d templates=%zu dead=%zu nearest_copy_m=%.0f farthest_copy_m=%.0f",
-					g_drawn.size(), drawn, real, g_templates.size(), vehiclerecord::With(vehiclerecord::DriverDied).size(), drawn ? nearest : 0.0, farthest);
+					g_drawn.size(), drawn, real, g_templates.size(), vehicle_registry::With(vehicle_registry::DriverDied).size(), drawn ? nearest : 0.0, farthest);
 			}
 		}
 

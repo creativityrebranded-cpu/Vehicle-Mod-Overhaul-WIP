@@ -4,9 +4,9 @@
 #include <cstdint>
 #include <vector>
 
-namespace handoffledger { class Engine; }
-namespace handoffstage {
-	handoffledger::Engine& TheEngine();  // the one handoff engine (handoffledger.h): near or far for every car, and every switch
+namespace near_far_handoff { class Engine; }
+namespace handoff_coordinator {
+	near_far_handoff::Engine& TheEngine();  // the one handoff engine (handoffledger.h): near or far for every car, and every switch
 	// Reports from the world.
 	void DriverGuard(std::uintptr_t vehicle, std::uint32_t driverId);  // every frame, per driver: the engine shows or hides
 	void DriverMade(std::uint32_t driverId);       // a driver just created or linked: hidden before a frame can show them

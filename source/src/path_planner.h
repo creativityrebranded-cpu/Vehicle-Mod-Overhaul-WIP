@@ -13,7 +13,7 @@
 #include <queue>
 #include <vector>
 
-namespace driveline {
+namespace path_planner {
 inline constexpr double kPi = 3.14159265358979323846;
 inline double Wrap(double a) { return std::remainder(a, 2 * kPi); }
 

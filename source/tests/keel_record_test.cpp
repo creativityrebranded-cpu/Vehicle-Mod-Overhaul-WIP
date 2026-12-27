@@ -1,7 +1,7 @@
-#include "vehiclerecord.h"
+#include "vehicle_registry.h"
 #include <cstdio>
 #include <sstream>
-using namespace vehiclerecord;
+using namespace vehicle_registry;
 static int bad = 0, all = 0;
 static void Check(bool ok, const char* what) { ++all; if (!ok) { ++bad; std::printf("FAIL %s\n", what); } }
 static std::vector<std::string> Lines(const std::string& s) { std::vector<std::string> o; std::istringstream in(s); for (std::string l; std::getline(in, l);) o.push_back(l); return o; }

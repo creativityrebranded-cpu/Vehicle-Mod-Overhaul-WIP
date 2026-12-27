@@ -1,14 +1,15 @@
 #include "carmodel.h"
-#include "abandonrules.h"
+#include "abandoned_vehicle_rules.h"
 #include "runtimeforms.h"
+#include "stars_n_cars_compat.h"
 #include "inputgate.h"
 #include "fvo_addon_api.h"
-#include "holdrules.h"
+#include "vehicle_hold_rules.h"
 #include "playclock.h"
 #include "pairlease.h"
 #include "npcvehicles.h"
-#include "followerbutton.h"
-#include "vehicleowners.h"
+#include "follower_button_logic.h"
+#include "follower_vehicle_owners.h"
 #include "flightsave.h"
 #include "scantarget.h"
 #include "extralock.h"
@@ -41,9 +42,9 @@
 #include "modscene.h"
 #include "notify.h"
 #include "shipmodel.h"
-#include "handoffstage.h"
-#include "handoffledger.h"
-#include "vehiclerecord.h"
+#include "handoff_coordinator.h"
+#include "near_far_handoff.h"
+#include "vehicle_registry.h"
 #include <set>
 #include "passenger.h"
 #include "runtimecells.h"
@@ -348,7 +349,7 @@ namespace npcvehicles
 		std::vector<StandTask> g_standing;
 		struct Switch { std::uint32_t npc = 0, vehicle = 0; ULONGLONG at = 0; };
 		std::vector<Switch> g_switches;
-		vehicleowners::Owners g_owners;  // whose vehicle is whose (saved)
+		follower_vehicle_owners::Owners g_owners;  // whose vehicle is whose (saved)
 		bool PlayerStandsOnFoot();  // defined with the follower button
 		bool Tag(uptr actor, std::uint32_t keyword, bool on);
 		std::set<std::uint32_t> g_followOff;  // followers whose "follow the player" package stands aside (saved)
@@ -650,7 +651,7 @@ namespace npcvehicles
 			}
 		}
 
-		bool IsActorRef(uptr r) { return At<std::uint8_t>(r, 0x2E) == 'K'; }
+		bool IsActorRef(uptr r) { return At<std::uint8_t>(r, 0x2E) == 'K' && !stars_n_cars_compat::IsOwnRef(r); }
 		bool IsVehicle(uptr r)
 		{
 			__try {
@@ -2952,8 +2953,8 @@ namespace npcvehicles
                     // place, too high for the spot checks to see the ground, and this held it there for good. Until a spot is
                     // confirmed it now sinks slowly over the place (the terrain clearance still floors the goal).
                     // 2026-12-25: "20 m below the car", asked anew each frame, took a car under the city. The floor is fixed once.
-                    if(!std::isfinite(j.parkFloor))j.parkFloor=holdrules::ParkFloor(vp.z,j.parkFloor);
-                    g.x=j.taskX;g.y=j.taskY;g.z=holdrules::ParkSink(vp.z,j.parkFloor);g.stop=1.5;g.hold=true;g.nav.speedLimit=8.0f;
+                    if(!std::isfinite(j.parkFloor))j.parkFloor=vehicle_hold_rules::ParkFloor(vp.z,j.parkFloor);
+                    g.x=j.taskX;g.y=j.taskY;g.z=vehicle_hold_rules::ParkSink(vp.z,j.parkFloor);g.stop=1.5;g.hold=true;g.nav.speedLimit=8.0f;
                     vehicleflight::PilotFly(j.pilot,vehicle,g);return;
                 }
                 j.taskX=parkX;j.taskY=parkY;
@@ -3632,7 +3633,7 @@ namespace npcvehicles
 				if (j.playAt && (!playclock::Running() || t - j.playAt > 1000)) {
 					const ULONGLONG gap = t - j.playAt;
 					for (ULONGLONG* c : { &j.since, &j.taskAt, &j.watchAt, &j.stillSince, &j.no3DSince, &j.exitWaitSince, &j.armedAt, &j.arrStill, &j.directAt })
-						holdrules::Skip(*c, gap, t);
+						vehicle_hold_rules::Skip(*c, gap, t);
 				}
 				j.playAt = t;
 			}
@@ -4689,7 +4690,7 @@ namespace npcvehicles
 			// KO-1 (2026-11-08, kick-out port): the player takes this vehicle now: recorded at once, so traffic lets go of the pair (no re-seat, bring or move
 			// of its driver) and a birth-held chassis is released to the player (2026-11-07 21:12: FF100075 re-seated 2 s after the pull-out, FF10006C frozen).
 			trafficpool::NotePlayerTook(At<std::uint32_t>(vehicle, off::kFormId), !std::strcmp(why, "hijack") ? "hijack" : !std::strcmp(why, "hand-over") ? "hand_over" : "pulled_out");
-			handoffstage::CarTaken(At<std::uint32_t>(vehicle, off::kFormId));
+			handoff_coordinator::CarTaken(At<std::uint32_t>(vehicle, off::kFormId));
 			for (auto& j : g_jobs) {
 				if (j.phase != Phase::Idle && j.npc == oid) {
 					vehicleflight::PilotStop(j.pilot, why);
@@ -5752,17 +5753,17 @@ namespace npcvehicles
         }
 
         // The one handoff engine: it alone chooses near or far (Decide) and when each system changes side.
-        handoffledger::Engine& g_engine=handoffstage::TheEngine();
+        near_far_handoff::Engine& g_engine=handoff_coordinator::TheEngine();
         // What is really there against what the record says, before a car is shown as real and again after.
         const char* Unsound(std::uint32_t id)
         {
             const uptr car=RefById(id);const std::uint32_t driverId=VehicleDriverId(id);const uptr driver=driverId?RefById(driverId):0;
             if(!car||!driver)return "driver_not_seated";
-            handoffledger::Truth t;
+            near_far_handoff::HandoffState t;
             const uptr base=At<uptr>(car,0x98);t.baseNow=base?At<std::uint32_t>(base,off::kFormId):0;t.driverNow=driverId;
-            {std::lock_guard record(vehiclerecord::Lock());if(const auto* known=vehiclerecord::Records().Find(id)){t.baseRecord=known->base;if(known->Is(vehiclerecord::Traffic))t.driverRecord=known->driver;}}
+            {std::lock_guard record(vehicle_registry::Lock());if(const auto* known=vehicle_registry::Records().Find(id)){t.baseRecord=known->base;if(known->Is(vehicle_registry::Traffic))t.driverRecord=known->driver;}}
             t.seated=SeatedNow(driver,car,InVehicle(driver)==car);t.driverApart=SeatDist(driver,car);
-            return handoffledger::Discontinuity(t);
+            return near_far_handoff::Discontinuity(t);
         }
         void TellUnsound(std::uint32_t id,const char* why,const char* when)
         {
@@ -5772,33 +5773,33 @@ namespace npcvehicles
         }
         void EngineWire()
         {
-            using namespace handoffledger;
+            using namespace near_far_handoff;
             if(g_engine.log)return;
             g_engine.log=[](std::uint32_t id,const Ledger& l,const char* what){
                 if(std::strcmp(what,"switching")&&std::strcmp(what,"switched"))  // every car: starts, ends, failures
-                    logger::Write("OBS system=handoff event=%s vehicle=%08X side=%s target=%s number=%u system=%s why=%s",what,id,l.side==Side::Far?"far":"near",l.target==Side::Far?"far":"near",l.number,l.system,l.why);
+                    logger::Write("OBS system=handoff event=%s vehicle=%08X side=%s target=%s number=%u system=%s why=%s",what,id,l.side==SimTier::Far?"far":"near",l.target==SimTier::Far?"far":"near",l.number,l.system,l.why);
             };
             const auto view=[](std::uint32_t id){shipmodel::DriverView v;shipmodel::DriverViewOf(id,v);return v;};
-            auto& driver=g_engine.systems[int(Sys::Driver)];
-            driver.check=[view](std::uint32_t id,Side to,std::uint32_t){  // the incoming one must be there before anything swaps
+            auto& driver=g_engine.systems[int(Subsystem::Driver)];
+            driver.check=[view](std::uint32_t id,SimTier to,std::uint32_t){  // the incoming one must be there before anything swaps
                 const auto v=view(id);
                 if(v.never)return Answer::Ready;
-                if(to==Side::Far)return v.copyReady?Answer::Ready:Answer::NotYet;
+                if(to==SimTier::Far)return v.copyReady?Answer::Ready:Answer::NotYet;
                 const char* why=Unsound(id);TellUnsound(id,why,"before");
                 if(!why&&v.realSeated)return Answer::Ready;
                 SeatDriver(RefById(VehicleDriverId(id)),RefById(id));  // ask for it, not only wait. The stand-in stays until the check passes
                 return Answer::NotYet;};
-            driver.change=[](std::uint32_t id,Side to,std::uint32_t){shipmodel::DriverShow(id,to==Side::Far);};
-            driver.settled=[view](std::uint32_t id,Side to,std::uint32_t){
+            driver.change=[](std::uint32_t id,SimTier to,std::uint32_t){shipmodel::DriverShow(id,to==SimTier::Far);};
+            driver.settled=[view](std::uint32_t id,SimTier to,std::uint32_t){
                 const auto v=view(id);
-                return v.never||(to==Side::Far?v.copyShown&&!v.realShown:v.realShown&&!v.copyShown)?Answer::Ready:Answer::NotYet;};
-            driver.verify=[view](std::uint32_t id,Side to){  // after the switch: what really shows. A failure puts the stand-in back
-                const auto v=view(id);if(v.never||to==Side::Far)return true;
+                return v.never||(to==SimTier::Far?v.copyShown&&!v.realShown:v.realShown&&!v.copyShown)?Answer::Ready:Answer::NotYet;};
+            driver.verify=[view](std::uint32_t id,SimTier to){  // after the switch: what really shows. A failure puts the stand-in back
+                const auto v=view(id);if(v.never||to==SimTier::Far)return true;
                 const char* why=Unsound(id);TellUnsound(id,why,"after");
                 return !why&&v.realShown;};
-            auto& movement=g_engine.systems[int(Sys::Movement)];  // the driving code carries out the engine's choice; the engine checks that it did
-            movement.check=[](std::uint32_t id,Side to,std::uint32_t){return (to==Side::Far)==vehicleflight::relocate::OnRail(id)?Answer::Ready:Answer::NotYet;};
-            driver.undo=[](std::uint32_t id,Side back,std::uint32_t){shipmodel::DriverShow(id,back==Side::Far);};
+            auto& movement=g_engine.systems[int(Subsystem::Movement)];  // the driving code carries out the engine's choice; the engine checks that it did
+            movement.check=[](std::uint32_t id,SimTier to,std::uint32_t){return (to==SimTier::Far)==vehicleflight::relocate::OnRail(id)?Answer::Ready:Answer::NotYet;};
+            driver.undo=[](std::uint32_t id,SimTier back,std::uint32_t){shipmodel::DriverShow(id,back==SimTier::Far);};
         }
 
         // Trace only (2026-12-26): the moment a traffic car goes wrong, once per change: position jump, standing 30 s, no driver at the car,
@@ -5827,7 +5828,7 @@ namespace npcvehicles
         // Every traffic car: the engine's own choice, carried through each system in order.
         void EngineTraffic(const std::vector<shipmodel::DriverCar>& cars,ULONGLONG now)
         {
-            using namespace handoffledger;
+            using namespace near_far_handoff;
             static std::set<std::uint32_t> held;
             EngineWire();
             std::set<std::uint32_t> seen;
@@ -5838,8 +5839,8 @@ namespace npcvehicles
                 seen.insert(f.vehicle);
                 TrafficTrace(f,ref,now);
                 if(!Has3D(ref)||!VehicleDriverId(f.vehicle))continue;  // no driver on record: none to switch to (the copy stays)  // no model: nothing is shown, so nothing to switch (2026-12-26 run: 19 timeouts retrying on unloaded cars)
-                const Side side=g_engine.Chosen(f.vehicle);
-                g_engine.See(f.vehicle,At<std::uint32_t>(base,off::kFormId),Side::Near,now);
+                const SimTier side=g_engine.Chosen(f.vehicle);
+                g_engine.See(f.vehicle,At<std::uint32_t>(base,off::kFormId),SimTier::Near,now);
                 if(vehiclehits::Wrecked(f.vehicle))g_engine.Emergency(f.vehicle,now);
                 else g_engine.Want(f.vehicle,side,now);  // it stays at least two seconds on a side: no flickering at the boundary
             }
@@ -7683,7 +7684,7 @@ namespace npcvehicles
 
     bool DriverKilled(std::uint32_t vehicle)
     {
-        const auto id=vehiclerecord::DriverFor(vehicle);const uptr driver=id?RefById(id):0;
+        const auto id=vehicle_registry::DriverFor(vehicle);const uptr driver=id?RefById(id):0;
         return driver&&Dead(driver);
     }
 
@@ -8805,7 +8806,7 @@ namespace npcvehicles
         g_pairMoveReceipt=0;g_pairMoveObservation={};
         ++g_relocEpoch;FinishRelocation();g_stockTransfers.clear();FarReset();
 #endif
-		for(auto& p:g_posts)p={};g_spotTrash.clear();g_standing.clear();g_switches.clear();g_spareOut=false;g_owners.list.clear();g_excluded.clear();g_followOff.clear();g_attackers.clear();g_crimeCharged.clear();handoffstage::TheEngine().Clear();
+		for(auto& p:g_posts)p={};g_spotTrash.clear();g_standing.clear();g_switches.clear();g_spareOut=false;g_owners.list.clear();g_excluded.clear();g_followOff.clear();g_attackers.clear();g_crimeCharged.clear();handoff_coordinator::TheEngine().Clear();
 		g_passengerRequest = 0; g_passengerAttempt = {};
 		g_boardVehicle = 0; g_boardKeyword = 0; g_boardUntil = 0;
 		g_swapVehicle = 0; g_swapKeyword = 0; g_swapped = 0;
@@ -9045,7 +9046,7 @@ namespace npcvehicles
 		std::uint32_t FreeCarNear(uptr player, double x, double y, const std::vector<std::uint32_t>& taken)
 		{
 			static thread_local world::Snapshot snap;
-			double best = followerbutton::kNear; std::uint32_t found = 0;
+			double best = follower_button_logic::kNear; std::uint32_t found = 0;
 			if (world::Vehicles(snap))
 				for (std::uint32_t i = 0; i < snap.count && i < world::kMaxVehicles; ++i) {
 					const auto& v = snap.v[i];
@@ -9277,7 +9278,7 @@ namespace npcvehicles
 				const auto id = At<std::uint32_t>(a, off::kFormId);
 				const auto them = At<game::Vec3>(a, off::kRefPosition);
 				const int doing = Engaged(player, a);
-				followerbutton::Seen s;
+				follower_button_logic::FollowerContext s;
 				s.walking = doing == 1; s.inCar = doing == 2; s.waiting = doing == 3;
 				std::uint32_t nearCar = 0, spare = 0, own = 0;
 				auto barred = taken; for (const auto v : OthersCars(id)) barred.push_back(v);
@@ -9312,28 +9313,28 @@ namespace npcvehicles
 					s.own = own != 0;
 				}
 				else if (!doing) continue;  // on foot and not in our hands: nothing to leave or change
-				const auto act = key == Key::Enter ? followerbutton::Enter(s) : followerbutton::Leave(s);
+				const auto act = key == Key::Enter ? follower_button_logic::Enter(s) : follower_button_logic::Leave(s);
 				Job* j = JobOf(id);
-				if (act != followerbutton::Act::Nothing) std::erase_if(g_switches, [&](const Switch& x) { return x.npc == id; });  // the newest press wins
-				if (act != followerbutton::Act::Nothing && act != followerbutton::Act::Refuse && act != followerbutton::Act::NoCar && act != followerbutton::Act::CallOff) Exclude(a);
+				if (act != follower_button_logic::FollowerAction::Nothing) std::erase_if(g_switches, [&](const Switch& x) { return x.npc == id; });  // the newest press wins
+				if (act != follower_button_logic::FollowerAction::Nothing && act != follower_button_logic::FollowerAction::Refuse && act != follower_button_logic::FollowerAction::NoCar && act != follower_button_logic::FollowerAction::CallOff) Exclude(a);
 				switch (act) {
-				case followerbutton::Act::GetInOwn:
+				case follower_button_logic::FollowerAction::GetInOwn:
 					if (Seat(a, own)) { taken.push_back(own); notify::Show("Getting in"); }
 					else notify::Show("Your follower cannot get in");
 					break;
-				case followerbutton::Act::FetchOwn:
+				case follower_button_logic::FollowerAction::FetchOwn:
 					vehicleflight::FetchCar(id, own); taken.push_back(own); notify::Show("Fetching their vehicle");
 					break;
-				case followerbutton::Act::GetInLast:
-				case followerbutton::Act::GetInNear: {
-					const std::uint32_t car = act == followerbutton::Act::GetInLast ? last : nearCar;
+				case follower_button_logic::FollowerAction::GetInLast:
+				case follower_button_logic::FollowerAction::GetInNear: {
+					const std::uint32_t car = act == follower_button_logic::FollowerAction::GetInLast ? last : nearCar;
 					if (Seat(a, car)) { taken.push_back(car); usedLast = usedLast || car == last; }
 					else notify::Show("Your follower cannot get in");
 					break;
 				}
-				case followerbutton::Act::GetInLooked:
-				case followerbutton::Act::GetInSpare: {
-					const std::uint32_t car = act == followerbutton::Act::GetInLooked ? look : spare;
+				case follower_button_logic::FollowerAction::GetInLooked:
+				case follower_button_logic::FollowerAction::GetInSpare: {
+					const std::uint32_t car = act == follower_button_logic::FollowerAction::GetInLooked ? look : spare;
 					if (Seat(a, car)) {
 						taken.push_back(car);
 						notify::Show("Getting in");
@@ -9341,20 +9342,20 @@ namespace npcvehicles
 					else notify::Show("Your follower cannot get in");
 					break;
 				}
-				case followerbutton::Act::SummonSpare:
+				case follower_button_logic::FollowerAction::SummonSpare:
 					vehicleflight::FetchCar(id, spare); taken.push_back(spare); notify::Show("Fetching a spare vehicle");
 					break;
-				case followerbutton::Act::Refuse: notify::Show("That vehicle is taken or wrecked"); break;
-				case followerbutton::Act::Nothing:
+				case follower_button_logic::FollowerAction::Refuse: notify::Show("That vehicle is taken or wrecked"); break;
+				case follower_button_logic::FollowerAction::Nothing:
 					if (key == Key::Enter && doing) notify::Show(doing == 2 ? "Already in. Hold to get out" : "Already on the way");
 					break;
-				case followerbutton::Act::Summon:
+				case follower_button_logic::FollowerAction::Summon:
 					vehicleflight::FetchCar(id, last); usedLast = true; taken.push_back(last);
 					notify::Show("Fetching their vehicle");
 					break;
-				case followerbutton::Act::Switch:
-				case followerbutton::Act::CallOff:
-					if (act == followerbutton::Act::Switch) {
+				case follower_button_logic::FollowerAction::Switch:
+				case follower_button_logic::FollowerAction::CallOff:
+					if (act == follower_button_logic::FollowerAction::Switch) {
 						std::erase_if(g_switches, [&](const Switch& x) { return x.npc == id; });
 						g_switches.push_back({ id, look, GetTickCount64() });
 						taken.push_back(look);
@@ -9363,13 +9364,13 @@ namespace npcvehicles
 					else std::erase_if(g_switches, [&](const Switch& x) { return x.npc == id; });
 					if (doing == 3) vehicleflight::CancelFetch(id);
 					else if (j) { pilotquest::Release(j->pilot - 1); Set(*j, Phase::Idle); j->order = 0; }
-					notify::Show(act == followerbutton::Act::Switch ? "Changing vehicle" : "Called off");
+					notify::Show(act == follower_button_logic::FollowerAction::Switch ? "Changing vehicle" : "Called off");
 					break;
-				case followerbutton::Act::GetOut: {
+				case follower_button_logic::FollowerAction::GetOut: {
 				getOut:
 					const uptr car = InVehicle(a);
 					if (InCombat(a)) Calm(a);
-					if (j && j->phase == Phase::Following && act == followerbutton::Act::Switch) {  // stop here and out, not over to you
+					if (j && j->phase == Phase::Following && act == follower_button_logic::FollowerAction::Switch) {  // stop here and out, not over to you
 						const auto q = At<game::Vec3>(car, off::kRefPosition);
 						SetCrewOrder(j->vehicle, CrewOrder::Follow);
 						j->ordered = true; j->stallAt = 0; j->comeAt = 0; j->joinOnFoot = false; j->getOut = j->landing = true; j->comeX = q.x; j->comeY = q.y;
@@ -9389,10 +9390,10 @@ namespace npcvehicles
 						std::erase_if(g_standing, [&](const StandTask& t) { return t.npc == id; });
 						g_standing.push_back({ id, At<std::uint32_t>(car, off::kFormId), 0, GetTickCount64(), q.x, q.y, q.z });
 					}
-					notify::Show(act == followerbutton::Act::Switch ? "Changing vehicle" : "Getting out");
+					notify::Show(act == follower_button_logic::FollowerAction::Switch ? "Changing vehicle" : "Getting out");
 					break;
 				}
-				case followerbutton::Act::NoCar: notify::Show("No vehicle for your follower"); break;
+				case follower_button_logic::FollowerAction::NoCar: notify::Show("No vehicle for your follower"); break;
 				default: break;
 				}
 				logger::Write("OBS system=follow.button npc=%08X act=%d doing=%d last=%08X last_away=%.0f near=%08X", id, int(act), doing, last, s.lastAway, nearCar);
@@ -9578,7 +9579,7 @@ namespace npcvehicles
 	void GarageKeyTick()
 	{
 		static ULONGLONG at = 0, loaded = 0; static unsigned load = 0; static std::set<int> held; static std::string saved;
-		static ULONGLONG gave[abandon::kKeyNameCount] = {};
+		static ULONGLONG gave[abandoned_vehicle_rules::kKeyNameCount] = {};
 		if (!features::On(features::Id::Garage)) return;  // Garage system off: the keys and their record stay as they are
 		const ULONGLONG now = GetTickCount64();
 		std::vector<std::string> lines;
@@ -9592,10 +9593,10 @@ namespace npcvehicles
 		if (!player || !GetPrivateProfileIntW(L"Keys", L"enabled", 1, fvopaths::Settings().c_str())) return;
 		const auto file = runtimeforms::LoadedPlugin("FVO_NPCPilots.esm");
 		if (!file) return;
-		std::uint32_t car[abandon::kKeyNameCount] = {};
+		std::uint32_t car[abandoned_vehicle_rules::kKeyNameCount] = {};
 		for (const auto& g : trafficpool::Garage())
-			for (int k = 0; k < abandon::kKeyNameCount; ++k) if (g.name == abandon::kKeyNames[k]) car[k] = g.vehicle;
-		for (int k = 0; k < abandon::kKeyNameCount; ++k) {
+			for (int k = 0; k < abandoned_vehicle_rules::kKeyNameCount; ++k) if (g.name == abandoned_vehicle_rules::kKeyNames[k]) car[k] = g.vehicle;
+		for (int k = 0; k < abandoned_vehicle_rules::kKeyNameCount; ++k) {
 			const uptr item = runtimeforms::Lookup(runtimeforms::RuntimeId(file, kKeyLocal + k));
 			if (!item) return;  // an older copy of the plugin without keys
 			const int count = ItemCount(player, item);
@@ -9615,9 +9616,9 @@ namespace npcvehicles
 			if (used) {
 				trafficpool::SelectGarage(car[k]);
 				vehicleflight::RequestSummon();
-				notify::Show("Summoning %s", abandon::kKeyNames[k]);
+				notify::Show("Summoning %s", abandoned_vehicle_rules::kKeyNames[k]);
 			}
-			logger::Write("OBS system=keys event=%s name=%s vehicle=%08X", used ? "used" : "given", abandon::kKeyNames[k], car[k]);
+			logger::Write("OBS system=keys event=%s name=%s vehicle=%08X", used ? "used" : "given", abandoned_vehicle_rules::kKeyNames[k], car[k]);
 		}
 		std::string out;
 		for (const int k : held) out += "keys=" + std::to_string(k) + "\n";
@@ -9672,13 +9673,13 @@ namespace npcvehicles
 		const uptr player = Ptr(addr::kPlayerCharacterPtr);
 		const uptr mine = player ? InVehicle(player) : 0;
 		const std::uint32_t mineId = mine ? At<std::uint32_t>(mine, off::kFormId) : 0;
-		std::vector<vehiclerecord::Table::Seen> seen;
+		std::vector<vehicle_registry::Table::Seen> seen;
 		for (std::uint32_t i = 0; i < snap.count && i < world::kMaxVehicles; ++i) {
 			const auto& v = snap.v[i];
 			if (v.formId) seen.push_back({ v.formId, v.baseId, v.pos[0], v.pos[1], v.pos[2], v.formId == mineId });
 		}
-		std::lock_guard record(vehiclerecord::Lock());
-		auto& records = vehiclerecord::Records();
+		std::lock_guard record(vehicle_registry::Lock());
+		auto& records = vehicle_registry::Records();
 		if (since && now - since < 30000) {
 			std::vector<std::uint32_t> old;
 			for (const auto& [id, c] : records.cars) if (c.loaded && (id >> 24) == 0xFF) old.push_back(id);
@@ -9695,7 +9696,7 @@ namespace npcvehicles
 
 	void Continuity()
 	{
-		using Saved = vehiclerecord::Table::Order;
+		using Saved = vehicle_registry::Table::Order;
 		if (!flightsave::Ready()) return;
 		static std::vector<Saved> pending; static unsigned load = 0; static ULONGLONG since = 0, at = 0;
 		const ULONGLONG now = GetTickCount64();
@@ -9704,7 +9705,7 @@ namespace npcvehicles
 		if (justLoaded) since = now;
 		MatchSavedCars(justLoaded);
 		if (justLoaded || (since && now - since < 3000 && now - at >= 1000)) {  // (read again: a car may have got its new number)
-			std::lock_guard record(vehiclerecord::Lock()); pending = vehiclerecord::Records().Orders();
+			std::lock_guard record(vehicle_registry::Lock()); pending = vehicle_registry::Records().Orders();
 		}
 		if (now - at < 1000) return;
 		at = now;
@@ -9734,7 +9735,7 @@ namespace npcvehicles
 			const bool finite = spot && std::isfinite(j.orderX) && std::isfinite(j.orderY);
 			orders.push_back({ j.vehicle, j.npc, j.order, finite ? j.orderX : 0.0, finite ? j.orderY : 0.0 });
 		}
-		std::lock_guard record(vehiclerecord::Lock()); vehiclerecord::Records().Orders(orders);
+		std::lock_guard record(vehicle_registry::Lock()); vehicle_registry::Records().Orders(orders);
 	}
 
 	CrewOrder CrewOrderOf(std::uint32_t vehicleId)

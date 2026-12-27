@@ -2,7 +2,7 @@
 // game's own (virtualphysics.h, fleetrail_policy.h, handoffledger.h, spawnflow.h); "before" is what the build of 2026-12-26 23:02 did.
 #include "virtualphysics.h"
 #include "fleetrail_policy.h"
-#include "handoffledger.h"
+#include "near_far_handoff.h"
 #include "traffic/spawnflow.h"
 #include <cstdio>
 #include <vector>
@@ -27,7 +27,7 @@ static Ride Go(bool once, double v, double dt, int engine) {
 // A far car (900 m out) over `seconds`: its body is away for .12 s every 5 s; its line ends `end` m ahead. Who holds it?
 struct Held { int toNear = 0; double farShare = 0; };
 static Held Hold(bool now, double end, bool bodyGoes) {
-    handoffledger::Engine e; Held h; bool owner = true; int ticks = 0, far_ = 0; std::uint64_t t = 100000;
+    near_far_handoff::Engine e; Held h; bool owner = true; int ticks = 0, far_ = 0; std::uint64_t t = 100000;
     for (int i = 0; i < 1800; ++i, t += 16) { const bool body = !(bodyGoes && i % 300 < 8); const bool was = owner; const auto c = e.Decide(7, { 900, 900, 160, body, owner, false, 0 }, t);
         if (c.share >= 1) owner = false; else if (body && (now ? fleetrail::HasLine(end) : end >= 8.0)) owner = true; else owner = now && fleetrail::StaysFar(owner, true, c.share, end);
         h.toNear += was && !owner; far_ += owner; ++ticks; }

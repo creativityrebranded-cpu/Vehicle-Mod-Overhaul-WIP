@@ -1,7 +1,7 @@
 // Who sits in a traffic car, from far to near: a stand-in until the real driver is there, and the real one asked for where he can be made.
 // Runs the game's own rules: planowner.h (which cars), handoffledger.h (stand-in or not), traffic/spawnflow.h (when to ask).
 #include "planowner.h"
-#include "handoffledger.h"
+#include "near_far_handoff.h"
 #include "traffic/spawnflow.h"
 #include <algorithm>
 #include <cstdio>
@@ -19,12 +19,12 @@ int main() {
         for (double d = 700; d > 20; d -= 20 * .1) {
             const bool loaded = d < 260; wait -= .1;
             if (!real && wait <= 0 && (now ? spawnflow::AskForDriver(d, 400, loaded ? 1 : 0) : d <= 400)) { if (loaded) { real = true; madeAt = d; } else { ++refused; wait = 5 << std::min(fails++, 5); } }
-            const bool listed = now ? true : real, someone = real || (listed && handoffledger::StandInShows(false, false, real)); if (!someone) empty += .1;
+            const bool listed = now ? true : real, someone = real || (listed && near_far_handoff::StandInShows(false, false, real)); if (!someone) empty += .1;
         }
         std::printf("%s: seat empty %.1f s, refused %d, real driver at %.0f m\n", now ? "now   " : "before", empty, refused, madeAt);
         if (now) { CHECK(empty == 0, "%.1f", empty); CHECK(refused == 0, "%d", refused); CHECK(madeAt > 250, "%.0f", madeAt); } else { CHECK(empty > 5 && refused > 0, "the old way does not show the fault"); }
     }
-    CHECK(!handoffledger::StandInShows(true, false, false), "a dead driver's or a taken car's seat was filled"); CHECK(!handoffledger::StandInShows(false, false, true), "two in one seat");
+    CHECK(!near_far_handoff::StandInShows(true, false, false), "a dead driver's or a taken car's seat was filled"); CHECK(!near_far_handoff::StandInShows(false, false, true), "two in one seat");
     CHECK(spawnflow::AskForDriver(100, 250, -1), "an older core that cannot say must still be asked"); CHECK(!spawnflow::AskForDriver(300, 250, 1), "beyond the range");
     std::printf("%d checks, %d failed\n", done_, bad); return bad ? 1 : 0;
 }

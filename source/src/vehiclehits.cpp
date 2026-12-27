@@ -1,5 +1,5 @@
 #include "vehiclehits.h"
-#include "vehiclerecord.h"
+#include "vehicle_registry.h"
 #include "flightsave.h"
 #include "features.h"
 
@@ -92,7 +92,7 @@ namespace vehiclehits
         Proj g_live[kMax];                                  // main thread
 		int g_liveCount = 0;
 
-		using Damage = vehiclerecord::Hurt;  // a vehicle's damage is on its record
+		using Damage = vehicle_registry::Hurt;  // a vehicle's damage is on its record
 
 		bool g_iniRead = false;
 		float g_hitDamage = 20.0f, g_weaponScale = 1.0f, g_limitIni = 0.0f, g_playerHealth = 0.0f, g_vehicleHealth = 300.0f, g_driverShare = 0.25f, g_ramCap = 0.35f, g_shotCap = 0.20f;
@@ -437,17 +437,17 @@ namespace vehiclehits
 		Damage* DamageFor(std::uint32_t id, bool create)
 		{
 			if (!id) return nullptr;
-			std::lock_guard record(vehiclerecord::Lock());
-			if (create) return &vehiclerecord::Records().At(id).hurt;
-			auto* car = vehiclerecord::Records().Find(id);
+			std::lock_guard record(vehicle_registry::Lock());
+			if (create) return &vehicle_registry::Records().At(id).hurt;
+			auto* car = vehicle_registry::Records().Find(id);
 			return car && (car->hurt.amount > 0 || car->hurt.lastHit) ? &car->hurt : nullptr;  // never hit: nothing to tell
 		}
 
 		std::vector<std::uint32_t> Hurting()
 		{
-			std::lock_guard record(vehiclerecord::Lock());
+			std::lock_guard record(vehicle_registry::Lock());
 			std::vector<std::uint32_t> ids;
-			for (const auto& [id, car] : vehiclerecord::Records().cars) if (car.hurt.amount > 0) ids.push_back(id);
+			for (const auto& [id, car] : vehicle_registry::Records().cars) if (car.hurt.amount > 0) ids.push_back(id);
 			return ids;
 		}
 
@@ -800,9 +800,9 @@ namespace vehiclehits
 
 	bool LastHitByYourSide(std::uint32_t& vehicleFormId, unsigned long long& at)
 	{
-		std::lock_guard record(vehiclerecord::Lock());
-		const vehiclerecord::Car* best = nullptr;
-		for (const auto& [id, car] : vehiclerecord::Records().cars) if (car.hurt.lastSide == 1 && (!best || car.hurt.lastHit > best->hurt.lastHit)) best = &car;
+		std::lock_guard record(vehicle_registry::Lock());
+		const vehicle_registry::Car* best = nullptr;
+		for (const auto& [id, car] : vehicle_registry::Records().cars) if (car.hurt.lastSide == 1 && (!best || car.hurt.lastHit > best->hurt.lastHit)) best = &car;
 		if (!best) return false;
 		vehicleFormId = best->id;
 		at = best->hurt.lastHit;

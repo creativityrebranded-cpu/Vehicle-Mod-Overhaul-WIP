@@ -8,7 +8,7 @@
 #include <mutex>
 #include <vector>
 
-namespace carpush {
+namespace vehicle_push_control {
 namespace rules {
 constexpr double jump = 2.5;         // m/s in one step; full brakes or full pedal make about .2
 constexpr unsigned long long fresh = 200, quiet = 500;  // ms: an older last speed says nothing; one push is told once

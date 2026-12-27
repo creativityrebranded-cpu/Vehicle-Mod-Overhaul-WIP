@@ -1,6 +1,6 @@
-#include "vehiclerecord.h"
+#include "vehicle_registry.h"
 
-namespace vehiclerecord {
+namespace vehicle_registry {
 std::recursive_mutex& Lock() { static std::recursive_mutex m; return m; }
 Table& Records() { static Table t; return t; }
 bool Has(std::uint32_t id, std::uint32_t mark) { std::lock_guard l(Lock()); return Records().Has(id, mark); }

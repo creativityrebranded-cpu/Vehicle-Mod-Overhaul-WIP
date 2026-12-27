@@ -8,7 +8,7 @@
 #include "routesurvey_run.h"
 #include "worldroad.h"
 #include "trafficpool.h"
-#include "abandonrules.h"
+#include "abandoned_vehicle_rules.h"
 #include "vehiclehits.h"
 #include "playclock.h"
 #include "relocation.h"
@@ -17,7 +17,7 @@
 #include "modeladmission.h"
 #include "vehiclekeep.h"
 #include "loadedarea.h"
-#include "handoffstage.h"
+#include "handoff_coordinator.h"
 #include "vehiclelifecycle.h"
 #include "camera_visibility.h"
 #include "traffic/traffic_api.h"
@@ -46,7 +46,7 @@
 #include "vehicleworld.h"
 #include "environment.h"
 #include "vehicleflight.h"
-#include "vehiclerecord.h"
+#include "vehicle_registry.h"
 #include "vehicle_probe.h"
 #include "routeedit.h"
 #include "secretunpause.h"
@@ -159,18 +159,18 @@ namespace
 		const unsigned b = r ? BaseIdOf(r) : 0;
 		if (!id || !b) return;
 		const bool actor = npcvehicles::LooksLikeActor(r);
-		vehiclerecord::Remember(id, b, actor);
+		vehicle_registry::Remember(id, b, actor);
 	}
 	uptr TrafficRef(std::uint32_t id)
 	{
 		const uptr r = Ref(id);
 		if (!r) return 0;
-		vehiclerecord::Name name;
-		if (!vehiclerecord::NameOf(id, name)) return r;
+		vehicle_registry::Name name;
+		if (!vehicle_registry::NameOf(id, name)) return r;
 		const unsigned now = BaseIdOf(r);
 		if (now == name.base) return r;
 		if (name.actor && npcvehicles::LooksLikeActor(r)) return r;
-		if (vehiclerecord::TellReused(id))
+		if (vehicle_registry::TellReused(id))
 			logger::Write("FVO traffic: id %08X now names a different object (base %08X, was %08X): the game reused it after deleting the reference; treated as gone", id, now, name.base);
 		return 0;
 	}
@@ -828,7 +828,7 @@ namespace
 				if(!factory)logger::Write("OBS system=traffic.simple step=make vehicle=%08X base=%08X cell=%s dist=%.0f at=%.1f,%.1f,%.1f load_ms=%.1f grid=%d,%d",
 					id,baseId,spotCell==cell?"player_cell":waitingSince?"streamed_cell":"spot_cell",std::hypot(x-current.x,y-current.y),x,y,z,
 					double(waited),cellHow.gx,cellHow.gy);
-                if(id)vehiclerecord::Uncollected(id,true);
+                if(id)vehicle_registry::Uncollected(id,true);
                 #ifndef FVO_RELEASE
                 if(id&&factory)RememberFactoryStock(id,*factory);
                 #endif
@@ -934,10 +934,10 @@ namespace
 		if(!vehicle){if(seatResult)*seatResult=-99;return 0;}
 		return RequestBirth({FvoBirthSource::Legacy,FvoBirthWindow::Closed,1,0,-1,base,vehicle,x,y,z,heading},seatResult);
 	}
-    void RememberFactoryDriver(unsigned driver,unsigned vehicle){vehiclerecord::MadeDriver(driver,vehicle); handoffstage::DriverMade(driver);}
-    unsigned MadeDriverOf(unsigned vehicle){return vehiclerecord::DriverFor(vehicle);}  // E2: a car is seen through its driver
+    void RememberFactoryDriver(unsigned driver,unsigned vehicle){vehicle_registry::MadeDriver(driver,vehicle); handoff_coordinator::DriverMade(driver);}
+    unsigned MadeDriverOf(unsigned vehicle){return vehicle_registry::DriverFor(vehicle);}  // E2: a car is seen through its driver
 	unsigned g_lastMadeVehicle = 0;
-	void RememberDriver(unsigned id) { vehiclerecord::MadeDriver(id, g_lastMadeVehicle); handoffstage::DriverMade(id); }
+	void RememberDriver(unsigned id) { vehicle_registry::MadeDriver(id, g_lastMadeVehicle); handoff_coordinator::DriverMade(id); }
 	// Ghost shield coverage (2026-11-25): every run-time (0xFF) driver seen seat-linked to a run-time traffic vehicle, whether or not a
 	// registry made it (legacy save drivers, scripted/supply/patrol pilots). Sticky until the actor stops resolving or the player takes
 	// the vehicle, so a driver the game unseats stays covered. loadedarea::Tick runs the shield on these every frame.
@@ -958,7 +958,7 @@ namespace
 	}
 	int ApiMakeTraffic(unsigned id, int actor)
 	{
-        vehiclerecord::Person person;const bool known=vehiclerecord::PersonOf(id,person);
+        vehicle_registry::Person person;const bool known=vehicle_registry::PersonOf(id,person);
         if((actor&&known&&person.adopted)||(!actor&&HasAdoption(id)))return 0;
 		const uptr r = TrafficRef(id);
 		if (!r) return 0;
@@ -967,7 +967,7 @@ namespace
 		// Registries belong to the controller, never the engine callback.
         if(actor){
             if(!known||!person.made||(!FactoryStockId(person.vehicle)&&!HasAdoption(person.vehicle)))RememberDriver(id);
-        }else {g_lastMadeVehicle=id;vehiclerecord::MadeVehicle(id);}
+        }else {g_lastMadeVehicle=id;vehicle_registry::MadeVehicle(id);}
 		g_unpersisted[id]=actor;QueuePersist(id,actor);
 		return (At<unsigned>(r,kFormFlags)&kPersistentFlag)?1:0;
 	}
@@ -1093,8 +1093,8 @@ namespace
 			logger::ObserveReference("traffic.persist",id,1,"event=lost actor=%d flags=%08X",actor,flags);
 			g_unpersisted[id]=actor;
 		};
-		for(const unsigned id:vehiclerecord::MadeVehicles())watch(id,0);
-		for(const auto& [id,vehicle]:vehiclerecord::MadeDrivers()){vehiclerecord::Person person;if(vehiclerecord::PersonOf(id,person)&&!person.adopted)watch(id,1);}
+		for(const unsigned id:vehicle_registry::MadeVehicles())watch(id,0);
+		for(const auto& [id,vehicle]:vehicle_registry::MadeDrivers()){vehicle_registry::Person person;if(vehicle_registry::PersonOf(id,person)&&!person.adopted)watch(id,1);}
 	}
 	void ServiceVisibility(){
 		WatchPersistence();
@@ -1211,8 +1211,8 @@ namespace
             const int screen=ApiPresentation();FvoTrafficPlayer pl{};
             if(!screen||!ApiPlayer(&pl)||!std::isfinite(x)||!std::isfinite(y)||!std::isfinite(z)||!std::isfinite(heading))return {};
             const auto owned=lifecycle::Keep(TrafficRef(id),id);if(!owned)return {};
-            vehiclerecord::Person person;
-            const auto authority=CaptureTrafficAuthority(vehiclerecord::PersonOf(id,person)&&person.made?person.vehicle:id);
+            vehicle_registry::Person person;
+            const auto authority=CaptureTrafficAuthority(vehicle_registry::PersonOf(id,person)&&person.made?person.vehicle:id);
             const auto poseGeneration=npcvehicles::PoseGeneration(id);
             if(!poseGeneration)return {};
             const auto sourceRef=reinterpret_cast<uptr>(owned.get());
@@ -1439,8 +1439,8 @@ namespace
 	}
 	void NotePairHealth(unsigned vehicle, unsigned driver, trafficpair::Seen seen, ULONGLONG now)
 	{
-		std::lock_guard record(vehiclerecord::Lock());
-		auto& r = vehiclerecord::Records().At(vehicle).live;
+		std::lock_guard record(vehicle_registry::Lock());
+		auto& r = vehicle_registry::Records().At(vehicle).live;
         if(r.healthDriver!=driver){r.health=trafficpair::PairHealth::Unproven;r.notSeatedSince=r.lastObservation=0;r.healthDriver=driver;}
         // WatchDrivers normally samples every 2 s. An unobserved interval cannot prove a fault.
         if(!r.lastObservation||now<r.lastObservation||now-r.lastObservation>3500)r.notSeatedSince=0;
@@ -1489,7 +1489,7 @@ namespace
         const auto it=g_adoptions.find(vehicle);
         if(it==g_adoptions.end())return false;
         if(it->second.cruise&&!vehicleflight::Cruising()) {  // Cruise is off: the car is yours again
-            if(it->second.wasPlayers)vehiclerecord::Set(vehicle,vehiclerecord::Took);
+            if(it->second.wasPlayers)vehicle_registry::Set(vehicle,vehicle_registry::Took);
             g_adoptions.erase(it);
             ++handoff::wheelGeneration;
             return false;
@@ -1515,19 +1515,19 @@ namespace
     void RememberAdoptionDriver(unsigned vehicle,std::uint64_t serial,unsigned driver) {
         std::lock_guard lock(g_tookLock);
         if(const auto it=g_adoptions.find(vehicle);it!=g_adoptions.end()&&it->second.serial==serial)it->second.driver=driver;
-        vehiclerecord::MadeDriver(driver,vehicle,true);
-        handoffstage::DriverMade(driver);
+        vehicle_registry::MadeDriver(driver,vehicle,true);
+        handoff_coordinator::DriverMade(driver);
     }
     TrafficAuthority CaptureTrafficAuthority(unsigned chassis){
         std::lock_guard lk(g_tookLock);return {chassis,g_trafficEpoch};
     }
     bool TrafficAuthorityCurrent(TrafficAuthority authority){
         std::lock_guard lk(g_tookLock);
-        if(authority.epoch!=g_trafficEpoch||vehiclerecord::Has(authority.chassis,vehiclerecord::Took))return false;
+        if(authority.epoch!=g_trafficEpoch||vehicle_registry::Has(authority.chassis,vehicle_registry::Took))return false;
         const auto adopted=g_adoptions.find(authority.chassis);
         return adopted==g_adoptions.end()||trafficadoption::MayRetireChassis(adopted->second.owner);
     }
-    int ApiPlayerTook(unsigned vehicle) { return vehiclerecord::Has(vehicle,vehiclerecord::Took) ? 1 : 0; }
+    int ApiPlayerTook(unsigned vehicle) { return vehicle_registry::Has(vehicle,vehicle_registry::Took) ? 1 : 0; }
 	// KO-1 (2026-11-08, kick-out port): the player took this vehicle (pulled out, handed over, hijacked, or in its driver's seat). Traffic lets go of it
 	// (the addon's existing player-took branch) and the birth hold releases it to the player (KO-2).
 	void NoteTaken(unsigned vehicle, const char* why)
@@ -1536,13 +1536,13 @@ namespace
 		if (passenger::RidePending(vehicle)) return;  // your saved ride is being put back: sitting in it is not taking it
 		bool added = false;
 		{ std::lock_guard lk(g_tookLock);
-            added = vehiclerecord::Set(vehicle,vehiclerecord::Took);
+            added = vehicle_registry::Set(vehicle,vehicle_registry::Took);
             if(g_savedPlayerControl.vehicle==vehicle)g_savedPlayerControl={};
             if(g_adoptions.erase(vehicle)||added)++handoff::wheelGeneration;
         }
 		if (added) logger::Write("OBS system=traffic.taken vehicle=%08X event=player_took reason=%s", vehicle, why ? why : "");
 	}
-	int ApiPairHealth(unsigned vehicle) { std::lock_guard record(vehiclerecord::Lock()); const auto* car = vehiclerecord::Records().Find(vehicle); return car ? int(car->live.health) : 0; }
+	int ApiPairHealth(unsigned vehicle) { std::lock_guard record(vehicle_registry::Lock()); const auto* car = vehicle_registry::Records().Find(vehicle); return car ? int(car->live.health) : 0; }
 	int g_watchLines = 0;
 	constexpr int kWatchLineBudget = 400;
 	int LinkedActorsInCells(unsigned* out, int max)
@@ -1671,8 +1671,8 @@ namespace
 	}
 	void ForgetTrafficId(unsigned id){
         g_retireAuthority.erase(id);g_retireSight.erase(id);
-		vehiclerecord::ForgetDriver(id);g_watched.erase(id);
-		{std::lock_guard record(vehiclerecord::Lock());if(auto* car=vehiclerecord::Records().Find(id))car->live={};}
+		vehicle_registry::ForgetDriver(id);g_watched.erase(id);
+		{std::lock_guard record(vehicle_registry::Lock());if(auto* car=vehicle_registry::Records().Find(id))car->live={};}
 		if(g_lastMadeVehicle==id)g_lastMadeVehicle=0;
 	}
 	int ApiDeleteRef(unsigned id)
@@ -1750,14 +1750,14 @@ namespace
 		last = now;
 		if (ApiPresentation() != 1) {  // a cover is up: models and seats are still changing. The time to recover starts again after it.
 			g_watched.clear(); g_healthLaunch = true;
-			{ std::lock_guard record(vehiclerecord::Lock()); for (auto& [id, car] : vehiclerecord::Records().cars) car.live.notSeatedSince = 0; }
+			{ std::lock_guard record(vehicle_registry::Lock()); for (auto& [id, car] : vehicle_registry::Records().cars) car.live.notSeatedSince = 0; }
 			return;
 		}
 		FvoTrafficPlayer pl{};
 		if (!ApiPlayer(&pl)) return;
 		unsigned found[fvolimits::kVehicles]{};
 		const int linkedInCells = LinkedActorsInCells(found, fvolimits::kVehicles);
-		const auto madeNow = vehiclerecord::MadeDrivers();
+		const auto madeNow = vehicle_registry::MadeDrivers();
 		std::set<unsigned> ids(found, found + linkedInCells);
 		for (const auto& m : madeNow) ids.insert(m.first);
 		int counts[6]{}, unloaded = 0, reported = 0, retireRequests = 0;
@@ -1767,8 +1767,8 @@ namespace
 			// The car is the player's and its traffic driver is out of it (or gone): a person in the world now, never hidden or removed.
 			if (made != madeNow.end() && linked != made->second && trafficpool::PlayersCar(made->second)) {
 				logger::Write("OBS system=traffic.taken vehicle=%08X event=driver_released driver=%08X reason=the_car_is_the_players", made->second, id);
-				handoffstage::DriverReleased(id);
-				vehiclerecord::ForgetDriver(id); g_watched.erase(id);
+				handoff_coordinator::DriverReleased(id);
+				vehicle_registry::ForgetDriver(id); g_watched.erase(id);
 				continue;
 			}
 			FvoTrafficRef d{};
@@ -1791,8 +1791,8 @@ namespace
 			// (catches legacy/orphaned save drivers even before they are adopted into madeNow).
 			// Only FVO's own run-time drivers: a named person or follower is never hidden (nothing would show them again).
 			if (seen != trafficpair::Seen::Seated && (made != madeNow.end() || (id >> 24) == 0xFF) && !trafficpool::PlayersCar(vehicle)) {
-				handoffstage::DriverMade(id);
-				if (made == madeNow.end() && (id >> 24) == 0xFF) { vehiclerecord::MadeDriver(id, vehicle); }
+				handoff_coordinator::DriverMade(id);
+				if (made == madeNow.end() && (id >> 24) == 0xFF) { vehicle_registry::MadeDriver(id, vehicle); }
 			}
 			++counts[int(seen)];
 			if (made != madeNow.end() && vehicle) {
@@ -1801,7 +1801,7 @@ namespace
                 if ((seen==trafficpair::Seen::Seating && made->second==linked &&
                      !trafficpair::SeatObservable(linked!=0,distance,fromPlayer)) ||
                     (fromPlayer>180.0 && (seen==trafficpair::Seen::Alone || seen==trafficpair::Seen::Seating))) {
-                    std::lock_guard record(vehiclerecord::Lock());auto& watch=vehiclerecord::Records().At(vehicle).live;
+                    std::lock_guard record(vehicle_registry::Lock());auto& watch=vehicle_registry::Records().At(vehicle).live;
                     watch.notSeatedSince=watch.lastObservation=0;
                     if(watch.health==trafficpair::PairHealth::Recovering)watch.health=trafficpair::PairHealth::Unproven;
                 } else NotePairHealth(vehicle,id,seen,now);
@@ -1821,8 +1821,8 @@ namespace
 			}
 			if (requestRetirement && !w.requested && g_retirementReport && (!linked||linked==made->second)) {
 				w.requested=true;++retireRequests;
-                vehiclerecord::Person person;
-                const unsigned chassis=vehiclerecord::PersonOf(id,person)&&person.adopted?0:made->second;  // an adopted chassis is never ours to retire
+                vehicle_registry::Person person;
+                const unsigned chassis=vehicle_registry::PersonOf(id,person)&&person.adopted?0:made->second;  // an adopted chassis is never ours to retire
                 g_retirementReport(chassis,id);
 			}
 		}
@@ -1872,14 +1872,14 @@ namespace trafficpool
     }
 	void Tick() {
 		AbandonedTick();
-		if (const unsigned own = vehicleflight::OwnRoverId()) vehiclerecord::Set(own,vehiclerecord::Took);
+		if (const unsigned own = vehicleflight::OwnRoverId()) vehicle_registry::Set(own,vehicle_registry::Took);
 		// KO-1: the player in the driver's seat of a vehicle traffic made (not riding as a passenger) has taken it.
 		// PT-1 (2026-12-17, run 26460 16:22:09): right after a load the passenger state is not restored yet, so a player riding as a passenger
 		// was taken for the driver and traffic let go of the car (parked 18 min). Its own traffic driver sitting in it means the player is not
 		// in the driver's seat: one seat, one occupant.
-		if (const unsigned in = ApiVehicleOf(0x14); in && (vehiclerecord::IsMadeVehicle(in)||FactoryStockId(in)||HasAdoption(in)) && (passenger::RidingVehicle() != in || npcvehicles::VehicleDriverId(in) == 0x14)) {
+		if (const unsigned in = ApiVehicleOf(0x14); in && (vehicle_registry::IsMadeVehicle(in)||FactoryStockId(in)||HasAdoption(in)) && (passenger::RidingVehicle() != in || npcvehicles::VehicleDriverId(in) == 0x14)) {
 			unsigned seated = 0;
-			for (const auto& [driver, vehicle] : vehiclerecord::MadeDrivers())
+			for (const auto& [driver, vehicle] : vehicle_registry::MadeDrivers())
 				if (vehicle == in && driver != 0x14 && ApiVehicleOf(driver) == in && ApiSitState(driver) == 3) { seated = driver; break; }
 			if (!seated) NoteTaken(in, "player_in_the_driver_seat");
 			else { static unsigned told = 0; if (told != in) { told = in; logger::Write("OBS system=traffic.taken vehicle=%08X event=passenger_kept driver=%08X reason=traffic_driver_sits_in_it", in, seated); } }
@@ -1894,13 +1894,13 @@ namespace trafficpool
         {costparts::Scope c(costparts::PoolWatch);RefreshLinkedTraffic();}
 		{costparts::Scope c(costparts::PoolVisibility);ServiceVisibility();}
 	}
-	bool MadeVehicle(std::uint32_t id) { return vehiclerecord::IsMadeVehicle(id); }
-	bool IsMadeDriver(std::uint32_t driverId) { vehiclerecord::Person p; return driverId && vehiclerecord::PersonOf(driverId, p) && p.made; }
+	bool MadeVehicle(std::uint32_t id) { return vehicle_registry::IsMadeVehicle(id); }
+	bool IsMadeDriver(std::uint32_t driverId) { vehicle_registry::Person p; return driverId && vehicle_registry::PersonOf(driverId, p) && p.made; }
 	int MadeDrivers(std::uint32_t* vehicles, std::uint32_t* drivers, int max)
 	{
 		if (!vehicles || !drivers || max <= 0) return 0;
 		int n = 0;
-		for (const auto& kv : vehiclerecord::MadeDrivers()) {
+		for (const auto& kv : vehicle_registry::MadeDrivers()) {
 			if (n >= max) break;
 			if (!kv.first || !kv.second) continue;
 			drivers[n] = kv.first;
@@ -1915,17 +1915,17 @@ namespace trafficpool
 		if (vehicleId == vehicleflight::OwnRoverId() || ApiPlayerTook(vehicleId) || realvehicles::PlayersOrOwn(vehicleId)) return false;
 		return true;
 	}
-	bool IsLinkedTrafficDriver(std::uint32_t driverId) { vehiclerecord::Person p; return driverId && vehiclerecord::PersonOf(driverId, p) && p.linked; }
+	bool IsLinkedTrafficDriver(std::uint32_t driverId) { vehicle_registry::Person p; return driverId && vehicle_registry::PersonOf(driverId, p) && p.linked; }
 	void NoteLinkedTrafficDriver(std::uint32_t driverId, std::uint32_t vehicleId)
 	{
 		if (!driverId || driverId == 0x14u || (driverId >> 24) != 0xFF || !TrafficVehicle(vehicleId)) return;
-		if (vehiclerecord::Link(driverId, vehicleId)) handoffstage::DriverMade(driverId);  // first seen: hidden before a frame can show it
+		if (vehicle_registry::Link(driverId, vehicleId)) handoff_coordinator::DriverMade(driverId);  // first seen: hidden before a frame can show it
 	}
 	int LinkedTrafficDrivers(std::uint32_t* vehicles, std::uint32_t* drivers, int max)
 	{
 		if (!vehicles || !drivers || max <= 0) return 0;
 		int n = 0;
-		for (const auto& kv : vehiclerecord::LinkedDrivers()) {
+		for (const auto& kv : vehicle_registry::LinkedDrivers()) {
 			if (n >= max) break;
 			drivers[n] = kv.first; vehicles[n] = kv.second; ++n;
 		}
@@ -1944,15 +1944,15 @@ namespace trafficpool
 		unsigned found[fvolimits::kVehicles]{};
 		const int n = LinkedActorsInCells(found, fvolimits::kVehicles);
 		for (int i = 0; i < n; ++i) NoteLinkedTrafficDriver(found[i], ApiVehicleOf(found[i]));
-		for (auto [id, vehicle] : vehiclerecord::LinkedDrivers()) {
+		for (auto [id, vehicle] : vehicle_registry::LinkedDrivers()) {
 			const unsigned seatedIn = ApiVehicleOf(id);
-			if (seatedIn && seatedIn != vehicle && TrafficVehicle(seatedIn)) { vehicle = seatedIn; vehiclerecord::Link(id, seatedIn); }
+			if (seatedIn && seatedIn != vehicle && TrafficVehicle(seatedIn)) { vehicle = seatedIn; vehicle_registry::Link(id, seatedIn); }
 			FvoTrafficRef d{};
 			const bool gone = !ApiRef(id, &d) || !d.isActor || (!d.usable && !d.disabled);  // deleted
 			const bool taken = ApiPlayerTook(vehicle) || realvehicles::PlayersOrOwn(vehicle) || (seatedIn && !TrafficVehicle(seatedIn));
 			if (gone || taken) {
-				if (taken && !gone && !IsMadeDriver(id)) handoffstage::DriverReleased(id);
-				vehiclerecord::Unlink(id);
+				if (taken && !gone && !IsMadeDriver(id)) handoff_coordinator::DriverReleased(id);
+				vehicle_registry::Unlink(id);
 			}
 		}
 	}
@@ -1994,7 +1994,7 @@ namespace trafficpool
         if(FactoryStockId(id))return false;
         if(!id)return false;
         bool protectedIdentity=protectedPlacement||ApiPlayerTook(id)||MadeVehicle(id)||HasAdoption(id);
-        protectedIdentity|=vehiclerecord::IsUncollected(id);
+        protectedIdentity|=vehicle_registry::IsUncollected(id);
         return g_parkedRetirement?g_parkedRetirement(id,reason,protectedIdentity)!=0:!protectedIdentity;
     }
 	void Reset() {
@@ -2002,7 +2002,7 @@ namespace trafficpool
 #ifndef FVO_RELEASE
         {std::lock_guard lock(g_factoryBirthLock);g_factorySite={};g_factoryCamera={};g_dynamicStock.clear();}
 #endif
-        vehiclerecord::ClearLive();g_coverScanned=false;g_coverActorCount=0;realvehicles::ResetRoadInventory();g_visibility.clear();g_retireSight.clear();g_retireAuthority.clear();g_retirePartner.clear();{std::lock_guard lock(g_coverHideLock);g_coverHides.clear();}g_unpersisted.clear();g_birthProof={};trafficarrival::Reset();g_watched.clear();g_recoverTimes.clear();{std::lock_guard lk(g_tookLock);g_adoptions.clear();++g_trafficEpoch;++handoff::wheelGeneration;}g_healthLaunch=true;g_lastMadeVehicle=0;g_watchLines=0;if (g_attached.load() && g_hooks.reset) g_hooks.reset();
+        vehicle_registry::ClearLive();g_coverScanned=false;g_coverActorCount=0;realvehicles::ResetRoadInventory();g_visibility.clear();g_retireSight.clear();g_retireAuthority.clear();g_retirePartner.clear();{std::lock_guard lock(g_coverHideLock);g_coverHides.clear();}g_unpersisted.clear();g_birthProof={};trafficarrival::Reset();g_watched.clear();g_recoverTimes.clear();{std::lock_guard lk(g_tookLock);g_adoptions.clear();++g_trafficEpoch;++handoff::wheelGeneration;}g_healthLaunch=true;g_lastMadeVehicle=0;g_watchLines=0;if (g_attached.load() && g_hooks.reset) g_hooks.reset();
     }
 	void RushTick() { if (g_attached.load() && g_hooks.housekeeping) g_hooks.housekeeping();ServiceVisibility(); }
 	void Rush(const RushPlace* places, int count)
@@ -2026,7 +2026,7 @@ namespace trafficpool
     std::uint64_t CaptureWheelHandoff(unsigned vehicle) {
         {
             std::lock_guard lock(g_tookLock);
-            if(!vehiclerecord::Has(vehicle,vehiclerecord::Took))return handoff::wheelGeneration.load(std::memory_order_relaxed);
+            if(!vehicle_registry::Has(vehicle,vehicle_registry::Took))return handoff::wheelGeneration.load(std::memory_order_relaxed);
             if(!g_adoptions.count(vehicle))return 0;
         }
         const bool adopted=AdoptionPilotAllowed(vehicle,npcvehicles::VehicleDriverId(vehicle));
@@ -2036,7 +2036,7 @@ namespace trafficpool
     // Saves from before the vehicle record kept the taken cars in the traffic profile: read, never written again.
     void RestorePlayerTakeovers(const std::vector<unsigned>& vehicles) {
         bool added=false;
-        for(const auto id:vehicles)added=vehiclerecord::Set(id,vehiclerecord::Took)||added;
+        for(const auto id:vehicles)added=vehicle_registry::Set(id,vehicle_registry::Took)||added;
         if(added)++handoff::wheelGeneration;
     }
     void RestorePlayerControl(fleetownershipstore::PlayerControl control) {
@@ -2066,7 +2066,7 @@ namespace trafficpool
     // ---- Abandoned vehicles (abandonrules.h). Records and the own-vehicle memory live in the per-save record ("empty=",
     // "own="); a save without them (older) starts every timer at load. Under g_tookLock.
     namespace {
-        namespace vr=vehiclerecord;  // whose a car is, its garage name and when it was left are on its record
+        namespace vr=vehicle_registry;  // whose a car is, its garage name and when it was left are on its record
     }
     std::vector<GarageCar> Garage() {
         std::lock_guard lock(vr::Lock());
@@ -2197,7 +2197,7 @@ namespace trafficpool
     static bool IsPlayersCar(uptr ref,unsigned id,const std::string& name){
         if(IsCurrentOwn(id)||npcvehicles::OwnedByPlayer(ref))return true;
         std::lock_guard lock(g_tookLock);
-        return vehiclerecord::Has(id,vehiclerecord::Own)||(!g_ownName.empty()&&name==g_ownName);
+        return vehicle_registry::Has(id,vehicle_registry::Own)||(!g_ownName.empty()&&name==g_ownName);
     }
     // True when this car wears the mod's paint: one the mod named, not your own vehicle. Fills its record.
     static bool CarPaintFor(uptr ref, carpaint::Record& out) {
@@ -2205,7 +2205,7 @@ namespace trafficpool
         if(!id||!features::On(features::Id::Garage))return false;
         const std::string name=GivenName(ref);
         if(name.empty()||IsPlayersCar(ref,id,name))return false;
-        bool ours=false;for(const auto* k:abandon::kKeyNames)ours=ours||name==k;
+        bool ours=false;for(const auto* k:abandoned_vehicle_rules::kKeyNames)ours=ours||name==k;
         if(!ours||!GetPrivateProfileIntW(L"Paint",L"enabled",1,fvopaths::Settings().c_str()))return false;
         std::uint32_t seed=id;for(const char c:name)seed=seed*31u+std::uint8_t(c);
         out=carpaint::Make(seed);
@@ -2246,7 +2246,7 @@ namespace trafficpool
             if(NameIsTheGames(ref))continue;
             if(const std::string had=GivenName(ref);!had.empty()){
                 char text[64]{},type[64]{};CarNames(ref,text,type,int(sizeof type));
-                bool ours=false;for(const auto* k:abandon::kKeyNames)ours=ours||had==k;
+                bool ours=false;for(const auto* k:abandoned_vehicle_rules::kKeyNames)ours=ours||had==k;
                 if(ours&&type[0]&&had==text){SetCarName(ref,had);++written;}  // named without its type: add it once
                 // Painted once per loaded copy; the game's own paint calls keep it after that.
                 static std::map<unsigned,uptr> painted;
@@ -2265,7 +2265,7 @@ namespace trafficpool
                 std::lock_guard lock(g_tookLock);
                 std::lock_guard record(vr::Lock());
                 if(const auto* found=vr::Records().Find(id);found&&found->Is(vr::Garage))name=found->name;
-                else name=abandon::kKeyNames[(id*2654435761u>>7)%abandon::kKeyNameCount];  // fixed by the car, so a lost name comes back the same
+                else name=abandoned_vehicle_rules::kKeyNames[(id*2654435761u>>7)%abandoned_vehicle_rules::kKeyNameCount];  // fixed by the car, so a lost name comes back the same
             }
             if(!name.empty()){SetCarName(ref,name);++written;}
         }
@@ -2275,7 +2275,7 @@ namespace trafficpool
         {
             std::lock_guard lock(g_tookLock);
             bool known=false,used=had==g_ownName;
-            for(const auto* k:abandon::kKeyNames)known=known||had==k;
+            for(const auto* k:abandoned_vehicle_rules::kKeyNames)known=known||had==k;
             std::lock_guard record(vr::Lock());
             for(const auto& [other,car]:vr::Records().cars)used=used||(other!=id&&car.Is(vr::Garage)&&car.name==had);
             if(known&&!used)return had;
@@ -2304,10 +2304,10 @@ namespace trafficpool
         std::set<std::string> used;
         {std::lock_guard record(vr::Lock());for(const auto& [other,car]:vr::Records().cars)if(car.Is(vr::Garage))used.insert(car.name);}
         if(!g_ownName.empty())used.insert(g_ownName);
-        const int first=int((id*2654435761u+unsigned(GetTickCount64()))%abandon::kKeyNameCount);
+        const int first=int((id*2654435761u+unsigned(GetTickCount64()))%abandoned_vehicle_rules::kKeyNameCount);
         for(int round=1;;++round)
-            for(int i=0;i<abandon::kKeyNameCount;++i) {
-                std::string name=abandon::kKeyNames[(first+i)%abandon::kKeyNameCount];
+            for(int i=0;i<abandoned_vehicle_rules::kKeyNameCount;++i) {
+                std::string name=abandoned_vehicle_rules::kKeyNames[(first+i)%abandoned_vehicle_rules::kKeyNameCount];
                 if(round>1)name+=" "+std::to_string(round);
                 if(!used.count(name))return name;
             }
@@ -2316,7 +2316,7 @@ namespace trafficpool
         if(!vehicle||npcvehicles::UsesVehicle(vehicle))return false;
         std::lock_guard lock(vr::Lock());
         const auto* found=vr::Records().Find(vehicle);
-        return found&&found->Is(vr::Empty)&&found->leftKind==abandon::kIntentional;
+        return found&&found->Is(vr::Empty)&&found->leftKind==abandoned_vehicle_rules::kIntentional;
     }
     static bool PlayersSeat(uptr player,uptr& out) {
         __try { out=EngineFn<uptr(*)(uptr)>(addr::kPlayerVehicle)(player); return true; }
@@ -2337,7 +2337,7 @@ namespace trafficpool
         const uptr player=Ptr(addr::kPlayerCharacterPtr);
         if(!days||!player||At<std::uint8_t>(days,0x2E)!=10)return;
         const double today=At<float>(days,0x48);
-        const int hours=int(GetPrivateProfileIntW(L"Vehicles",L"clearAbandonedHours",abandon::kDefaultHours,fvopaths::Settings().c_str()));
+        const int hours=int(GetPrivateProfileIntW(L"Vehicles",L"clearAbandonedHours",abandoned_vehicle_rules::kDefaultHours,fvopaths::Settings().c_str()));
 
         const unsigned own=vehicleflight::OwnRoverId();
         uptr aboard=0;
@@ -2394,13 +2394,13 @@ namespace trafficpool
             }
             if(!car.Is(vr::Empty)) {
                 if(!car.lastRider)continue;  // never seen used: not abandoned
-                const auto kind=abandon::KindWhenLeft(last==0x14,lastDead,wrecked);
+                const auto kind=abandoned_vehicle_rules::KindWhenLeft(last==0x14,lastDead,wrecked);
                 car.marks|=vr::Empty;car.leftKind=kind;car.leftAt=today;
-                logger::Write("OBS system=abandoned event=left vehicle=%08X kind=%s last_driver=%08X",id,kind==abandon::kIntentional?"intentional":"unintentional",last);
+                logger::Write("OBS system=abandoned event=left vehicle=%08X kind=%s last_driver=%08X",id,kind==abandoned_vehicle_rules::kIntentional?"intentional":"unintentional",last);
                 continue;
             }
             if(today<car.leftAt)car.leftAt=today;
-            if(!abandon::Due(today,car.leftAt,hours))continue;
+            if(!abandoned_vehicle_rules::Due(today,car.leftAt,hours))continue;
             if((id>>24)!=0xFF||g_adoptions.count(id))continue;  // placed by a plugin, or on a traffic claim: left alone
             const uptr loaded=At<uptr>(ref,off::kRefLoadedData);
             if(loaded&&At<uptr>(loaded,off::kLoadedData3D))continue;  // could be seen: wait until it has unloaded
@@ -2494,7 +2494,7 @@ extern "C" __declspec(dllexport) int FVO_TrafficAdoptionFactsV1(unsigned vehicle
         return 1;
     }
     bool reserved=false;
-    reserved=vehiclerecord::IsUncollected(vehicle);
+    reserved=vehicle_registry::IsUncollected(vehicle);
     // Never classify arbitrary FFxxxxxx refs as FvoDisposable: the player's own ship-spawned rover is also FFxxxxxx
     // and can appear empty during early load before PlayersOrOwn populates. Only retire vehicles explicitly made by FVO.
     const bool personal=!trafficpool::MadeVehicle(vehicle)&&npcvehicles::OwnedByPerson(VehicleRef(vehicle));  // somebody's own car
@@ -2520,7 +2520,7 @@ extern "C" __declspec(dllexport) int FVO_TrafficAdoptionClaimV1(unsigned vehicle
                                   npcvehicles::VehicleDriverId(vehicle)!=0))return 0;
     std::lock_guard lock(g_tookLock);
     if(const auto it=g_adoptions.find(vehicle);it!=g_adoptions.end())return it->second.base==base;
-    if(vehiclerecord::Has(vehicle,vehiclerecord::Took)&&owner!=FvoAdoptionOwner::PlayerSavedAuto)return 0;
+    if(vehicle_registry::Has(vehicle,vehicle_registry::Took)&&owner!=FvoAdoptionOwner::PlayerSavedAuto)return 0;
     g_adoptions.emplace(vehicle,Adoption{base,0,owner,++g_adoptionSerial});
     return 1;
 }
@@ -2533,14 +2533,14 @@ extern "C" __declspec(dllexport) void FVO_TrafficSpotSaveV1(const char* world,co
     if(!world||!key)return;
     unsigned vehicle=0,driver=0,base=0,placing=0,surplus=0;
     if(row)sscanf_s(row,"%x %x %x %x %x",&vehicle,&driver,&base,&placing,&surplus);
-    std::lock_guard record(vehiclerecord::Lock());
-    vehiclerecord::Records().SaveSpot(world,key,vehicle,driver,base,(placing?1:0)|(surplus?2:0));
+    std::lock_guard record(vehicle_registry::Lock());
+    vehicle_registry::Records().SaveSpot(world,key,vehicle,driver,base,(placing?1:0)|(surplus?2:0));
 }
 // This world's rows as "key=row" strings, each ended by 0, with one more 0 at the end; returns how many. Too small a buffer: what fits.
 extern "C" __declspec(dllexport) int FVO_TrafficSpotRowsV1(const char* world,char* out,int size) {
     if(!world||!out||size<2)return 0;
-    std::vector<vehiclerecord::Table::SpotRow> rows;
-    {std::lock_guard record(vehiclerecord::Lock());rows=vehiclerecord::Records().Spots(world);}
+    std::vector<vehicle_registry::Table::SpotRow> rows;
+    {std::lock_guard record(vehicle_registry::Lock());rows=vehicle_registry::Records().Spots(world);}
     int at=0,count=0;
     for(const auto& r:rows){
         char line[64];std::snprintf(line,sizeof line,"=%08X %08X %08X %X %X",unsigned(r.vehicle),unsigned(r.driver),unsigned(r.base),r.bits&1,(r.bits>>1)&1);
@@ -2562,7 +2562,7 @@ extern "C" __declspec(dllexport) int FVO_TrafficTakeV1(unsigned vehicle,unsigned
     const unsigned driver=cruise?0x14u:npcvehicles::VehicleDriverId(vehicle);
     {
         std::lock_guard lock(g_tookLock);
-        const bool wasPlayers=vehiclerecord::Unset(vehicle,vehiclerecord::Took);
+        const bool wasPlayers=vehicle_registry::Unset(vehicle,vehicle_registry::Took);
         if(!cruise&&g_savedPlayerControl.vehicle==vehicle)g_savedPlayerControl={};
         const auto it=g_adoptions.find(vehicle);
         if(it!=g_adoptions.end()&&it->second.base==base){if(driver)it->second.driver=driver;}

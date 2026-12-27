@@ -6,7 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace carpilot {
+namespace vehicle_pilot_adapter {
 template <std::size_t N> class Slots {
     std::uint32_t car[N]{};
     bool job[N]{};       // a driver's job gives this car's goal; otherwise the car follows its own route

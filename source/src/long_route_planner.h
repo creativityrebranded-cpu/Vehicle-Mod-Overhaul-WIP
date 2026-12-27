@@ -7,9 +7,9 @@
 #include <algorithm>
 #include <cmath>
 #include "autoroute.h"
-#include "driveline.h"
+#include "path_planner.h"
 
-namespace longpath
+namespace long_route_planner
 {
     inline constexpr double kFrom = 35.0;     // m: farther than this the long way is used; nearer, the line maker alone
     inline constexpr double kLongest = 250.0;  // m: a farther goal gets a road this long towards it, then the next
@@ -18,10 +18,10 @@ namespace longpath
     // Sample(x, y, z): what the map remembers there (navmap::Sample's haveGround, ground, blocked, blockedZ, objBlocked, objOverruled, free).
     template <class Sample>
     inline bool Find(Sample&& sample, double cx, double cy, double cz, double gx, double gy, double radius, double halfWidth,
-        driveline::Line& out, const char*& why)
+        path_planner::Line& out, const char*& why)
     {
         using namespace autoroute;
-        out = driveline::Line{};
+        out = path_planner::Line{};
         const double whole = std::hypot(gx - cx, gy - cy);
         if (!(whole > 1.0) || !std::isfinite(whole)) { why = "no_distance"; return false; }
         const bool cut = whole > kLongest;
@@ -47,7 +47,7 @@ namespace longpath
         // Anywhere inside the radius will do: the goal's own cell shut, the ring around it, the car's side first.
         const double toCar = std::atan2(cx - gx, cy - gy);
         for (int n = 0; !r.ok && !cut && radius > 4 && n < 8; ++n) {
-            const double a = toCar + (n % 2 ? 1 : -1) * ((n + 1) / 2) * driveline::kPi / 4;
+            const double a = toCar + (n % 2 ? 1 : -1) * ((n + 1) / 2) * path_planner::kPi / 4;
             r = Search(g, from, snap(gx + std::sin(a) * radius * .7, gy + std::cos(a) * radius * .7), p);
         }
         why = r.why;

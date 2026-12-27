@@ -8,7 +8,7 @@
 #include <utility>
 #include <vector>
 
-namespace vehicleowners
+namespace follower_vehicle_owners
 {
     struct Owners
     {

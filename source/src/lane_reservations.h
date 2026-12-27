@@ -16,7 +16,7 @@
 #include <string>
 #include <vector>
 
-namespace roadbook {
+namespace lane_reservations {
 namespace rules {
 constexpr double reach = 60;       // m before the place a car may book
 constexpr double claim = 1.5;      // s of arrival time a second of waiting is worth
@@ -31,7 +31,7 @@ constexpr double samePlace = 15;   // m: cars joining a lane within this share o
 constexpr double laneRoom = 60;    // m of its lane a car being placed needs free of others
 constexpr double spotKept = 30;    // s a spot stays kept for a car being placed, unless given back sooner
 }
-struct Ask {
+struct ReservationRequest {
     unsigned car = 0; int place = -1;
     std::uint64_t approach = 0;    // where it comes from; same approach = one queue
     double distance = 0;           // m to the edge of the place
@@ -49,7 +49,7 @@ struct Booking { std::uint64_t approach = 0; double from = 0, to = 0, seen = 0; 
 struct Point { double x = 0, y = 0, z = 0; };
 struct Joining { double since = 0, seen = 0; int place = 0; Point at; std::string route; int lane = 0; };
 
-class Book {
+class ReservationBook {
     struct Held { unsigned by = 0; double at = -1e9; };
     struct Spot { Point at; double radius = 0, until = 0; };
     std::map<int, std::map<unsigned, Booking>> places;
@@ -94,15 +94,15 @@ public:
         return true;
     }
     std::size_t Count(int place) const { const auto it = places.find(place); return it == places.end() ? 0 : it->second.size(); }
-    std::vector<Answer> Decide(int place, double now, const std::vector<Ask>& asks) {
+    std::vector<Answer> Decide(int place, double now, const std::vector<ReservationRequest>& asks) {
         using namespace rules;
         auto& book = places[place];
         for (const auto& a : asks) if (a.gone || (!a.inside && !a.ready)) book.erase(a.car);
         for (auto it = book.begin(); it != book.end();) {
-            const bool asked = std::any_of(asks.begin(), asks.end(), [&](const Ask& a) { return a.car == it->first; });
+            const bool asked = std::any_of(asks.begin(), asks.end(), [&](const ReservationRequest& a) { return a.car == it->first; });
             if (now < it->second.seen || (!asked && now - it->second.seen > grace)) it = book.erase(it); else ++it;
         }
-        struct Turn { const Ask* a; double arrive, order; std::vector<unsigned> past; };
+        struct Turn { const ReservationRequest* a; double arrive, order; std::vector<unsigned> past; };
         std::vector<Turn> turns;
         for (const auto& a : asks) {
             if (!a.car || a.place != place || a.gone || (!a.inside && (a.distance < 0 || a.distance > reach))) continue;
@@ -128,7 +128,7 @@ public:
         std::vector<Answer> out; std::map<unsigned, Booking> next;
         for (const auto& [car, b] : book) if (std::none_of(turns.begin(), turns.end(), [&](const Turn& t) { return t.a->car == car; })) next[car] = b;  // unseen, in grace
         for (const auto& t : turns) {
-            const Ask& a = *t.a; Answer ans; ans.car = a.car;
+            const ReservationRequest& a = *t.a; Answer ans; ans.car = a.car;
             if (!a.inside && !a.ready) { ans.at = 1e9; ans.why = "not_ready_to_enter"; out.push_back(ans); continue; }
             const double use = a.through / std::max(slowest, std::max(a.speed, .5 * a.top));
             double from = t.arrive; unsigned blocker = 0; const auto was = book.find(a.car); const bool given = was != book.end() && was->second.given;

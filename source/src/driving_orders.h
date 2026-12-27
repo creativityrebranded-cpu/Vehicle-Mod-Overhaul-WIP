@@ -5,7 +5,7 @@
 #include <cmath>
 #include <cstdint>
 
-namespace driveorder {
+namespace driving_orders {
 enum class Kind : std::uint8_t { Wait, FollowRoute, GoTo, Follow, Park };
 inline const char* Name(Kind k) {
     switch (k) { case Kind::FollowRoute: return "follow_route"; case Kind::GoTo: return "go_to"; case Kind::Follow: return "follow"; case Kind::Park: return "park"; default: return "wait"; }

@@ -12,7 +12,7 @@
 #include <vector>
 #include "trafficpair.h"
 
-namespace vehiclerecord {
+namespace vehicle_registry {
 enum Mark : std::uint32_t {
 	Took = 1,        // the player's now: stolen, given or taken over
 	Own = 2,         // the player's own, or a follower's: never expires

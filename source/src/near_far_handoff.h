@@ -8,19 +8,19 @@
 #include <map>
 #include <mutex>
 
-namespace handoffledger {
-enum class Side : int { Near, Far };
-enum class Sys : int { Route, Movement, Driver, Controls, Count };
+namespace near_far_handoff {
+enum class SimTier : int { Near, Far };
+enum class Subsystem : int { Route, Movement, Driver, Controls, Count };
 enum class Answer : int { NotYet, Ready, Failed };
 enum class Step : int { Old, Preparing, Switching, Done };
-inline const char* Name(Sys s) { static const char* n[] = { "route", "movement", "driver", "controls" }; return int(s) < int(Sys::Count) ? n[int(s)] : "?"; }
-inline constexpr int kSystems = int(Sys::Count);
+inline const char* Name(Subsystem s) { static const char* n[] = { "route", "movement", "driver", "controls" }; return int(s) < int(Subsystem::Count) ? n[int(s)] : "?"; }
+inline constexpr int kSystems = int(Subsystem::Count);
 inline constexpr std::uint64_t kDwellMs = 2000, kTimeoutMs = 10000, kRetryMs = 3000;
 
 // Going far the car moves to the rail before the driver becomes a copy; coming near the driver is real before physics takes over.
-inline constexpr Sys kOrder[2][kSystems] = {
-    { Sys::Driver, Sys::Controls, Sys::Route, Sys::Movement },   // to near
-    { Sys::Route, Sys::Movement, Sys::Driver, Sys::Controls } };  // to far
+inline constexpr Subsystem kOrder[2][kSystems] = {
+    { Subsystem::Driver, Subsystem::Controls, Subsystem::Route, Subsystem::Movement },   // to near
+    { Subsystem::Route, Subsystem::Movement, Subsystem::Driver, Subsystem::Controls } };  // to far
 
 // ---- Near or far: the one choice (Engine::Decide). Movement, the driver and the checks all follow it; none of them measures a distance of its own.
 constexpr double kNearM = 140.0, kFarM = 160.0;   // game physics has all of a car inside the first, virtual physics beyond the second, both between
@@ -43,11 +43,11 @@ struct Facts {
     bool nearOnly = false;       // taken by you, held by another system: game physics, whatever the distance
     std::uint64_t loadedAt = 0;  // the last loading screen
 };
-struct Choice { double share = 1.0, loadShare = 1.0, metres = -1.0; std::uint64_t at = 0; Side side = Side::Near; };  // share: game physics' part
+struct Choice { double share = 1.0, loadShare = 1.0, metres = -1.0; std::uint64_t at = 0; SimTier side = SimTier::Near; };  // share: game physics' part
 
 // ---- The continuity check: is what is about to be shown the same car and person the record knows, whole and in place? null: yes.
-struct Truth { std::uint32_t baseRecord = 0, baseNow = 0, driverRecord = 0, driverNow = 0; bool seated = false; double driverApart = 0; };
-inline const char* Discontinuity(const Truth& t) {
+struct HandoffState { std::uint32_t baseRecord = 0, baseNow = 0, driverRecord = 0, driverNow = 0; bool seated = false; double driverApart = 0; };
+inline const char* Discontinuity(const HandoffState& t) {
     if (t.baseRecord && t.baseNow && t.baseRecord != t.baseNow) return "another_car";
     if (t.driverRecord && t.driverNow && t.driverRecord != t.driverNow) return "another_driver";
     if (!t.seated) return "driver_not_seated";
@@ -56,17 +56,17 @@ inline const char* Discontinuity(const Truth& t) {
 }
 
 struct System {  // every call carries the handoff's number: an older number is a stale command
-    std::function<void(std::uint32_t, Side, std::uint32_t)> prepare;
-    std::function<Answer(std::uint32_t, Side, std::uint32_t)> check;
-    std::function<void(std::uint32_t, Side, std::uint32_t)> change;
-    std::function<Answer(std::uint32_t, Side, std::uint32_t)> settled;  // a switch that takes time (a blend) says when it has finished
-    std::function<bool(std::uint32_t, Side)> verify;  // what really happened, not what was asked
-    std::function<void(std::uint32_t, Side, std::uint32_t)> undo;
+    std::function<void(std::uint32_t, SimTier, std::uint32_t)> prepare;
+    std::function<Answer(std::uint32_t, SimTier, std::uint32_t)> check;
+    std::function<void(std::uint32_t, SimTier, std::uint32_t)> change;
+    std::function<Answer(std::uint32_t, SimTier, std::uint32_t)> settled;  // a switch that takes time (a blend) says when it has finished
+    std::function<bool(std::uint32_t, SimTier)> verify;  // what really happened, not what was asked
+    std::function<void(std::uint32_t, SimTier, std::uint32_t)> undo;
 };
 
 struct Ledger {
     std::uint32_t identity = 0, number = 0;
-    Side side = Side::Near, target = Side::Near;
+    SimTier side = SimTier::Near, target = SimTier::Near;
     Step step[kSystems]{};
     bool busy = false, emergency = false;
     std::uint64_t sideSince = 0, started = 0, retryAt = 0;
@@ -82,7 +82,7 @@ public:
     std::function<void(std::uint32_t, const Ledger&, const char*)> log;
 
     // A car seen for the first time, or a reused id (another identity): the ledger starts from what the car is doing now.
-    Ledger& See(std::uint32_t id, std::uint32_t identity, Side observed, std::uint64_t now) {
+    Ledger& See(std::uint32_t id, std::uint32_t identity, SimTier observed, std::uint64_t now) {
         auto it = cars.find(id);
         if (it != cars.end() && it->second.identity == identity) return it->second;
         if (it != cars.end()) { ++counts.stale; Say(id, it->second, "identity_changed"); }
@@ -105,15 +105,15 @@ public:
         want = std::min(want, c.loadShare);
         const double was = f.farNow ? c.share : 1.0, seconds = c.at ? std::min(0.5, double(now - c.at) / 1000.0) : 1.0;
         c.share = c.loadShare <= 0.0 || (!f.body && want <= 0.0) ? 0.0 : ShareToward(was, want, seconds);  // nothing to blend with: all of it at once
-        c.at = now; c.side = c.share >= 1.0 ? Side::Near : Side::Far;
+        c.at = now; c.side = c.share >= 1.0 ? SimTier::Near : SimTier::Far;
         return c;
     }
-    Side Chosen(std::uint32_t id) const { std::lock_guard l(choiceLock); const auto it = choices.find(id); return it == choices.end() ? Side::Near : it->second.side; }
+    SimTier Chosen(std::uint32_t id) const { std::lock_guard l(choiceLock); const auto it = choices.find(id); return it == choices.end() ? SimTier::Near : it->second.side; }
     void Forget(std::uint32_t id) { std::lock_guard l(choiceLock); choices.erase(id); }
     const Ledger* Find(std::uint32_t id) const { auto it = cars.find(id); return it == cars.end() ? nullptr : &it->second; }
     const Counts& Totals() const { return counts; }
 
-    void Want(std::uint32_t id, Side target, std::uint64_t now) {
+    void Want(std::uint32_t id, SimTier target, std::uint64_t now) {
         auto it = cars.find(id); if (it == cars.end()) return;
         auto& l = it->second;
         if (l.emergency) return;
@@ -125,10 +125,10 @@ public:
     void Emergency(std::uint32_t id, std::uint64_t now) {
         auto it = cars.find(id); if (it == cars.end()) return;
         auto& l = it->second;
-        if (l.busy && l.target == Side::Far) Back(id, l, now, "emergency");
-        if (l.side == Side::Near || (l.busy && l.emergency)) return;
+        if (l.busy && l.target == SimTier::Far) Back(id, l, now, "emergency");
+        if (l.side == SimTier::Near || (l.busy && l.emergency)) return;
         ++counts.emergencies; l.emergency = true; l.retryAt = 0;
-        Begin(id, l, Side::Near, now);
+        Begin(id, l, SimTier::Near, now);
     }
 
     void Tick(std::uint64_t now, int budget) {
@@ -146,7 +146,7 @@ private:
     std::uint32_t numbers = 0;
 
     void Say(std::uint32_t id, const Ledger& l, const char* what) { if (log) log(id, l, what); }
-    void Begin(std::uint32_t id, Ledger& l, Side target, std::uint64_t now) {
+    void Begin(std::uint32_t id, Ledger& l, SimTier target, std::uint64_t now) {
         l.target = target; l.busy = true; l.started = now; l.number = ++numbers; l.why = "";
         for (auto& s : l.step) s = Step::Preparing;
         Say(id, l, "started");

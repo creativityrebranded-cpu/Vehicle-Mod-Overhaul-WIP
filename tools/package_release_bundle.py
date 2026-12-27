@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 import re
 import zipfile
-from package_fomod import build, write_zip, DLL, PILOTS, FOLLOWER_PEX, PATCH, CITY, CITY_DLL, ROUTE_GUIDE, ROUTE_FILES, TRAFFIC_DIR, TRAFFIC_ADDON_VERSION
+from package_fomod import build, write_zip, DLL, PILOTS, FOLLOWER_PEX, PATCH, STARSNCARS_PATCH, CITY, CITY_DLL, ROUTE_GUIDE, ROUTE_FILES, TRAFFIC_DIR, TRAFFIC_ADDON_VERSION
 
 
 def version_folder(release_root,version):
@@ -126,14 +126,21 @@ Vehicles - Real.esm patch.
                          'Docs/FlyingVehicleOverhaul-TrafficAddon.txt':traffic_guide}
         patch_entries={PATCH:z.read('20 Parked Vehicles Patch/'+PATCH),
                        'Docs/FlyingVehicleOverhaul-ParkedVehiclesPatch.txt':patch_guide}
+        snc_entries={STARSNCARS_PATCH:z.read('25 Stars N Cars Patch/compat.starsncars.ini'),
+                     'Docs/FlyingVehicleOverhaul-StarsNCarsPatch.txt':(
+                         f'Flying Vehicle Overhaul {version} - Stars N\' Cars compatibility patch (optional)\n\n'
+                         'Copy this archive\'s contents into Starfield/Data when using Stars N\' Cars (StarsNCars.esm).\n'
+                         'Prevents FVO\'s NPC and traffic scanners from claiming Stars N\' Cars creature-rovers, wrecks, or managed vehicles.\n').encode()}
     extra=output/(prefix+'-ExtraVehicles.zip')
     write_zip(extra,extra_entries)
     traffic=output/f'FlyingVehicleOverhaul-TrafficAddon-{TRAFFIC_ADDON_VERSION}.zip'
     write_zip(traffic,traffic_entries)
     patch=output/(prefix+'-ParkedVehiclesPatch.zip')
     write_zip(patch,patch_entries)
+    snc_patch=output/(prefix+'-StarsNCarsPatch.zip')
+    write_zip(snc_patch,snc_entries)
     source=output/(prefix+'-source.zip')
-    paths={'main':main,'lite':lite,'traffic':traffic,'extra':extra,'patch':patch,'fomod':fomod,'source':source}
+    paths={'main':main,'lite':lite,'traffic':traffic,'extra':extra,'patch':patch,'starsncars':snc_patch,'fomod':fomod,'source':source}
     bundle={'version':version,'dll_sha256':manifest['dll_sha256'],'lite_dll_sha256':manifest['lite_dll_sha256'],'artifacts':{
         role:{'file':file.name,'sha256':hashlib.sha256(file.read_bytes()).hexdigest(),'size':file.stat().st_size}
         for role,file in paths.items()}}

@@ -1,7 +1,7 @@
 #include "passenger.h"
 #include "trafficpool.h"
 #include "flightsave.h"
-#include "vehiclerecord.h"
+#include "vehicle_registry.h"
 #include "extralock.h"
 #include "inputgate.h"
 #include "bindings.h"
@@ -409,14 +409,14 @@ namespace passenger
 				g_resume = {};
 				unsigned v = 0, d = 0; int on = 0, travel = 0, gear = 2;
 				std::string how;
-				{ std::lock_guard record(vehiclerecord::Lock()); v = vehiclerecord::Records().Ridden(how); }
+				{ std::lock_guard record(vehicle_registry::Lock()); v = vehicle_registry::Records().Ridden(how); }
 				if (v && std::sscanf(how.c_str(), "%X,%d,%d,%d", &d, &on, &travel, &gear) == 4 && gear >= 1 && gear <= 4 && travel >= 0 && travel <= 2)
 					g_resume = { v, d, on, travel, gear, GetTickCount64(), 0, 0 };
 			}
 			if (g_resume.vehicle) {
 				{   // the record moves with a car the load renumbered
-					std::string how; std::lock_guard record(vehiclerecord::Lock());
-					if (const auto v = vehiclerecord::Records().Ridden(how)) g_resume.vehicle = v;
+					std::string how; std::lock_guard record(vehicle_registry::Lock());
+					if (const auto v = vehicle_registry::Records().Ridden(how)) g_resume.vehicle = v;
 				}
 				const ULONGLONG now = GetTickCount64();
 				const uptr vehicle = RefById(g_resume.vehicle);
@@ -446,7 +446,7 @@ namespace passenger
 			const std::uint32_t in = g_resume.vehicle ? g_resume.vehicle : riding;
 			const std::string how = g_resume.vehicle ? RideLine(g_resume.driver, g_resume.on, g_resume.travel, g_resume.gear)
 				: riding ? RideLine(npcvehicles::VehicleDriverId(riding), g_ctrl.on ? 1 : 0, g_ctrl.travel, g_ctrl.gear) : std::string();
-			std::lock_guard record(vehiclerecord::Lock()); vehiclerecord::Records().Ride(in, how);
+			std::lock_guard record(vehicle_registry::Lock()); vehicle_registry::Records().Ride(in, how);
 		}
 	}
 

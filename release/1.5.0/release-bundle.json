@@ -1,42 +1,47 @@
 {
   "version": "1.5.0",
-  "dll_sha256": "6ab20e28b03e67220c175291362f695342cd148f51ca541a2cd9c34d4e4cd0bb",
+  "dll_sha256": "88c04a6b5242eb78db81445f58974fc9dd1c30b56b75bc8448a3f0ab413fcc68",
   "lite_dll_sha256": "a31c695ab566f74430c54cf468376bea94ac8b7d2bdb4ad8408e5e9ccc996aa3",
   "artifacts": {
     "main": {
       "file": "FlyingVehicleOverhaul-1.5.0.zip",
-      "sha256": "bd3eba42fab001944536b292c328bd6514a98ac2b873fdcb2071d27378c243f0",
-      "size": 2820657
+      "sha256": "512c74dcf118edf03b053f0186a509ea2a95f5d81f9f7d8bf6d7a13052d08eb3",
+      "size": 2821676
     },
     "lite": {
       "file": "FlyingVehicleOverhaul-1.5.0-Lite.zip",
-      "sha256": "5053ace5817951547912b69db3df3c0faf6b31631f6892256db67cb9771361d9",
+      "sha256": "ff5597f636379a464d1d2a7df48b07e044d7e84a5a36b598429dfd0683575770",
       "size": 1139918
     },
     "traffic": {
       "file": "FlyingVehicleOverhaul-TrafficAddon-1.0.0.zip",
-      "sha256": "baa5372e0f3a8c8e622cb8726a50da899aa3b99290cf911ba5084a293933f055",
-      "size": 957006
+      "sha256": "2bbae0071df1ba517d5ff5b9499d5ed518ee0cb7401c62686721010a3be6e0fc",
+      "size": 956997
     },
     "extra": {
       "file": "FlyingVehicleOverhaul-1.5.0-ExtraVehicles.zip",
-      "sha256": "73f6cdfdd6a33c421bbd55d65d2c128c21467e53f2f9031e90040d9bc583087d",
+      "sha256": "41314c2dca85ada39acf4afb1177b6b7d190bbb40998cc8210e77dc12f51b54b",
       "size": 8104398
     },
     "patch": {
       "file": "FlyingVehicleOverhaul-1.5.0-ParkedVehiclesPatch.zip",
-      "sha256": "195ac1a3c7e06cb68f2651cdff9bcdf2f121c96ae4da4f9f93b7e8e7c5a6c009",
+      "sha256": "4c7b6e7f703a77f2124827c5dd51179921964361dd922047ed6c12674b4bf276",
       "size": 4093
+    },
+    "starsncars": {
+      "file": "FlyingVehicleOverhaul-1.5.0-StarsNCarsPatch.zip",
+      "sha256": "a878a85d615a2abbb5775bb7bc13c89973072d29faca7a8716920eda3a8d4ed4",
+      "size": 614
     },
     "fomod": {
       "file": "FlyingVehicleOverhaul-1.5.0-FOMOD.zip",
-      "sha256": "d0818c0218e83e891eb86660db60574db50d277590eeacf4637ee18b77f825c9",
-      "size": 13258565
+      "sha256": "eb3e064613cac341f3aaccf017f8e1bd7c963a7fe1a83105e2c6d3b86e722753",
+      "size": 13260118
     },
     "source": {
       "file": "FlyingVehicleOverhaul-1.5.0-source.zip",
-      "sha256": "bf90fd28a216a0bf888e08a074d7d2b9c1461e3f4465e26774f7099a11951909",
-      "size": 2895405
+      "sha256": "4e44048de6fab0f199ba4372ff4d300d1af919e1263544b0c8a9214e9fa00557",
+      "size": 2900731
     }
   }
 }

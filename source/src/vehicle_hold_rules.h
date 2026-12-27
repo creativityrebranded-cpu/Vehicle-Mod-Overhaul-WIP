@@ -3,7 +3,7 @@
 #include <cmath>
 #include <cstdint>
 
-namespace holdrules
+namespace vehicle_hold_rules
 {
     // A timer stamp moved forward over time in which nothing could move (F8, menus, loading): never past now, 0 stays unset.
     template <class T>

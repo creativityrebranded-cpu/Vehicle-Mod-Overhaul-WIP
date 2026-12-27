@@ -5,7 +5,7 @@
 // (-0.26, 0.23) from the car while the driver sat at (0.24, 0.25).
 #include <cmath>
 
-namespace virtualdriver {
+namespace far_driver_proxy {
 // The world transform of a child: the engine's row composition (the inverse of Relative).
 inline void Compose(const float parent[16], const float local[16], float world[16]) {
     for (int i = 0; i < 3; ++i) {

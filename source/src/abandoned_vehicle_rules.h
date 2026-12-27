@@ -2,7 +2,7 @@
 // Abandoned vehicles (2026-12-26, the user: "intentional and unintentional ... different responses"; "unless it's my
 // vehicle after some time in game it will and should get cleared"). Intentional: the player left it, or a driver parked
 // it. Unintentional: the driver died or the car was wrecked. Both are cleared after a while; the player's own never.
-namespace abandon {
+namespace abandoned_vehicle_rules {
 enum Kind : int { kIntentional = 0, kUnintentional = 1 };
 constexpr int kDefaultHours = 24;  // in-game hours; settings.ini [Vehicles] clearAbandonedHours, 0 = never clear
 constexpr Kind KindWhenLeft(bool playerLeft, bool driverDead, bool wrecked) {

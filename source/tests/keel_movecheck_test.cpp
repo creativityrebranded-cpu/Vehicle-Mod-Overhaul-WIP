@@ -1,8 +1,8 @@
-#include "movecheck.h"
+#include "motion_health_check.h"
 #include <cstdio>
 #include <functional>
 #include <vector>
-using namespace movecheck;
+using namespace motion_health_check;
 static int bad = 0, all = 0;
 static void Test(bool ok, const char* what) { ++all; if (!ok) { ++bad; std::printf("FAIL %s\n", what); } }
 // Ten seconds of a car at 60 updates a second; `change` sets each sample. Returns every event told.

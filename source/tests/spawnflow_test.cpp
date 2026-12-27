@@ -2,9 +2,9 @@
 #include "farrail.h"
 // Spawn flow v3 (src/traffic/spawnflow.h): each step alone, then the flow cases from notes/SPAWN_FLOW_20261106.html.
 // Offline logic only: never proof of behaviour in game.
-#include "handoffledger.h"
-#include "../src/virtualdriver.h"
-#include "holdrules.h"
+#include "near_far_handoff.h"
+#include "../src/far_driver_proxy.h"
+#include "vehicle_hold_rules.h"
 #include "traffic/spawnflow.h"
 #include "traffic/continuity.h"
 #include "traffic/leaderrule.h"
@@ -491,73 +491,73 @@ int main() {
       Check(DeepBelowBase(true, 10.0, -300.0) && !DeepBelowBase(true, 10.0, 0.0) && !DeepBelowBase(false, 10.0, -300.0), "the fall baseline: deep below it, not near it, and none known means none");
       Check(!DeepBelowBase(true, -88.0, -90.0) && DeepBelowBase(true, -88.0, -400.0), "re-based to a destination far below the birth height, a fall is judged from there"); }
     // 2026-12-25: frozen time and the parking sink floor
-    { std::uint64_t stamp = 1000; holdrules::Skip(stamp, 500, 5000); Check(stamp == 1500, "frozen time is taken out of a timer");
-      std::uint64_t unset = 0; holdrules::Skip(unset, 500, 5000); Check(unset == 0, "an unset timer stays unset");
-      std::uint64_t fresh = 4900; holdrules::Skip(fresh, 500, 5000); Check(fresh == 5000, "a timer never passes now");
-      const double floor = holdrules::ParkFloor(20.0, std::nan(""));
-      double z = 20.0; for (int i = 0; i < 100; ++i) z = holdrules::ParkSink(z, floor);
+    { std::uint64_t stamp = 1000; vehicle_hold_rules::Skip(stamp, 500, 5000); Check(stamp == 1500, "frozen time is taken out of a timer");
+      std::uint64_t unset = 0; vehicle_hold_rules::Skip(unset, 500, 5000); Check(unset == 0, "an unset timer stays unset");
+      std::uint64_t fresh = 4900; vehicle_hold_rules::Skip(fresh, 500, 5000); Check(fresh == 5000, "a timer never passes now");
+      const double floor = vehicle_hold_rules::ParkFloor(20.0, std::nan(""));
+      double z = 20.0; for (int i = 0; i < 100; ++i) z = vehicle_hold_rules::ParkSink(z, floor);
       Check(z == -20.0, "with no destination height the parking sink stops 40 m down");
-      double y = 330.0; for (int i = 0; i < 100; ++i) y = holdrules::ParkSink(y, holdrules::ParkFloor(330.0, 2.0));
+      double y = 330.0; for (int i = 0; i < 100; ++i) y = vehicle_hold_rules::ParkSink(y, vehicle_hold_rules::ParkFloor(330.0, 2.0));
       Check(y == 2.0, "a high arrival still sinks to its destination"); }
-    { holdrules::Wedge w; int fired = 0;
+    { vehicle_hold_rules::Wedge w; int fired = 0;
       for (std::uint64_t t = 1000; t <= 41000; t += 1000) fired += w.Stuck((t / 1000) % 2 ? 0.0 : 2.0, 0, 0, t, true);
       Check(fired == 1, "rocking in place for 30 s of driving is wedged, once");
-      holdrules::Wedge m; fired = 0;
+      vehicle_hold_rules::Wedge m; fired = 0;
       for (std::uint64_t t = 1000; t <= 90000; t += 1000) fired += m.Stuck(double(t) / 1000.0, 0, 0, t, true);
       Check(fired == 0, "a car creeping 1 m/s is not wedged");
-      holdrules::Wedge h; fired = 0;
+      vehicle_hold_rules::Wedge h; fired = 0;
       for (std::uint64_t t = 1000; t <= 90000; t += 1000) fired += h.Stuck(0, 0, 0, t, t % 20000 != 0);
       Check(fired == 0, "a car stopped on purpose or frozen starts the count again"); }
     { // drawn-only driver: the seat offset is kept on any other car pose (2026-12-26)
       const float car[16] = {0,1,0,0, -1,0,0,0, 0,0,1,0, 10,20,30,1};            // turned 90 degrees
       const float man[16] = {0,1,0,0, -1,0,0,0, 0,0,1,0, 9,20.5f,30.4f,1};       // same heading, seated near it
       float local[16]{};
-      Check(virtualdriver::Relative(car, man, local), "a seated driver gives a local transform");
+      Check(far_driver_proxy::Relative(car, man, local), "a seated driver gives a local transform");
       Check(std::fabs(local[0] - 1) < 1e-5 && std::fabs(local[5] - 1) < 1e-5 && std::fabs(local[1]) < 1e-5, "facing the same way as the car");
       Check(std::fabs(local[12] - .5f) < 1e-4 && std::fabs(local[13] - 1) < 1e-4 && std::fabs(local[14] - .4f) < 1e-4, "offset is in the car's own axes");
       // the numbers of run 00:29: the game reported the seat offset as -0.35, 0.01, 0.60
       const float c2[16] = {-.691f,-.723f,0,0, .723f,-.691f,0,0, 0,0,1,0, -877.67f,1583.69f,-161.40f,1};
       const float d2[16] = {-.691f,-.723f,0,0, .723f,-.691f,0,0, 0,0,1,0, -877.43f,1583.94f,-160.80f,1};
-      Check(virtualdriver::Relative(c2, d2, local) && std::fabs(local[12] + .35f) < .02f && std::fabs(local[13]) < .02f && std::fabs(local[14] - .6f) < .02f, "run 00:29: the offset matches the game's measured seat");
+      Check(far_driver_proxy::Relative(c2, d2, local) && std::fabs(local[12] + .35f) < .02f && std::fabs(local[13]) < .02f && std::fabs(local[14] - .6f) < .02f, "run 00:29: the offset matches the game's measured seat");
       // drawn back the engine's way (rows), it lands where the driver sat
       Check(std::fabs(local[12] * c2[0] + local[13] * c2[4] - .24f) < .01f && std::fabs(local[12] * c2[1] + local[13] * c2[5] - .25f) < .01f, "run 00:29: the copy lands on the driver's spot");
       float bad[16]{}; std::memcpy(bad, car, sizeof bad); bad[15] = 0;
-      Check(!virtualdriver::Relative(bad, man, local), "a car with no scale is refused"); }
+      Check(!far_driver_proxy::Relative(bad, man, local), "a car with no scale is refused"); }
     { // the copy under a hull node lands on the seat and stays with the hull when the hull moves (2026-12-26)
       const float base[16] = {-.691f,-.723f,0,0, .723f,-.691f,0,0, 0,0,1,0, 100,200,30,1};
       const float seat[16] = {1,0,0,0, 0,1,0,0, 0,0,1,0, -.35f,0,.6f,1};
       const float hull[16] = {0,1,0,0, -1,0,0,0, 0,0,1,0, 101,201,30.5f,1};
       float seatWorld[16]{}, local[16]{}, back[16]{};
-      virtualdriver::Compose(base, seat, seatWorld);
-      Check(virtualdriver::Relative(hull, seatWorld, local), "the seat is expressed on the hull node");
-      virtualdriver::Compose(hull, local, back);
+      far_driver_proxy::Compose(base, seat, seatWorld);
+      Check(far_driver_proxy::Relative(hull, seatWorld, local), "the seat is expressed on the hull node");
+      far_driver_proxy::Compose(hull, local, back);
       Check(std::fabs(back[12] - seatWorld[12]) < 1e-3 && std::fabs(back[13] - seatWorld[13]) < 1e-3 && std::fabs(back[14] - seatWorld[14]) < 1e-3, "hung from the hull it is on the seat");
       float moved[16]{}; std::memcpy(moved, hull, sizeof moved); moved[12] += 7;
-      virtualdriver::Compose(moved, local, back);
+      far_driver_proxy::Compose(moved, local, back);
       Check(std::fabs(back[12] - seatWorld[12] - 7) < 1e-3, "the hull moves 7 m and the copy goes with it"); }
     { // one handoff module (2026-12-26): order, waiting, rollback, emergency, reused ids, the standing rules
-      using namespace handoffledger;
+      using namespace near_far_handoff;
       Engine e; std::string did; Answer move = Answer::Ready; bool real = true;
       const char* names = "RMDC";
       for (int s = 0; s < kSystems; ++s) {
-          e.systems[s].change = [&, s](std::uint32_t, Side, std::uint32_t) { did += names[s]; };
-          e.systems[s].undo = [&, s](std::uint32_t, Side, std::uint32_t) { did += char(names[s] + 32); };
+          e.systems[s].change = [&, s](std::uint32_t, SimTier, std::uint32_t) { did += names[s]; };
+          e.systems[s].undo = [&, s](std::uint32_t, SimTier, std::uint32_t) { did += char(names[s] + 32); };
       }
-      e.systems[int(Sys::Movement)].check = [&](std::uint32_t, Side, std::uint32_t) { return move; };
-      e.systems[int(Sys::Driver)].verify = [&](std::uint32_t, Side) { return real; };
-      e.See(1, 7, Side::Near, 0);
-      e.Want(1, Side::Far, 500); Check(!e.Find(1)->busy, "it stays a while before it may switch again");
-      e.Want(1, Side::Far, 3000); e.Tick(3000, 8);
-      Check(did == "RMDC" && e.Find(1)->side == Side::Far, "far: route, movement, driver, controls");
-      did.clear(); move = Answer::NotYet; e.Want(1, Side::Near, 6000); e.Tick(6000, 8);
-      Check(did == "DCR" && e.Find(1)->busy && e.Find(1)->side == Side::Far, "near: the driver first, and physics waits until it is ready");
+      e.systems[int(Subsystem::Movement)].check = [&](std::uint32_t, SimTier, std::uint32_t) { return move; };
+      e.systems[int(Subsystem::Driver)].verify = [&](std::uint32_t, SimTier) { return real; };
+      e.See(1, 7, SimTier::Near, 0);
+      e.Want(1, SimTier::Far, 500); Check(!e.Find(1)->busy, "it stays a while before it may switch again");
+      e.Want(1, SimTier::Far, 3000); e.Tick(3000, 8);
+      Check(did == "RMDC" && e.Find(1)->side == SimTier::Far, "far: route, movement, driver, controls");
+      did.clear(); move = Answer::NotYet; e.Want(1, SimTier::Near, 6000); e.Tick(6000, 8);
+      Check(did == "DCR" && e.Find(1)->busy && e.Find(1)->side == SimTier::Far, "near: the driver first, and physics waits until it is ready");
       did.clear(); e.Tick(17000, 8);
-      Check(did == "rcd" && !e.Find(1)->busy && e.Find(1)->side == Side::Far, "too slow: undone, the old side stays");
-      move = Answer::Ready; real = false; did.clear(); e.Want(1, Side::Near, 30000); e.Tick(30000, 8);
-      Check(e.Find(1)->side == Side::Far && e.Totals().rolledBack == 2, "a switch that did not really happen is rolled back");
+      Check(did == "rcd" && !e.Find(1)->busy && e.Find(1)->side == SimTier::Far, "too slow: undone, the old side stays");
+      move = Answer::Ready; real = false; did.clear(); e.Want(1, SimTier::Near, 30000); e.Tick(30000, 8);
+      Check(e.Find(1)->side == SimTier::Far && e.Totals().rolledBack == 2, "a switch that did not really happen is rolled back");
       move = Answer::Failed; did.clear(); e.Emergency(1, 31000); e.Tick(31000, 8);
-      Check(did == "DCRM" && e.Find(1)->side == Side::Near, "wrecked or taken: near at once, checks or not");
-      e.See(1, 9, Side::Near, 32000);
+      Check(did == "DCRM" && e.Find(1)->side == SimTier::Near, "wrecked or taken: near at once, checks or not");
+      e.See(1, 9, SimTier::Near, 32000);
       Check(e.Totals().stale == 1 && e.Find(1)->identity == 9, "a reused id gets a new ledger");
       Check(!Broken(true, false, false, true, true) && !Broken(false, true, true, false, true), "one mover and one driver is right");
       Check(Broken(false, true, true, true, true) && Broken(true, true, false, true, true) && Broken(false, true, false, false, true), "two or none is wrong"); }
@@ -567,16 +567,16 @@ int main() {
       Check(farrail::BlendShare(0, 1, 0.3, 1.5) > 0 && farrail::BlendShare(0, 1, 0.3, 1.5) < farrail::BlendShare(0, 1, 0.9, 1.5), "and eases back in");
       Check(farrail::BlendShare(0, 0, 0, 0) == 0, "no blend asked: the rail alone"); }
     { // a switch that takes time: the engine waits for it, and the next system waits too (2026-12-26)
-      using namespace handoffledger;
+      using namespace near_far_handoff;
       Engine e; std::string did; Answer blend = Answer::NotYet;
-      for (int s = 0; s < kSystems; ++s) e.systems[s].change = [&, s](std::uint32_t, Side, std::uint32_t) { did += "RMDC"[s]; };
-      e.systems[int(Sys::Movement)].settled = [&](std::uint32_t, Side, std::uint32_t) { return blend; };
-      e.See(1, 7, Side::Near, 0); e.Want(1, Side::Far, 3000); e.Tick(3000, 8); e.Tick(3500, 8);
+      for (int s = 0; s < kSystems; ++s) e.systems[s].change = [&, s](std::uint32_t, SimTier, std::uint32_t) { did += "RMDC"[s]; };
+      e.systems[int(Subsystem::Movement)].settled = [&](std::uint32_t, SimTier, std::uint32_t) { return blend; };
+      e.See(1, 7, SimTier::Near, 0); e.Want(1, SimTier::Far, 3000); e.Tick(3000, 8); e.Tick(3500, 8);
       Check(did == "RM" && e.Find(1)->busy, "the movement is switched once and the driver waits for the blend");
       blend = Answer::Ready; e.Tick(4500, 8);
-      Check(did == "RMDC" && !e.Find(1)->busy && e.Find(1)->side == Side::Far, "then the rest, and it is complete");
-      blend = Answer::Failed; did.clear(); e.Want(1, Side::Near, 9000); e.Tick(9000, 8);
-      Check(!e.Find(1)->busy && e.Find(1)->side == Side::Far && e.Totals().rolledBack == 1, "a blend that fails keeps the old side"); }
+      Check(did == "RMDC" && !e.Find(1)->busy && e.Find(1)->side == SimTier::Far, "then the rest, and it is complete");
+      blend = Answer::Failed; did.clear(); e.Want(1, SimTier::Near, 9000); e.Tick(9000, 8);
+      Check(!e.Find(1)->busy && e.Find(1)->side == SimTier::Far && e.Totals().rolledBack == 1, "a blend that fails keeps the old side"); }
     { // health: a car with a model and no chassis is rebuilt, a few times, not at once
       using namespace healthlogic; ChassisCare c;
       Check(!ChassisDue(c, true, false, 1000) && !ChassisDue(c, true, false, 5000), "the game's own attach gets its chance first");

@@ -8,7 +8,7 @@
 #include <map>
 #include <string>
 
-namespace movecheck {
+namespace motion_health_check {
 inline constexpr std::uint64_t kStillMs = 3000;   // under kMovedM in this time = standing
 inline constexpr double kMovedM = 0.5, kGoSpeed = 0.5, kPush = 0.05;
 inline constexpr std::uint64_t kFreshMs = 600, kStepMs = 1500, kGapMs = 1000;

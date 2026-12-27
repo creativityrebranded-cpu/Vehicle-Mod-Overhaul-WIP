@@ -18,7 +18,7 @@
 #include "fvopaths.h"
 #include "trafficpair.h"
 #include "spawnflow.h"
-#include "../holdrules.h"
+#include "../vehicle_hold_rules.h"
 #include "roadclearance.h"
 #include "retiringrecord.h"  // SW-1 / SW-2
 #include "factoryrecord.h"
@@ -3598,7 +3598,7 @@ namespace generator
         RushStep();
         const auto now=GetTickCount64();
         if(g_lastTick&&(now-g_lastTick>1000||Frozen())){const auto gap=now-g_lastTick;  // F8 keeps ticking (2026-12-25)
-            for(auto& p:g_pairs)for(auto* t:{&p.at,&p.seatAt,&p.tripAt,&p.watchAt,&p.idleSince,&p.askAt,&p.busySince,&p.no3DSince})holdrules::Skip(*t,gap,now);
+            for(auto& p:g_pairs)for(auto* t:{&p.at,&p.seatAt,&p.tripAt,&p.watchAt,&p.idleSince,&p.askAt,&p.busySince,&p.no3DSince})vehicle_hold_rules::Skip(*t,gap,now);
         }g_lastTick=now;
         Snap snap;if(!ReadVehicles(snap))return;
         if(!PhysicalFleetActive()&&ObserveFactoryStock(snap,now))Reconcile();

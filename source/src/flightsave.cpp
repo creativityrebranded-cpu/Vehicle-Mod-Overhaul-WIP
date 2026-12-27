@@ -1,5 +1,5 @@
 #include "flightsave.h"
-#include "vehiclerecord.h"
+#include "vehicle_registry.h"
 #include "trafficprofile.h"
 #include "flightsavelogic.h"
 #include "fvopaths.h"
@@ -62,7 +62,7 @@ void Forget() {
     std::lock_guard lk(g_lock);
     g_now = {};
     g_pending = false; g_firstAsk = 0; g_requestKey.clear();
-    { std::lock_guard record(vehiclerecord::Lock()); vehiclerecord::Records().cars.clear(); }
+    { std::lock_guard record(vehicle_registry::Lock()); vehicle_registry::Records().cars.clear(); }
     g_sections.clear(); g_loadedLines.clear(); ++g_generation; g_ready = true; g_requestAt = false;
 }
 void Publish(std::uint32_t vehicle, float x, float y, float z, int gear) {
@@ -80,7 +80,7 @@ void OnSave(const char* saveName) {
     std::string speeds;
     {
         std::lock_guard lk(g_lock);
-        { std::lock_guard record(vehiclerecord::Lock()); speeds += vehiclerecord::Records().Save(GetTickCount64()); }  // every vehicle, one line each
+        { std::lock_guard record(vehicle_registry::Lock()); speeds += vehicle_registry::Records().Save(GetTickCount64()); }  // every vehicle, one line each
         for (const auto& [tag, lines] : g_sections) speeds += lines;
         if (now.vehicle) { char line[64]; std::snprintf(line, sizeof line, "at=%.2f,%.2f\n", g_nowX, g_nowY); speeds += line; }
     }
@@ -111,7 +111,7 @@ void OnLoad(const char* saveName) {
     std::lock_guard lk(g_lock);
     g_now = {};
     g_pending = false; g_firstAsk = 0; g_requestKey = key;
-    { std::lock_guard record(vehiclerecord::Lock()); vehiclerecord::Records().cars.clear(); }
+    { std::lock_guard record(vehicle_registry::Lock()); vehicle_registry::Records().cars.clear(); }
     g_sections.clear(); g_loadedLines.clear(); ++g_generation; g_ready = false; g_requestAt = false;
     if (key.empty()) { logger::Write("Saved hover: load name unreadable; the vehicle loads as before"); return; }
     std::ifstream in(FileFor(key), std::ios::binary);
@@ -123,11 +123,11 @@ void OnLoad(const char* saveName) {
         if (std::sscanf(line.c_str(), "at=%lf,%lf", &g_requestX, &g_requestY) == 2) g_requestAt = true;
     }
     {
-        std::lock_guard record(vehiclerecord::Lock());
-        auto& records = vehiclerecord::Records();
+        std::lock_guard record(vehicle_registry::Lock());
+        auto& records = vehicle_registry::Records();
         const int cars = records.Load(g_loadedLines, GetTickCount64());
-        logger::Write("OBS system=record event=loaded vehicles=%d taken=%zu garage=%zu left=%zu traffic=%zu", cars, records.With(vehiclerecord::Took).size(),
-            records.With(vehiclerecord::Garage).size(), records.With(vehiclerecord::Empty).size(), records.With(vehiclerecord::Traffic).size());
+        logger::Write("OBS system=record event=loaded vehicles=%d taken=%zu garage=%zu left=%zu traffic=%zu", cars, records.With(vehicle_registry::Took).size(),
+            records.With(vehicle_registry::Garage).size(), records.With(vehicle_registry::Empty).size(), records.With(vehicle_registry::Traffic).size());
     }
     flightsavelogic::Record r;
     if (!flightsavelogic::Parse(text.str(), r)) { logger::Write("Saved hover: load '%s' (key %s): record unreadable; ignored", raw, key.c_str()); return; }
@@ -137,8 +137,8 @@ void OnLoad(const char* saveName) {
 }
 
 void Track(std::uint32_t vehicle, double x, double y) {
-    std::lock_guard record(vehiclerecord::Lock());
-    auto& car = vehiclerecord::Records().At(vehicle);
+    std::lock_guard record(vehicle_registry::Lock());
+    auto& car = vehicle_registry::Records().At(vehicle);
     const auto ms = GetTickCount64();
     if (car.seenAt && ms - car.seenAt < 500) return;
     const double v = car.seenAt && ms - car.seenAt < 2000 ? std::hypot(x - car.seenX, y - car.seenY) * 1000.0 / double(ms - car.seenAt) : car.resume ? car.speed : 0.0;
@@ -146,8 +146,8 @@ void Track(std::uint32_t vehicle, double x, double y) {
 }
 
 bool SavedSpeed(std::uint32_t vehicle, double& speed) {
-    std::lock_guard record(vehiclerecord::Lock());
-    auto* car = vehiclerecord::Records().Find(vehicle);
+    std::lock_guard record(vehicle_registry::Lock());
+    auto* car = vehicle_registry::Records().Find(vehicle);
     if (!car || !car->resume) return false;
     speed = car->speed; car->resume = false;
     return true;
@@ -155,21 +155,21 @@ bool SavedSpeed(std::uint32_t vehicle, double& speed) {
 
 void SetPlace(std::uint32_t vehicle, double x, double y, double z, double heading) {
     if (!vehicle) return;
-    std::lock_guard record(vehiclerecord::Lock());
-    auto& car = vehiclerecord::Records().At(vehicle);
-    car.place[0] = x; car.place[1] = y; car.place[2] = z; car.place[3] = heading; car.marks |= vehiclerecord::Placed;
+    std::lock_guard record(vehicle_registry::Lock());
+    auto& car = vehicle_registry::Records().At(vehicle);
+    car.place[0] = x; car.place[1] = y; car.place[2] = z; car.place[3] = heading; car.marks |= vehicle_registry::Placed;
 }
 bool Place(std::uint32_t vehicle, double (&out)[4]) {
-    std::lock_guard record(vehiclerecord::Lock());
-    const auto* car = vehiclerecord::Records().Find(vehicle);
-    if (!car || !car->Is(vehiclerecord::Placed)) return false;
+    std::lock_guard record(vehicle_registry::Lock());
+    const auto* car = vehicle_registry::Records().Find(vehicle);
+    if (!car || !car->Is(vehicle_registry::Placed)) return false;
     for (int i = 0; i < 4; ++i) out[i] = car->place[i];
     return true;
 }
 bool KnownVehicle(std::uint32_t vehicle) {
-    std::lock_guard record(vehiclerecord::Lock());
-    const auto* car = vehiclerecord::Records().Find(vehicle);
-    return car && (car->loaded || car->Is(vehiclerecord::Placed));
+    std::lock_guard record(vehicle_registry::Lock());
+    const auto* car = vehicle_registry::Records().Find(vehicle);
+    return car && (car->loaded || car->Is(vehicle_registry::Placed));
 }
 
 bool TakeRestore(std::uint32_t driven, double z, int& gear) {

@@ -1,6 +1,6 @@
 // carroad.h: a traffic car has its road from the first moment, with or without a driver. movecmd.h + railforce.h: the lift onto the road on a ramp.
 // Both are the game's own code; "before" is the rule of the build that ran on 2026-12-26 21:31, written out here.
-#include "carroad.h"
+#include "road_following.h"
 #include "movecmd.h"
 #include "railforce.h"
 #include <algorithm>
@@ -21,19 +21,19 @@ static Ride Ramp(bool now, double every, double grade) {
     return r;
 }
 int main() {
-    routeguidance::provider = &Lane; const FvoTripClaim trip{ &StepIt, &g_slot, "car journey" }; carroad::Trip mine, drivers; const char* why = ""; std::uint64_t now = 1000; double y = 0;
+    routeguidance::provider = &Lane; const FvoTripClaim trip{ &StepIt, &g_slot, "car journey" }; road_following::Trip mine, drivers; const char* why = ""; std::uint64_t now = 1000; double y = 0;
     auto take = [&](void* u, const FvoTripGoal&) { routeguidance::Capture(7, u, now); };
-    {   const bool before = !routeguidance::Get(7, now) || routeguidance::Get(7, now)->travel != 1; CHECK(before, "before: a car without a driver flies"); CHECK(!carroad::Flies(7, now, false, &why), "no road yet: it must not fly"); }
+    {   const bool before = !routeguidance::Get(7, now) || routeguidance::Get(7, now)->travel != 1; CHECK(before, "before: a car without a driver flies"); CHECK(!road_following::Flies(7, now, false, &why), "no road yet: it must not fly"); }
     int without = 0, flew = 0; const void* owner = nullptr;
     for (int i = 0; i < 1200; ++i, now += 16, y += .1) {   // 19 s: nobody, then a driver, then nobody again. The trip is asked by one of them, never both.
         const bool driver = i >= 400 && i < 800; auto& who = driver ? drivers : mine; const auto a = who.Update(0x500, &trip, now, false, 0, y, 0, take);
-        CHECK(a.go, "stopped: %s", a.why); without += !routeguidance::Get(7, now); flew += carroad::Flies(7, now, false, &why); if (!owner) owner = routeguidance::frames[7].lane.count ? &g_slot : nullptr; }
+        CHECK(a.go, "stopped: %s", a.why); without += !routeguidance::Get(7, now); flew += road_following::Flies(7, now, false, &why); if (!owner) owner = routeguidance::frames[7].lane.count ? &g_slot : nullptr; }
     std::printf("19 s, nobody - driver - nobody: %d updates without a road, %d in the air, trip asked %d times\n", without, flew, g_slot.steps); CHECK(!without, "%d", without); CHECK(!flew, "%d", flew); CHECK(g_slot.steps > 250 && g_slot.steps < 420, "%d", g_slot.steps);
     { const int was = g_slot.steps; for (int i = 0; i < 125; ++i, now += 16) { mine.Update(0x500, &trip, now, true, 0, y, 0, take); CHECK(routeguidance::Get(7, now), "a far car lost its road"); } CHECK(g_slot.steps - was <= 6, "far: asked %d times in 2 s", g_slot.steps - was); }
     g_slot.ended = true; now += 600; { const auto a = mine.Update(0x500, &trip, now, false, 0, y, 0, take); CHECK(!a.go && !std::strcmp(a.why, "its_trip_ended"), "%s", a.why); } g_slot.ended = false;
     { Slot other; const FvoTripClaim t2{ &StepIt, &other, "car journey" }; const auto a = mine.Update(0x500, &t2, now + 1, false, 0, y, 0, take); CHECK(a.go && a.asked && other.steps == 1, "a new trip is asked at once"); }
     { const auto a = mine.Update(0x500, nullptr, now, false, 0, y, 0, take); CHECK(!a.go && !std::strcmp(a.why, "no_trip_yet"), "%s", a.why); }
-    g_slot.travel = 2; now += 100; mine.Update(0x500, &trip, now, false, 0, y, 0, take); CHECK(carroad::Flies(7, now, false, &why), "a road set to hover is flown"); CHECK(carroad::Flies(7, now + 3000, false, &why), "a late road keeps its kind");
+    g_slot.travel = 2; now += 100; mine.Update(0x500, &trip, now, false, 0, y, 0, take); CHECK(road_following::Flies(7, now, false, &why), "a road set to hover is flown"); CHECK(road_following::Flies(7, now + 3000, false, &why), "a late road keeps its kind");
     for (const double grade : { .58, -.58, 0.0 }) for (const double every : { .1, .25, 1.0 }) { const auto was = Ramp(false, every, grade), is = Ramp(true, every, grade);
         std::printf("%s, height read every %.2f s: thrown %d times before, %d now; highest over the road %.2f m before, %.2f now; deepest %.2f now\n", grade > 0 ? "down the ramp" : grade < 0 ? "up the ramp  " : "level        ", every, was.thrown, is.thrown, was.highest, is.highest, is.deepest);
         CHECK(!is.thrown, "%d", is.thrown); CHECK(is.highest < .3, "%.2f", is.highest); CHECK(is.deepest > -.3, "%.2f", is.deepest); if (grade > 0) CHECK(was.thrown > 0, "the old rule should show the fault"); }

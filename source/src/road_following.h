@@ -7,7 +7,7 @@
 #include "routeguidance.h"
 #include <cstdint>
 
-namespace carroad {
+namespace road_following {
 namespace rules { constexpr std::uint64_t nearMs = 50, farMs = 500; }  // as often as a driver's job asks (routeguidance keeps a road .8 s)
 struct Answer { bool go = false; FvoTripGoal goal{}; const char* why = ""; bool asked = false; };
 class Trip {

@@ -1,5 +1,5 @@
 #include "loadedarea.h"
-#include "handoffstage.h"
+#include "handoff_coordinator.h"
 #include "wallpass.h"
 #include "flightsave.h"
 #include "cartrack.h"
@@ -679,7 +679,7 @@ namespace loadedarea
 			__try {
 				ref = id ? g_lookup(id) : 0;
 				if (!ref || At<std::uint32_t>(ref, kRefFormId) != id) ref = 0;
-				handoffstage::DriverGuard(ref, driverId);
+				handoff_coordinator::DriverGuard(ref, driverId);
 			} __except (EXCEPTION_EXECUTE_HANDLER) { ref = 0; }
 			// Single Pose Writer: FleetRail owns both body and ref (Mode::Rail via FleetRailSyncPose,
 			// Mode::Reference via StepReference), so SyncOne never fights a FleetRail-owned vehicle.
@@ -1303,7 +1303,7 @@ namespace loadedarea
 				__try {
 					const uptr ref = vehicles[i] ? g_lookup(vehicles[i]) : 0;
 					const uptr validRef = (ref && At<std::uint32_t>(ref, kRefFormId) == vehicles[i]) ? ref : 0;
-					handoffstage::DriverGuard(validRef, drivers[i]);
+					handoff_coordinator::DriverGuard(validRef, drivers[i]);
 				} __except (EXCEPTION_EXECUTE_HANDLER) {}
 			}
 		}
@@ -1321,7 +1321,7 @@ namespace loadedarea
 				__try {
 					const uptr ref = madeVeh[i] ? g_lookup(madeVeh[i]) : 0;
 					const uptr validRef = (ref && At<std::uint32_t>(ref, kRefFormId) == madeVeh[i]) ? ref : 0;
-					handoffstage::DriverGuard(validRef, madeDrv[i]);
+					handoff_coordinator::DriverGuard(validRef, madeDrv[i]);
 				} __except (EXCEPTION_EXECUTE_HANDLER) {}
 			}
 			// And every seat-linked run-time traffic driver no job and no registry lists (legacy save drivers, adopted-late
@@ -1337,7 +1337,7 @@ namespace loadedarea
 				__try {
 					const uptr ref = linkVeh[i] ? g_lookup(linkVeh[i]) : 0;
 					const uptr validRef = (ref && At<std::uint32_t>(ref, kRefFormId) == linkVeh[i]) ? ref : 0;
-					handoffstage::DriverGuard(validRef, linkDrv[i]);
+					handoff_coordinator::DriverGuard(validRef, linkDrv[i]);
 				} __except (EXCEPTION_EXECUTE_HANDLER) {}
 			}
 		}

@@ -1,4 +1,4 @@
-#include "roadheight.h"
+#include "road_elevation.h"
 #include "../pathgrade.h"
 #include "../roadfield.h"
 #include "../nodeflow.h"
@@ -18,7 +18,7 @@
 #include <filesystem>
 #include "routeguidance.h"
 #include "roadnetwork.h"
-#include "roadbook.h"
+#include "lane_reservations.h"
 #include "planspeed.h"
 #include "coordinator.h"
 #include "planowner.h"
@@ -40,7 +40,7 @@
 #include "fvolimits.h"
 #include "generator.h"
 #include "continuity.h"
-#include "../holdrules.h"
+#include "../vehicle_hold_rules.h"
 #include "leaderrule.h"
 #include "factorysite.h"
 #include "everyday.h"
@@ -376,7 +376,7 @@ namespace
 		bool dwellEndNotified = false;
 		int liftoffDefers = 0;
 		citypolish::Watchdog watchdog;
-		holdrules::Wedge wedge;
+		vehicle_hold_rules::Wedge wedge;
 		std::uint32_t lastLightFlags = 0;
 		double x = 0, y = 0, z = 0;      // where its vehicle was last step (the lane slot check)
 		bool holding = false;bool connectionBlocked=false;
@@ -476,7 +476,7 @@ namespace
         return s.factoryPhase==FactoryRoutePhase::StockReserved||s.factoryPhase==FactoryRoutePhase::StockCommitted;
     }
     roadnetwork::Network g_road;
-    roadbook::Book g_book;  // every claim on road space: junctions, narrow parts, joins, spots for cars being placed (roadbook.h)
+    lane_reservations::ReservationBook g_book;  // every claim on road space: junctions, narrow parts, joins, spots for cars being placed (roadbook.h)
     using FollowSnapshot=int(*)(unsigned* pairs,int maxPairs);FollowSnapshot g_followSnapshot=nullptr;  // core FVO_FollowSnapshotV1: car, the one it is held behind (0: nobody)
     unsigned long long g_roadStamp=~0ull;
     std::string g_roadWorld;
@@ -510,7 +510,7 @@ namespace
     }
 	double LineZ(Slot& s, double x, double y, double z) {
 		if (s.line.error || s.placePath || !s.turn.empty() || SectionAt(s, s.trip.uKnown ? s.trip.lastU : trafficroute::Nearest(s.line, s.trip.lane, x, y)).travel != routepolicy::Travel::Drive) return z;
-		return roadheight::OnLine(s.line, s.trip, true, x, y, z, [](double px, double py, double pz, double within, double& f) { return g_coreRoadFloor && g_coreRoadFloor(px, py, pz, within, &f) == 1; });
+		return road_elevation::OnLine(s.line, s.trip, true, x, y, z, [](double px, double py, double pz, double within, double& f) { return g_coreRoadFloor && g_coreRoadFloor(px, py, pz, within, &f) == 1; });
 	}
 
     std::map<unsigned,Slot> g_rememberedJourneys;
@@ -665,7 +665,7 @@ namespace
 	// A car that drives up and joins books its turn (MayJoin).
 	bool RoomToPlace(const Slot& me, const trafficroute::Vec& at)
 	{
-		using namespace roadbook::rules; const double now = GetTickCount64() * .001;
+		using namespace lane_reservations::rules; const double now = GetTickCount64() * .001;
 		if (!g_book.SpotFree(~0u, { at.x, at.y, at.z }, 8, now)) return false;
 		const auto* mine = g_book.Joins(me.vehicleId, now);
 		for (const auto& o : g_slots) {
@@ -1191,21 +1191,21 @@ namespace
     bool MayJoin(const Slot& me,const trafficroute::Vec& nearest){
         const double now=GetTickCount64()*.001;ReadFollowers(now);
         const auto mine=g_book.Join(me.vehicleId,me.route,me.trip.lane,{nearest.x,nearest.y,nearest.z},now);const int place=mine.place;const auto join=mine.at;
-        std::vector<roadbook::Ask> asks;roadbook::Ask self;self.car=me.vehicleId;self.place=place;self.approach=(1ull<<63)|me.vehicleId;self.distance=std::hypot(join.x-me.x,join.y-me.y);self.speed=me.measuredSpeed;self.top=3;self.waited=now-mine.since;
+        std::vector<lane_reservations::ReservationRequest> asks;lane_reservations::ReservationRequest self;self.car=me.vehicleId;self.place=place;self.approach=(1ull<<63)|me.vehicleId;self.distance=std::hypot(join.x-me.x,join.y-me.y);self.speed=me.measuredSpeed;self.top=3;self.waited=now-mine.since;
         self.ready=g_book.SpotFree(~0u,join,8,now);asks.push_back(self);  // a car is being placed there: nothing to enter yet
         const double u=trafficroute::NearestProgress(me.line,me.trip.lane,join.x,join.y,join.z,false,0);
         for(const auto& o:g_slots){
             if(&o==&me||!o.used||!o.vehicleId||o.route!=me.route||o.trip.lane!=me.trip.lane||std::fabs(o.z-join.z)>=15.0)continue;
-            const double off=std::hypot(o.x-join.x,o.y-join.y);roadbook::Ask a;a.car=o.vehicleId;a.place=place;a.speed=o.measuredSpeed;a.through=10;
+            const double off=std::hypot(o.x-join.x,o.y-join.y);lane_reservations::ReservationRequest a;a.car=o.vehicleId;a.place=place;a.speed=o.measuredSpeed;a.through=10;
             if(o.trip.leg==trafficroute::Leg::Follow){a.approach=1;a.inside=off<8;if(!a.inside&&o.measuredSpeed<.5)continue;  // one that stands elsewhere is not about to take it
-                a.distance=a.inside?0:trafficroute::DistanceAlong(me.line,me.trip.lane,CarProgress(o),u);if(!std::isfinite(a.distance)||a.distance<0||a.distance>roadbook::rules::reach)continue;}
-            else if(const auto* w=g_book.Joins(o.vehicleId,now);o.trip.leg==trafficroute::Leg::Join&&off<roadbook::rules::reach&&w&&w->place==place){a.approach=(1ull<<63)|o.vehicleId;a.distance=off;a.top=3;a.waited=now-w->since;}
+                a.distance=a.inside?0:trafficroute::DistanceAlong(me.line,me.trip.lane,CarProgress(o),u);if(!std::isfinite(a.distance)||a.distance<0||a.distance>lane_reservations::rules::reach)continue;}
+            else if(const auto* w=g_book.Joins(o.vehicleId,now);o.trip.leg==trafficroute::Leg::Join&&off<lane_reservations::rules::reach&&w&&w->place==place){a.approach=(1ull<<63)|o.vehicleId;a.distance=off;a.top=3;a.waited=now-w->since;}
             else continue;
             asks.push_back(a);
         }
         bool go=true;unsigned other=0;for(const auto& t:g_book.Decide(place,now,asks))if(t.car==me.vehicleId){go=t.go;other=t.waitsFor;}
-        observations::Record(g_log,GetTickCount64(),"traffic.join",me.vehicleId,(std::uint64_t(other)<<8)|unsigned(go),"event=%s place=%d waits_for=%08X waited_s=%.1f distance=%.1f others=%zu",go?"its_turn":self.distance>roadbook::rules::holdAt?"comes_up":"waits_its_turn",place,other,self.waited,self.distance,asks.size()-1);
-        return go||self.distance>roadbook::rules::holdAt;  // far from the lane it comes up; beside it, it waits
+        observations::Record(g_log,GetTickCount64(),"traffic.join",me.vehicleId,(std::uint64_t(other)<<8)|unsigned(go),"event=%s place=%d waits_for=%08X waited_s=%.1f distance=%.1f others=%zu",go?"its_turn":self.distance>lane_reservations::rules::holdAt?"comes_up":"waits_its_turn",place,other,self.waited,self.distance,asks.size()-1);
+        return go||self.distance>lane_reservations::rules::holdAt;  // far from the lane it comes up; beside it, it waits
     }
     // The driver keeps the gap to the car ahead (driver.h). Here a standing car only marks the one it stands behind as the head of a queue,
     // so nobody takes that car for a stuck one.
@@ -1234,11 +1234,11 @@ namespace
         int otherCount=0;
         if(g_ownerSnapshot){others[0]=planowner::RowV1{};otherCount=std::clamp(g_ownerSnapshot(others,64),0,64);}
 
-        const auto tell=[&](int place,const std::vector<roadbook::Ask>& asks){
+        const auto tell=[&](int place,const std::vector<lane_reservations::ReservationRequest>& asks){
             for(const auto& t:g_book.Decide(place,now,asks)){
                 if(t.go)continue;
                 const auto q=std::find_if(asks.begin(),asks.end(),[&](const auto& a){return a.car==t.car;});if(q==asks.end()||q->inside)continue;
-                const bool held=q->distance<=holdDistance;const double pace=roadbook::Pace(q->distance,now,t.at);
+                const bool held=q->distance<=holdDistance;const double pace=lane_reservations::Pace(q->distance,now,t.at);
                 auto [decision,created]=g_roadDecision.emplace(t.car,RoadDecision{q->distance,pace,held});
                 if(!created){decision->second.stop=std::min(decision->second.stop,q->distance);decision->second.pace=std::min(decision->second.pace,pace);decision->second.held|=held;}
                 observations::Record(g_log,GetTickCount64(),"traffic.turn",t.car,(std::uint64_t(t.waitsFor)<<8)|unsigned(held),
@@ -1248,7 +1248,7 @@ namespace
         for(int j=0;j<int(g_road.junctions.size());++j){
             const auto& node=g_road.junctions[j];
             std::vector<roadnetwork::Request> requests;
-            std::vector<roadbook::Ask> asks;const auto way=[](const std::string& route,int lane){return std::uint64_t(std::hash<std::string>{}(route))*31+unsigned(lane+7);};
+            std::vector<lane_reservations::ReservationRequest> asks;const auto way=[](const std::string& route,int lane){return std::uint64_t(std::hash<std::string>{}(route))*31+unsigned(lane+7);};
             std::map<unsigned,std::pair<std::uint64_t,double>> from;  // vehicle -> its approach, its speed
             for(auto& o:g_slots){
                 if(!o.used||!o.vehicleId||o.world!=g_roadWorld||!o.stepAt||now-o.stepAt>approachFresh)continue;
@@ -1315,7 +1315,7 @@ namespace
             }
             // The road book (roadbook.h): who goes when. A car whose turn is later comes up slowly and arrives as the place frees.
             for(const auto& q:requests){
-                roadbook::Ask a;a.car=q.vehicle;a.place=j;const auto f=from.find(q.vehicle);a.approach=f!=from.end()?f->second.first:std::uint64_t(q.vehicle)|(1ull<<63);
+                lane_reservations::ReservationRequest a;a.car=q.vehicle;a.place=j;const auto f=from.find(q.vehicle);a.approach=f!=from.end()?f->second.first:std::uint64_t(q.vehicle)|(1ull<<63);
                 a.distance=q.distance;a.speed=f!=from.end()?f->second.second:0;a.through=2*(node.radius+stopMargin)+5;a.waited=q.distance<=approachReach*.5?q.stoppedFor:0;
                 a.priority=q.priority;a.inside=q.inside;a.ready=roadnetwork::EntryReady(q);a.gone=!q.inside&&q.distance<0;asks.push_back(a);
             }
@@ -1323,11 +1323,11 @@ namespace
         }
         // Narrow parts (roadnetwork.h FindNarrows): one direction at a time; cars of one direction go through behind each other.
         for(int k=0;k<int(g_road.narrows.size());++k){
-            const auto& n=g_road.narrows[k];std::vector<roadbook::Ask> asks;const int place=1000000+k;
+            const auto& n=g_road.narrows[k];std::vector<lane_reservations::ReservationRequest> asks;const int place=1000000+k;
             for(auto& o:g_slots){
                 if(!o.used||!o.vehicleId||o.route!=n.route||o.world!=g_roadWorld||(o.trip.lane!=n.laneA&&o.trip.lane!=n.laneB)||o.trip.leg!=trafficroute::Leg::Follow||!o.stepAt||now-o.stepAt>approachFresh)continue;
                 const double u=CarProgress(o),station=trafficroute::DistanceAlong(o.line,o.trip.lane,u,trafficroute::Direction(o.line,o.trip.lane)>0?n.from:n.to);
-                roadbook::Ask a;a.car=o.vehicleId;a.place=place;a.approach=1+unsigned(o.trip.lane==n.laneB);a.speed=o.measuredSpeed;a.top=std::max(3.0,double(o.speed)*.6);a.through=n.length+2*stopMargin+5;
+                lane_reservations::ReservationRequest a;a.car=o.vehicleId;a.place=place;a.approach=1+unsigned(o.trip.lane==n.laneB);a.speed=o.measuredSpeed;a.top=std::max(3.0,double(o.speed)*.6);a.through=n.length+2*stopMargin+5;
                 a.inside=u>=n.from&&u<=n.to;a.gone=!a.inside&&(!std::isfinite(station)||station>approachReach);a.distance=a.inside?0:std::max(0.0,station-stopMargin);
                 if(!a.gone){auto& timer=timings[{place,o.vehicleId}];if(const auto was=g_approachTiming.find({place,o.vehicleId});was!=g_approachTiming.end())timer=was->second;timer.Observe(now,a.distance,o.measuredSpeed);a.waited=timer.stoppedSince<0?0:now-timer.stoppedSince;}
                 asks.push_back(a);
@@ -2038,12 +2038,12 @@ namespace
 			                             s->place.empty() && s->trip.leg == trafficroute::Leg::Follow;
 			if (s->wedge.Stuck(x, y, z, s->seen, drivingExpected) && g_trafficApi && g_trafficApi->moveTo) {
 				const double u = trafficroute::NearestProgress(s->line, s->trip.lane, x, y, LineZ(*s, x, y, z), s->trip.uKnown, s->trip.lastU);
-				const double aheadU = trafficroute::LeadU(s->line, s->trip.lane, u, holdrules::kWedgeSetAheadM);
+				const double aheadU = trafficroute::LeadU(s->line, s->trip.lane, u, vehicle_hold_rules::kWedgeSetAheadM);
 				const auto to = trafficroute::At(s->line, s->trip.lane, aheadU);
 				const auto next = trafficroute::At(s->line, s->trip.lane, trafficroute::LeadU(s->line, s->trip.lane, aheadU, 4.0));
 				bool clear = true;
 				for (const auto& o : g_slots)
-					if (&o != s && o.used && std::hypot(o.x - to.x, o.y - to.y, o.z - to.z) < holdrules::kWedgeClearM) clear = false;
+					if (&o != s && o.used && std::hypot(o.x - to.x, o.y - to.y, o.z - to.z) < vehicle_hold_rules::kWedgeClearM) clear = false;
 				const double heading = std::atan2(next.x - to.x, next.y - to.y);
 				const int sent = clear ? g_trafficApi->moveTo(s->vehicleId, to.x, to.y, to.z + 0.5, heading) : 0;
 				Log("OBS system=traffic.selfheal car=%08X route=%s lane=%d event=set_ahead sent=%d clear=%d from=%.1f,%.1f,%.1f to=%.1f,%.1f,%.1f",

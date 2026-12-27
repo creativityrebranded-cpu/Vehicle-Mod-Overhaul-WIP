@@ -5,7 +5,7 @@
 #include <algorithm>
 #include <cmath>
 
-namespace carspeed {
+namespace speed_tracker {
 constexpr double freshMs = 400;     // a step older than this says nothing about now
 struct Track {
     double vx = 0, vy = 0;

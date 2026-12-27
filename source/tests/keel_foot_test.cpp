@@ -1,6 +1,6 @@
 // The foot of the ring road's ramp, with the line's real points (38-62) and the ground the cars stood on there (-61.7). trafficroute.h and
 // roadheight.h are the game's own code; "before" is the car's own height taken as it is, as in the build that ran on 2026-12-26 21:31.
-#include "roadheight.h"
+#include "road_elevation.h"
 #include <cstdio>
 static int bad = 0, done_ = 0;
 #define CHECK(c, ...) do { ++done_; if (!(c)) { ++bad; std::printf("FAILED line %d: ", __LINE__); std::printf(__VA_ARGS__); std::printf("\n"); } } while (0)
@@ -17,7 +17,7 @@ struct Out { double through = 0; int joins = 0, behind = 0, waits = 0; };
 static Out Drive(bool now) {
     Out o; Trip t; t.leg = Leg::Follow; t.lane = 0; t.lap = true; double u = 0; const double from = [&] { double best = 1e9, at = 0; for (double q = 0; q < line.Span(); q += .05) { const auto p = At(line, 0, q); if (const double d = std::hypot(p.x + 100, p.y - 1777); d < best) { best = d; at = q; } } return at; }();
     t.lastU = u = from; t.uKnown = true; t.targetU = line.Span(); double way = 0; auto p = At(line, 0, u); double x = p.x, y = p.y, z = GroundAt(x, y, p.z);
-    for (int i = 0; i < 1200 && u < line.Span() - 1; ++i) { const double lz = now ? roadheight::OnLine(line, t, true, x, y, z, Known) : z;
+    for (int i = 0; i < 1200 && u < line.Span() - 1; ++i) { const double lz = now ? road_elevation::OnLine(line, t, true, x, y, z, Known) : z;
         if (i % 60 == 30 && t.leg == Leg::Follow && RejoinIfDisplaced(line, t, { x, y, lz }, 3.0)) ++o.joins;
         const auto g = Step(line, t, x, y, lz, 3.0, 4.0); if (t.leg == Leg::Join) { ++o.waits; }
         const auto a = At(line, 0, u), b = At(line, 0, u + .02); const double fx = b.x - a.x, fy = b.y - a.y; if ((g.x - x) * fx + (g.y - y) * fy < -.3 * std::hypot(fx, fy)) ++o.behind;
@@ -30,8 +30,8 @@ int main() {
     std::printf("before: %.0f %% of the way, went back to joining %d times, %d updates stuck in the join, road pointed behind %d times\nnow:    %.0f %%, %d, %d, %d\n", was.through * 100, was.joins, was.waits, was.behind, is.through * 100, is.joins, is.waits, is.behind);
     CHECK(was.joins > 0 && was.waits > 200, "the old rule should show the fault"); CHECK(is.through > .95, "%.2f", is.through); CHECK(!is.joins && !is.waits && !is.behind, "%d %d %d", is.joins, is.waits, is.behind);
     {   Trip t; t.leg = Leg::Follow; t.uKnown = true; t.lastU = 5.4; const auto p = At(line, 0, t.lastU); auto deck = [&](double, double, double z, double within, double& f) { for (const double q : { p.z, p.z - 9 }) if (std::fabs(q - z) <= within) { f = q; return true; } return false; };
-        CHECK(roadheight::OnLine(line, t, true, p.x, p.y, p.z - 9, deck) == p.z - 9, "fallen from a bridge that is there: it is off its road"); CHECK(RejoinIfDisplaced(line, t, { p.x, p.y, p.z - 9 }, 3.0), "and rejoins"); }
+        CHECK(road_elevation::OnLine(line, t, true, p.x, p.y, p.z - 9, deck) == p.z - 9, "fallen from a bridge that is there: it is off its road"); CHECK(RejoinIfDisplaced(line, t, { p.x, p.y, p.z - 9 }, 3.0), "and rejoins"); }
     {   Trip t; t.leg = Leg::Follow; t.uKnown = true; t.lastU = 9.0; const auto p = At(line, 0, t.lastU); auto none = [](double, double, double, double, double&) { return false; }; auto slab = [](double, double, double z, double within, double& f) { f = -61.7; return std::fabs(f - z) <= within; };
-        CHECK(roadheight::OnLine(line, t, true, p.x, p.y, p.z - 9, none) == p.z - 9, "in the air: the height counts"); CHECK(roadheight::OnLine(line, t, true, p.x + 20, p.y, -61.7, slab) == -61.7, "far beside: counts"); CHECK(roadheight::OnLine(line, t, false, p.x, p.y, p.z - 9, slab) == p.z - 9, "a hover road: counts"); }
+        CHECK(road_elevation::OnLine(line, t, true, p.x, p.y, p.z - 9, none) == p.z - 9, "in the air: the height counts"); CHECK(road_elevation::OnLine(line, t, true, p.x + 20, p.y, -61.7, slab) == -61.7, "far beside: counts"); CHECK(road_elevation::OnLine(line, t, false, p.x, p.y, p.z - 9, slab) == p.z - 9, "a hover road: counts"); }
     std::printf("%d checks, %d failed\n", done_, bad); return bad ? 1 : 0;
 }

@@ -1,5 +1,6 @@
 #include "cartrack.h"
 #include "realvehicles.h"
+#include "stars_n_cars_compat.h"
 #include "trafficpool.h"
 #include "runtimeforms.h"
 #include "runtimecells.h"
@@ -943,7 +944,7 @@ namespace realvehicles
             void Visit(unsigned index) const {
                 __try {
                     const uptr ref=refs?refs[index]:0;uptr base=0;std::uint32_t flags=0;
-                    if(ref&&RefHead(ref,flags,base)&&!(flags&0x800)&&npcvehicles::IsVehicleRef(ref))fn(ref,ctx);
+                    if(ref&&RefHead(ref,flags,base)&&!(flags&0x800)&&!stars_n_cars_compat::IsOwnRef(ref)&&npcvehicles::IsVehicleRef(ref))fn(ref,ctx);
                 } __except(EXCEPTION_EXECUTE_HANDLER) {}
             }
         };
@@ -1035,7 +1036,7 @@ namespace realvehicles
         bool RoadPose(uptr ref, FvoTrafficVehicle& row) {
             __try {
                 uptr base = 0; std::uint32_t flags = 0;
-                if (!RefHead(ref, flags, base) || !npcvehicles::IsVehicleRef(ref)) return false;
+                if (!RefHead(ref, flags, base) || stars_n_cars_compat::IsOwnRef(ref) || !npcvehicles::IsVehicleRef(ref)) return false;
                 const auto loaded = At<uptr>(ref, off::kRefLoadedData);
                 if ((flags & 0x20) || ((flags & 0x800) && (!loaded || !At<uptr>(loaded, off::kLoadedData3D)))) return true;
                 const auto pos = At<game::Vec3>(ref, off::kRefPosition);
@@ -1163,7 +1164,7 @@ namespace realvehicles
     static void VisitLiveVehicle(uptr ref, void (*fn)(uptr, void*), void* ctx) {  // plain data only (__try)
         __try {
             uptr base = 0; std::uint32_t flags = 0;
-            if (RefHead(ref, flags, base) && !(flags & 0x800) && npcvehicles::IsVehicleRef(ref)) fn(ref, ctx);
+            if (RefHead(ref, flags, base) && !(flags & 0x800) && !stars_n_cars_compat::IsOwnRef(ref) && npcvehicles::IsVehicleRef(ref)) fn(ref, ctx);
         } __except (EXCEPTION_EXECUTE_HANDLER) {}
     }
     static bool PlayerPlace(uptr& cell, uptr& world, game::Vec3& at) {

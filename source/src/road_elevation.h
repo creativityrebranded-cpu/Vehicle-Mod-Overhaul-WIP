@@ -6,7 +6,7 @@
 // (then it is under a bridge, or fell). Only where the road is driven. Pure; test: tests/keel_foot_test.cpp.
 #include "trafficroute.h"
 
-namespace roadheight {
+namespace road_elevation {
 namespace rules { constexpr double close = 2.0, deck = 2.0, beside = 6.0; }  // m: no difference to speak of; a surface this near the line is its deck; this far aside at most
 // ground(x, y, z, within, found): is a surface known within `within` m of height z there?
 template <class Ground> double OnLine(const trafficroute::Line& l, const trafficroute::Trip& t, bool driven, double x, double y, double z, Ground&& ground) {

@@ -1,5 +1,5 @@
-#include "handoffstage.h"
-#include "handoffledger.h"
+#include "handoff_coordinator.h"
+#include "near_far_handoff.h"
 
 #include "addresses.h"
 #include "game.h"
@@ -16,8 +16,8 @@
 #include <set>
 #include <unordered_map>
 
-namespace handoffstage {
-	handoffledger::Engine& TheEngine() { static handoffledger::Engine engine; return engine; }
+namespace handoff_coordinator {
+	near_far_handoff::Engine& TheEngine() { static near_far_handoff::Engine engine; return engine; }
 	namespace {
 		using uptr = std::uintptr_t;
 		constexpr uptr kRefFormId = 0x28;
